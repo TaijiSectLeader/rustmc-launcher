@@ -588,6 +588,8 @@ async function openAccountManager() {
           } catch (_) {
             btn.disabled = false;
             btn.textContent = '删除';
+            btn.dataset.confirm = '';
+            btn.classList.remove('danger-solid');
           }
         }
       };
