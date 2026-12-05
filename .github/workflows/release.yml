@@ -95,7 +95,8 @@ jobs:
           find src-tauri/target -type f \( \
             -name '*.deb' -o -name '*.AppImage' -o \
             -name '*.exe' -o -name '*.msi' -o -name '*.dmg' \
-          \) -path '*release/bundle*' -exec cp -v {} artifacts/ \;
+          \) -path '*release/bundle/*' ! -path '*/bundle/appimage/tools/*' \
+            -exec cp -v {} artifacts/ \;
           ls -la artifacts
 
       - name: 上传构建产物
