@@ -60,14 +60,41 @@ function slotOfHour(hour) {
   return 'night';
 }
 
-function currentWeather() {
-  return (state.config && state.config.weather) || 'sunny';
+// 自动天气的本地缓存：10 分钟内不重复请求。
+let lastAutoWeather = { kind: 'sunny', label: '', place: '', at: 0 };
+
+// 解析要用的背景天气：手动直接用配置值，auto 则取现实天气。
+async function resolveWeatherKind() {
+  const configured = (state.config && state.config.weather) || 'sunny';
+  if (configured !== 'auto') return configured;
+  if (lastAutoWeather.at && Date.now() - lastAutoWeather.at < 10 * 60_000) {
+    return lastAutoWeather.kind;
+  }
+  try {
+    const w = await invoke('current_weather');
+    lastAutoWeather = {
+      kind: w.kind === 'rainy' ? 'rainy' : 'sunny',
+      label: w.label || '',
+      place: w.place || '',
+      at: Date.now(),
+    };
+  } catch (_) {
+    // 定位或接口失败时先按晴天显示，不打断界面。
+    if (!lastAutoWeather.at) lastAutoWeather = { kind: 'sunny', label: '', place: '', at: Date.now() };
+  }
+  return lastAutoWeather.kind;
 }
 
-// 依据当前时段 + 配置天气设置整窗背景。
-function applyBackground() {
+// 依据当前时段 + 天气设置整窗背景（auto 时按现实天气）。
+async function applyBackground() {
   const slot = slotOfHour(new Date().getHours());
-  const weather = currentWeather();
+  const configured = (state.config && state.config.weather) || 'sunny';
+  if (configured === 'auto') {
+    // 先用上次结果铺底，避免等接口时露出纯色底。
+    document.body.style.backgroundImage =
+      `url("assets/bg/${lastAutoWeather.kind}_${slot}.png")`;
+  }
+  const weather = await resolveWeatherKind();
   document.body.style.backgroundImage = `url("assets/bg/${weather}_${slot}.png")`;
 }
 
@@ -757,7 +784,14 @@ function renderSettings(view) {
         <select id="cfg-weather">
           <option value="sunny" ${(c.weather || 'sunny') === 'sunny' ? 'selected' : ''}>晴天</option>
           <option value="rainy" ${c.weather === 'rainy' ? 'selected' : ''}>雨天</option>
+          <option value="auto" ${c.weather === 'auto' ? 'selected' : ''}>自动（按现实天气）</option>
         </select>
+        <div class="dim">
+          自动模式按公网 IP 定位，再用 Open-Meteo 取实时天气：雨、雪、雷、冰雹用雨天图，其余用晴天图；每 10 分钟更新一次，取不到时回落为晴天。
+          ${c.weather === 'auto' && lastAutoWeather.label
+            ? `<br>当前：${esc(lastAutoWeather.place ? lastAutoWeather.place + ' · ' : '')}${esc(lastAutoWeather.label)}（${lastAutoWeather.kind === 'rainy' ? '用雨天背景' : '用晴天背景'}）`
+            : ''}
+        </div>
       </div>
       <div class="field">
         <label>微软登录 Client ID（Azure 应用客户端 ID）</label>
@@ -788,8 +822,14 @@ function renderSettings(view) {
     };
     await call('save_config', { config: next });
     state.config = await call('get_config');
-    applyBackground();
-    toast('设置已保存');
+    await applyBackground();
+    if (next.weather === 'auto' && lastAutoWeather.label) {
+      toast(`已启用自动天气：${lastAutoWeather.place ? lastAutoWeather.place + ' · ' : ''}${lastAutoWeather.label}`);
+    } else if (next.weather === 'auto') {
+      toast('设置已保存；自动天气暂未取到，先按晴天显示');
+    } else {
+      toast('设置已保存');
+    }
   };
 }
 

@@ -26,6 +26,7 @@ mod model;
 mod paths;
 mod provision;
 mod versions;
+mod weather;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -34,6 +35,8 @@ pub fn run() {
             // 配置
             config::get_config,
             config::save_config,
+            // 现实天气（背景自动切换）
+            weather::current_weather,
             // 账号
             accounts::list_accounts,
             accounts::add_offline_account,

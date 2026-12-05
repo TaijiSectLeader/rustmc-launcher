@@ -24,7 +24,7 @@ pub struct AppConfig {
     pub ai_model: String,
     /// 启用的内容来源：modrinth / curseforge。
     pub content_sources: Vec<String>,
-    /// 背景天气：sunny（晴）/ rainy（雨）。时段由本地时间自动判定。
+    /// 背景天气：sunny（晴）/ rainy（雨）/ auto（按现实天气）。时段由本地时间自动判定。
     pub weather: String,
     /// 微软登录使用的 Azure 应用客户端 ID（公共客户端，设备码流）。
     pub microsoft_client_id: String,
