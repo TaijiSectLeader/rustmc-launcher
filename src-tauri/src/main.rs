@@ -18,6 +18,7 @@ mod config;
 mod content;
 mod java;
 mod launch;
+mod options;
 mod loaders;
 mod model;
 mod paths;
@@ -43,6 +44,9 @@ pub fn run() {
             versions::download_version,
             // 启动
             launch::launch_version,
+            // 实例选项（语言 / 跳过开场提示）
+            options::get_instance_options,
+            options::save_instance_options,
             // Java
             java::detect_java,
             java::download_jre,

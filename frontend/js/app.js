@@ -185,7 +185,7 @@ function renderPlay(view) {
   $('#btn-add-account').onclick = addAccountDialog;
   $('#btn-export-log').onclick = () => toast('导出游戏日志：日志目录已打开（占位）');
   $('#btn-instance-mgr').onclick = () => toast('实例管理（占位）');
-  $('#btn-instance-set').onclick = () => toast('实例设置（占位）');
+  $('#btn-instance-set').onclick = openInstanceSettings;
   $('#btn-launch').onclick = launchSelected;
 }
 
@@ -197,6 +197,90 @@ function instanceDetailHtml() {
     <div>加载器版本：${esc(v.loader_version || '—')}</div>
     <div>游戏版本：MC ${esc(v.mc_version)}</div>
     <div>Java：${esc(v.java || '自动检测')}</div>`;
+}
+
+/* ---------------- 实例设置弹窗（语言 / 跳过开场） ---------------- */
+// 与 Minecraft 的 lang 代码一一对应，值直接写进 options.txt 的 lang 键。
+const GAME_LANGUAGES = [
+  { code: 'zh_cn', label: '简体中文' },
+  { code: 'zh_tw', label: '繁體中文' },
+  { code: 'en_us', label: 'English (US)' },
+  { code: 'ja_jp', label: '日本語' },
+  { code: 'ko_kr', label: '한국어' },
+  { code: 'ru_ru', label: 'Русский' },
+  { code: 'de_de', label: 'Deutsch' },
+  { code: 'fr_fr', label: 'Français' },
+  { code: 'es_es', label: 'Español' },
+  { code: 'pt_br', label: 'Português (BR)' },
+  { code: 'it_it', label: 'Italiano' },
+  { code: 'pl_pl', label: 'Polski' },
+  { code: 'tr_tr', label: 'Türkçe' },
+  { code: 'uk_ua', label: 'Українська' },
+  { code: 'vi_vn', label: 'Tiếng Việt' },
+  { code: 'th_th', label: 'ไทย' },
+];
+
+// 关闭弹窗并清理遮罩。
+function closeModal() {
+  const mask = document.getElementById('modal-mask');
+  if (mask) mask.remove();
+}
+
+async function openInstanceSettings() {
+  const id = state.selectedInstance;
+  if (!id) { toast('请先选择要设置的实例'); return; }
+
+  let opts;
+  try {
+    opts = await call('get_instance_options', { versionId: id });
+  } catch (_) {
+    return; // 错误已由 call 提示
+  }
+
+  const optionsHtml = GAME_LANGUAGES
+    .map((l) => `<option value="${esc(l.code)}" ${l.code === opts.lang ? 'selected' : ''}>${esc(l.label)} · ${esc(l.code)}</option>`)
+    .join('');
+
+  const mask = document.createElement('div');
+  mask.id = 'modal-mask';
+  mask.className = 'modal-mask';
+  mask.innerHTML = `
+    <div class="modal-card">
+      <div class="modal-title">实例设置 · ${esc(id)}</div>
+      <div class="modal-body">
+        <div class="field">
+          <label>游戏语言</label>
+          <select id="set-lang">${optionsHtml}</select>
+          <div class="dim">保存后写入该实例的 options.txt，下次启动生效。</div>
+        </div>
+        <div class="field">
+          <label>启动行为</label>
+          <label class="check-row">
+            <input type="checkbox" id="set-skip" ${opts.skipOnboarding ? 'checked' : ''} />
+            <span>跳过首次启动的开场提示（旁白 / 无障碍选项页）</span>
+          </label>
+          ${opts.fileExists ? '' : '<div class="dim">该实例还没启动过，保存后会预生成 options.txt。</div>'}
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn secondary" id="set-cancel">取消</button>
+        <button class="btn" id="set-save">保存</button>
+      </div>
+    </div>`;
+
+  mask.addEventListener('click', (e) => { if (e.target === mask) closeModal(); });
+  document.body.appendChild(mask);
+
+  document.getElementById('set-cancel').onclick = closeModal;
+  document.getElementById('set-save').onclick = async () => {
+    const lang = document.getElementById('set-lang').value;
+    const skip = document.getElementById('set-skip').checked;
+    try {
+      await call('save_instance_options', { versionId: id, lang, skipOnboarding: skip });
+      closeModal();
+      toast('实例设置已保存，下次启动生效');
+    } catch (_) { /* 错误已提示 */ }
+  };
 }
 
 async function addAccountDialog() {

@@ -105,6 +105,9 @@ pub async fn launch_version(
         cfg.jvm_args.clone()
     };
 
+    // 启动前兜底写入语言与跳过开场提示，保证首次进入不会是英文 + 引导页。
+    crate::options::ensure_prelaunch(&version_id)?;
+
     let mut cmd = build_command(&java.path, &prov, min, max, &jvm_args);
     cmd.current_dir(versions::instance_dir(&version_id));
 

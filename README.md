@@ -21,6 +21,7 @@
 - **Fabric / Quilt 安装**：拉取官方 profile JSON（`inheritsFrom` 继承原版），合并版本描述并补齐加载器依赖，可直接启动。
 - **账号**：离线账号增删与切换，生成合法离线 UUID。
 - **内容检索**：Modrinth 与 CurseForge（MCIM 免 key 镜像）双来源，模组 / 整合包 / 光影 / 资源包 / 世界分类。
+- **实例设置**：每个实例可单独选游戏语言（16 种），并可跳过首次启动的旁白 / 无障碍选项页；设置直接写入 `options.txt`（`lang`、`onboardAccessibility`、`tutorialStep`、`skipMultiplayerWarning`），启动前自动兜底，玩家在游戏内改过的语言不会被强行覆盖。
 - **设置**：下载线程、内存、JVM 参数、背景天气。
 - **AI 助手**：可配置 OpenAI 兼容接口。
 
