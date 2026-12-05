@@ -46,6 +46,12 @@ pub struct LocalVersion {
     pub loader_version: String,
     pub java: String,
     pub installed_at: String,
+    /// 是否来自其他启动器（原地登记）。
+    #[serde(default)]
+    pub external: bool,
+    /// 来源启动器名称（外部实例才有）。
+    #[serde(default)]
+    pub source: String,
 }
 
 /// 在线版本清单中的单个版本。

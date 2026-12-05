@@ -50,6 +50,7 @@ pub fn libraries_dir() -> PathBuf {
 }
 
 /// 资源文件目录（objects / indexes / virtual，所有实例共享）。
+#[allow(dead_code)]
 pub fn assets_dir() -> PathBuf {
     sub("assets")
 }

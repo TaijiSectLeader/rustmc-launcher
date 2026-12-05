@@ -387,3 +387,32 @@ body::before {
 }
 .ms-box.hidden { display: none; }
 .ms-code { font-size: 20px; letter-spacing: 2px; color: var(--cyan); }
+
+/* 实例管理 / 外部游戏 */
+.badge-ext {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: #7fe3c8;
+  border: 1px solid rgba(127, 227, 200, 0.45);
+  background: rgba(127, 227, 200, 0.1);
+  vertical-align: middle;
+}
+.mgr-section-title { font-size: 13px; font-weight: 600; margin-bottom: 8px; color: var(--text); }
+.mgr-list { display: flex; flex-direction: column; gap: 8px; }
+.mgr-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.02);
+}
+.mgr-info { min-width: 0; }
+.mgr-actions { display: flex; gap: 8px; flex-shrink: 0; }
+.btn-sm { padding: 5px 10px; font-size: 12px; }
+.path-line { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

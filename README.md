@@ -26,6 +26,7 @@
   - 账号按 UUID 去重，令牌 / UUID / 认证服务器全部写入 `accounts.json`，重启启动器后账号与登录态都还在。
 - **设置 → 微软登录**：填入 Azure 应用（公共客户端 + 设备码流）的 Client ID 后即可使用微软登录；未配置时会明确提示。
 - **内容检索**：Modrinth 与 CurseForge（MCIM 免 key 镜像）双来源，模组 / 整合包 / 光影 / 资源包 / 世界分类；条目带图标，直连失败时由后端代取并缓存。
+- **读取其他启动器的游戏**：实例管理里可扫描官方启动器 / HMCL / PCL2 的 `.minecraft`，以及 Prism Launcher、MultiMC（含 Linux Flatpak）的实例目录。支持两种接入方式：**原地登记**直接读对方目录（存档、mods、依赖、资源都不复制），**复制导入**把版本目录复制进本启动器（依赖在首次启动时按版本 JSON 补齐）；父版本继承链（Fabric / Quilt / Forge）会自动识别。
 - **实例设置**：每个实例可单独选游戏语言（16 种），并可跳过首次启动的旁白 / 无障碍选项页；设置直接写入 `options.txt`（`lang`、`onboardAccessibility`、`tutorialStep`、`skipMultiplayerWarning`），启动前自动兜底，玩家在游戏内改过的语言不会被强行覆盖。
 - **下载加速**：线程数可设 1–256；单文件自动按 `Range` 分片多线程（≥1MB 才切，片下限 256KB），服务器不支持分片时自动退回单连接；全程流式落盘不占内存，SHA-1 校验后原子改名。
 - **设置**：下载线程、内存、JVM 参数、背景天气、微软登录 Client ID。
@@ -75,6 +76,23 @@ cd src-tauri
 cargo tauri build          # 本平台安装包
 cargo test                 # 单元测试
 cargo test e2e_provision -- --ignored   # 真实下载完整版本依赖（联网）
+```
+
+## 代码签名
+
+发布工作流已内置安装包代码签名，密钥全部走仓库 Secrets，不写进仓库：
+
+| 平台 | Secrets | 说明 |
+| --- | --- | --- |
+| Windows | `WINDOWS_CERTIFICATE`、`WINDOWS_CERTIFICATE_PASSWORD` | base64 编码的 `.pfx` 代码签名证书；CI 导入证书后用 `signtool` 对 `.exe` / `.msi` 签名并校验 |
+| macOS | `APPLE_CERTIFICATE`、`APPLE_CERTIFICATE_PASSWORD`、`APPLE_SIGNING_IDENTITY` | base64 编码的 `.p12` Developer ID Application 证书；Tauri 构建时自动 `codesign` |
+| macOS 公证 | `APPLE_ID`、`APPLE_PASSWORD`、`APPLE_TEAM_ID` | App 专用密码；配置后 Tauri 自动提交公证并装订票据 |
+
+未配置对应 Secrets 时构建仍会成功，但该平台产物保持未签名，CI 会输出 `::warning::`。要让 Windows SmartScreen / macOS Gatekeeper 不再拦截，必须使用受信任的代码签名证书；自签名证书无法消除警告。
+
+```bash
+# 本地把 pfx 转成 base64（Windows Git Bash / Linux）
+base64 -w0 codesign.pfx > codesign.pfx.b64
 ```
 
 ## 数据目录

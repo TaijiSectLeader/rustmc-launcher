@@ -22,6 +22,77 @@ pub struct InstanceMeta {
     /// 主类名（下载时从版本 JSON 缓存，避免每次启动联网拉取）。
     #[serde(default)]
     pub main_class: String,
+    /// 外部游戏根目录（原地登记其他启动器的实例时使用；空表示本启动器目录）。
+    #[serde(default)]
+    pub game_root: String,
+    /// 外部版本 JSON 的绝对路径（原地登记时直接读它，不复制）。
+    #[serde(default)]
+    pub external_json: String,
+    /// 外部客户端 jar 的绝对路径（原地登记时使用）。
+    #[serde(default)]
+    pub external_jar: String,
+}
+
+impl InstanceMeta {
+    /// 实例的游戏根目录：外部实例用对方的 .minecraft，自己下载的用本启动器目录。
+    pub fn base_root(&self) -> PathBuf {
+        if self.game_root.is_empty() {
+            paths::root_dir()
+        } else {
+            PathBuf::from(&self.game_root)
+        }
+    }
+
+    /// 是否原地登记的外部实例。
+    pub fn is_external(&self) -> bool {
+        !self.game_root.is_empty()
+    }
+
+    /// 启动时的工作目录（存档、mods、options.txt 都在这里）。
+    pub fn run_dir(&self) -> PathBuf {
+        if self.is_external() {
+            PathBuf::from(&self.game_root)
+        } else {
+            instance_dir(&self.local.id)
+        }
+    }
+
+    /// 依赖库根目录。
+    pub fn libraries_root(&self) -> PathBuf {
+        self.base_root().join("libraries")
+    }
+
+    /// 资源文件根目录。
+    pub fn assets_root(&self) -> PathBuf {
+        self.base_root().join("assets")
+    }
+
+    /// 版本 JSON 路径：外部实例读对方的 `<id>.json`，自己的读缓存的 version.json。
+    pub fn version_json_path(&self) -> PathBuf {
+        if !self.external_json.is_empty() {
+            PathBuf::from(&self.external_json)
+        } else {
+            instance_dir(&self.local.id).join("version.json")
+        }
+    }
+
+    /// 客户端 jar 路径。
+    pub fn jar_path(&self) -> PathBuf {
+        if !self.external_jar.is_empty() {
+            PathBuf::from(&self.external_jar)
+        } else {
+            instance_dir(&self.local.id).join(&self.jar)
+        }
+    }
+
+    /// 老版本（1.7 以前）resources 目录。
+    pub fn resources_dir(&self) -> PathBuf {
+        if self.is_external() {
+            self.base_root().join("resources")
+        } else {
+            instance_dir(&self.local.id).join("resources")
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -220,10 +291,12 @@ pub async fn download_version_inner(
             loader_version: String::new(),
             java: String::new(),
             installed_at: now,
+            ..Default::default()
         },
         version_url: item.url,
         jar: jar_name,
         main_class: vjson.main_class.clone(),
+        ..Default::default()
     };
     save_instance(&meta)?;
 
@@ -250,4 +323,38 @@ pub fn chrono_like_now_reexport() -> String {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     format!("{secs}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 外部实例元数据必须能完整往返，且不能出现重复的 `source` 字段。
+    #[test]
+    fn external_meta_roundtrip() {
+        let meta = InstanceMeta {
+            local: LocalVersion {
+                id: "1.20.4-ext".into(),
+                name: "1.20.4".into(),
+                version_type: "release".into(),
+                mc_version: "1.20.4".into(),
+                loader: "Vanilla".into(),
+                external: true,
+                source: "官方 / HMCL / PCL2".into(),
+                installed_at: "1".into(),
+                ..Default::default()
+            },
+            jar: "1.20.4.jar".into(),
+            game_root: "/tmp/.minecraft".into(),
+            external_json: "/tmp/.minecraft/versions/1.20.4/1.20.4.json".into(),
+            external_jar: "/tmp/.minecraft/versions/1.20.4/1.20.4.jar".into(),
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&meta).expect("序列化");
+        assert_eq!(text.matches("\"source\"").count(), 1, "source 字段重复：{text}");
+        let back: InstanceMeta = serde_json::from_str(&text).expect("反序列化");
+        assert!(back.local.external);
+        assert_eq!(back.game_root, "/tmp/.minecraft");
+        assert_eq!(back.local.source, "官方 / HMCL / PCL2");
+    }
 }

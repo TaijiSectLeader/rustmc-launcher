@@ -143,7 +143,7 @@ function renderPlay(view) {
       <div class="instance-item ${state.selectedInstance === v.id ? 'selected' : ''}" data-id="${esc(v.id)}">
         <span class="check"></span>
         <div>
-          <div class="instance-name">${esc(v.name)}</div>
+          <div class="instance-name">${esc(v.name)}${v.external ? `<span class="badge-ext">外部 · ${esc(v.source || '其他启动器')}</span>` : ''}</div>
           <div class="muted">${esc(v.mc_version)} · ${esc(v.loader)}${v.loader_version ? ' ' + esc(v.loader_version) : ''}</div>
         </div>
       </div>`)
@@ -211,7 +211,7 @@ function renderPlay(view) {
   });
   $('#btn-add-account').onclick = addAccountDialog;
   $('#btn-export-log').onclick = () => toast('导出游戏日志：日志目录已打开（占位）');
-  $('#btn-instance-mgr').onclick = () => toast('实例管理（占位）');
+  $('#btn-instance-mgr').onclick = openInstanceManager;
   $('#btn-instance-set').onclick = openInstanceSettings;
   $('#btn-launch').onclick = launchSelected;
 }
@@ -224,6 +224,89 @@ function instanceDetailHtml() {
     <div>加载器版本：${esc(v.loader_version || '—')}</div>
     <div>游戏版本：MC ${esc(v.mc_version)}</div>
     <div>Java：${esc(v.java || '自动检测')}</div>`;
+}
+
+/* ---------------- 实例管理（读取其他启动器游戏） ---------------- */
+async function openInstanceManager() {
+  let games = [];
+  try {
+    games = await call('list_local_versions');
+  } catch (_) { return; }
+
+  const rows = games.map((v) => `
+    <div class="mgr-row">
+      <div class="mgr-info">
+        <div class="instance-name">${esc(v.name)}${v.external ? `<span class="badge-ext">外部 · ${esc(v.source || '其他启动器')}</span>` : ''}</div>
+        <div class="muted">${esc(v.mc_version)} · ${esc(v.loader)}${v.loader_version ? ' ' + esc(v.loader_version) : ''}</div>
+      </div>
+      <div class="mgr-actions"><span class="dim">${v.external ? '原地读取，不占额外空间' : '已在本启动器内'}</span></div>
+    </div>`).join('');
+
+  const mask = document.createElement('div');
+  mask.id = 'modal-mask';
+  mask.className = 'modal-mask';
+  mask.innerHTML = `
+    <div class="modal-card" style="width:min(720px,92vw);max-height:86vh;overflow:auto;">
+      <div class="modal-title">实例管理</div>
+      <div class="modal-body">
+        <div>
+          <div class="mgr-section-title">本启动器已登记实例</div>
+          <div class="mgr-list">${rows || '<div class="dim">还没有任何实例，先下载一个版本，或用下面的扫描功能接入其他启动器。</div>'}</div>
+        </div>
+        <div>
+          <div class="mgr-section-title">其他启动器游戏</div>
+          <div class="dim" style="margin-bottom:8px;">自动扫描官方启动器 / HMCL / PCL2 的 .minecraft，以及 Prism、MultiMC 的实例目录。可原地登记（直接读对方文件）或复制导入（复制版本，依赖首次启动时补齐）。</div>
+          <button class="btn secondary" id="btn-scan-others">扫描其他启动器</button>
+          <div id="scan-results" class="mgr-list" style="margin-top:10px;"></div>
+        </div>
+      </div>
+      <div class="modal-actions"><button class="btn secondary" id="mgr-close">关闭</button></div>
+    </div>`;
+  document.body.appendChild(mask);
+  const close = () => closeModal();
+  mask.querySelector('#mgr-close').onclick = close;
+  mask.addEventListener('click', (e) => { if (e.target === mask) close(); });
+
+  const results = mask.querySelector('#scan-results');
+  mask.querySelector('#btn-scan-others').onclick = async () => {
+    results.innerHTML = '<div class="dim">正在扫描…</div>';
+    let found = [];
+    try {
+      found = await call('scan_other_launchers');
+    } catch (_) { results.innerHTML = ''; return; }
+    if (!found.length) {
+      results.innerHTML = '<div class="dim">没有找到其他启动器的游戏。</div>';
+      return;
+    }
+    results.innerHTML = found.map((g) => `
+      <div class="mgr-row">
+        <div class="mgr-info">
+          <div class="instance-name">${esc(g.name)}${g.imported ? '<span class="badge-ext">已登记</span>' : ''}</div>
+          <div class="muted">${esc(g.source)} · MC ${esc(g.mc_version)} · ${esc(g.loader)}${g.loader_version ? ' ' + esc(g.loader_version) : ''} · ${g.sizeMb}MB</div>
+          <div class="dim path-line" title="${esc(g.path)}">${esc(g.path)}</div>
+        </div>
+        <div class="mgr-actions">
+          <button class="btn secondary btn-sm" data-act="link" data-root="${esc(g.root)}" data-id="${esc(g.id)}">原地登记</button>
+          <button class="btn btn-sm" data-act="copy" data-root="${esc(g.root)}" data-id="${esc(g.id)}">复制导入</button>
+        </div>
+      </div>`).join('');
+    results.querySelectorAll('button[data-act]').forEach((btn) => {
+      btn.onclick = async () => {
+        const mode = btn.dataset.act;
+        btn.disabled = true;
+        try {
+          const local = await call('import_external_game', { root: btn.dataset.root, id: btn.dataset.id, mode });
+          toast(mode === 'link' ? `已原地登记：${local.name}` : `已复制导入：${local.name}`);
+          state.localVersions = await call('list_local_versions');
+          if (!state.selectedInstance) state.selectedInstance = local.id;
+          closeModal();
+          render();
+        } catch (_) {
+          btn.disabled = false;
+        }
+      };
+    });
+  };
 }
 
 /* ---------------- 实例设置弹窗（语言 / 跳过开场） ---------------- */

@@ -109,8 +109,13 @@ pub async fn launch_version(
         cfg.jvm_args.clone()
     };
 
-    // 启动前兜底写入语言与跳过开场提示，保证首次进入不会是英文 + 引导页。
-    crate::options::ensure_prelaunch(&version_id)?;
+    // 原地登记的外部实例：游戏目录属于别的启动器，不去改它的 options.txt。
+    let meta = versions::load_instance(&version_id)
+        .ok_or_else(|| "实例不存在，请先下载该版本".to_string())?;
+    if !meta.is_external() {
+        // 启动前兜底写入语言与跳过开场提示，保证首次进入不会是英文 + 引导页。
+        crate::options::ensure_prelaunch(&version_id)?;
+    }
 
     // 第三方外置登录需要挂 authlib-injector，否则客户端仍走 Mojang 认证。
     let agent_arg = if session.auth_server.is_empty() {
@@ -121,7 +126,7 @@ pub async fn launch_version(
     };
 
     let mut cmd = build_command(&java.path, &prov, min, max, &jvm_args, agent_arg.as_deref());
-    cmd.current_dir(versions::instance_dir(&version_id));
+    cmd.current_dir(meta.run_dir());
 
     // Windows 下不额外弹出控制台窗口。
     #[cfg(windows)]

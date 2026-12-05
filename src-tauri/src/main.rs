@@ -17,6 +17,7 @@ mod authlib;
 mod ai;
 mod config;
 mod content;
+mod import;
 mod java;
 mod launch;
 mod options;
@@ -49,6 +50,9 @@ pub fn run() {
             versions::get_manifest,
             versions::list_local_versions,
             versions::download_version,
+            // 其他启动器游戏接入
+            import::scan_other_launchers,
+            import::import_external_game,
             // 启动
             launch::launch_version,
             // 实例选项（语言 / 跳过开场提示）

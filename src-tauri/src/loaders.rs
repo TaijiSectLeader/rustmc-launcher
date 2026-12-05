@@ -270,10 +270,12 @@ pub async fn install_loader_inner(
             loader_version: loader_version.to_string(),
             java: String::new(),
             installed_at: crate::versions::chrono_like_now_reexport(),
+            ..Default::default()
         },
         version_url: profile_url,
         jar: jar_name,
         main_class,
+        ..Default::default()
     };
     versions::save_instance(&meta)?;
 

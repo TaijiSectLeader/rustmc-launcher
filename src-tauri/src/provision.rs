@@ -316,13 +316,34 @@ pub struct Provisioned {
 }
 
 /// 读取实例目录下缓存的 `version.json`。
+#[allow(dead_code)]
 pub fn load_detail(version_id: &str) -> Option<VersionDetail> {
     let path = crate::versions::instance_dir(version_id).join("version.json");
     let text = fs::read_to_string(path).ok()?;
     serde_json::from_str(&text).ok()
 }
 
+/// 读取实例的版本 JSON：外部实例直接读对方目录，自己下载的读缓存的 `version.json`。
+pub fn load_detail_for(meta: &crate::versions::InstanceMeta) -> Option<VersionDetail> {
+    let text = fs::read_to_string(meta.version_json_path()).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// 在指定游戏根目录下查找某个版本的 JSON（兼容 `<id>.json` 与 `version.json` 两种命名）。
+fn load_version_json_at(root: &std::path::Path, version_id: &str) -> Option<VersionDetail> {
+    let dir = root.join("versions").join(version_id);
+    for name in [format!("{version_id}.json"), "version.json".to_string()] {
+        if let Ok(text) = fs::read_to_string(dir.join(name))
+            && let Ok(detail) = serde_json::from_str::<VersionDetail>(&text)
+        {
+            return Some(detail);
+        }
+    }
+    None
+}
+
 /// 读取某个已安装版本的 `version.json`。
+#[allow(dead_code)]
 fn load_version_json(version_id: &str) -> Option<VersionDetail> {
     let path = crate::versions::instance_dir(version_id).join("version.json");
     let text = fs::read_to_string(path).ok()?;
@@ -376,14 +397,23 @@ fn merge_detail(parent: VersionDetail, child: VersionDetail) -> VersionDetail {
 }
 
 /// 沿 `inheritsFrom` 链向上合并，最多 5 层，防止配置异常导致死循环。
-fn resolve_inheritance(mut detail: VersionDetail) -> Result<VersionDetail, String> {
+#[allow(dead_code)]
+fn resolve_inheritance(detail: VersionDetail) -> Result<VersionDetail, String> {
+    resolve_inheritance_at(detail, &crate::paths::root_dir())
+}
+
+/// 在指定游戏根目录下解析继承链：外部实例的父版本也在对方目录里。
+fn resolve_inheritance_at(
+    mut detail: VersionDetail,
+    root: &std::path::Path,
+) -> Result<VersionDetail, String> {
     let mut depth = 0;
     while !detail.inherits_from.is_empty() {
         if depth >= 5 {
             return Err("版本继承链过深，请检查版本 JSON".into());
         }
         let parent_id = detail.inherits_from.clone();
-        let parent = load_version_json(&parent_id).ok_or_else(|| {
+        let parent = load_version_json_at(root, &parent_id).ok_or_else(|| {
             format!("缺少父版本 {parent_id}，请先下载该原版版本")
         })?;
         detail = merge_detail(parent, detail);
@@ -593,17 +623,17 @@ pub async fn provision_with_session(
 ) -> Result<Provisioned, String> {
     let meta = crate::versions::load_instance(version_id)
         .ok_or_else(|| "实例不存在，请先下载该版本".to_string())?;
-    let mut detail = load_detail(version_id)
+    let mut detail = load_detail_for(&meta)
         .ok_or_else(|| "实例缺少版本元数据，请重新下载该版本".to_string())?;
-    detail = resolve_inheritance(detail)?;
+    detail = resolve_inheritance_at(detail, &meta.base_root())?;
 
     let client = reqwest::Client::builder()
         .user_agent("MCWeatherLauncher/0.1")
         .build()
         .map_err(|e| e.to_string())?;
 
-    let lib_root = paths::libraries_dir();
-    let assets_root = paths::assets_dir();
+    let lib_root = meta.libraries_root();
+    let assets_root = meta.assets_root();
     let natives_dir = crate::versions::instance_dir(version_id).join("natives");
     fs::create_dir_all(&natives_dir).map_err(|e| e.to_string())?;
 
@@ -730,7 +760,7 @@ pub async fn provision_with_session(
             // 老版本（1.7 以前）游戏从虚拟目录 / resources 目录读资源。
             if index_file.is_virtual || index_file.map_to_resources {
                 let virtual_root = assets_root.join("virtual").join(&index.id);
-                let legacy_root = crate::versions::instance_dir(version_id).join("resources");
+                let legacy_root = meta.resources_dir();
                 for (name, object) in &index_file.objects {
                     let src = assets_root
                         .join("objects")
@@ -766,7 +796,7 @@ pub async fn provision_with_session(
     }
 
     // 4. classpath：客户端 jar 在前，其余库按版本 JSON 顺序。
-    let jar = crate::versions::instance_dir(version_id).join(&meta.jar);
+    let jar = meta.jar_path();
     if !jar.exists() {
         return Err("客户端 jar 缺失，请重新下载该版本".into());
     }
@@ -808,7 +838,7 @@ pub async fn provision_with_session(
     };
     let ph = Placeholders::build(
         &version_name,
-        &crate::versions::instance_dir(version_id),
+        &meta.run_dir(),
         &prov.classpath,
         &natives_dir,
         &assets_root,

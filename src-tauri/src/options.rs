@@ -35,9 +35,11 @@ impl Default for GameOptions {
     }
 }
 
-/// 实例的游戏目录（= 游戏工作目录）。
+/// 实例的游戏目录（= 游戏工作目录）。外部实例直接读写对方目录里的 options.txt。
 fn game_dir(version_id: &str) -> PathBuf {
-    versions::instance_dir(version_id)
+    versions::load_instance(version_id)
+        .map(|m| m.run_dir())
+        .unwrap_or_else(|| versions::instance_dir(version_id))
 }
 
 fn options_path(version_id: &str) -> PathBuf {
