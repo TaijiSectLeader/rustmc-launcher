@@ -45,6 +45,13 @@ impl Default for AppConfig {
     }
 }
 
+impl AppConfig {
+    /// 实际使用的下载线程数：收敛到 1–256，越界值不会让下载器停摆。
+    pub fn threads(&self) -> usize {
+        crate::download::clamp_threads(self.download_threads as usize)
+    }
+}
+
 /// 读取配置；文件缺失或损坏时返回默认配置。
 pub fn load() -> AppConfig {
     match fs::read_to_string(paths::config_file()) {

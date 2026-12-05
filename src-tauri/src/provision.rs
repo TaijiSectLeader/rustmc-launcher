@@ -9,12 +9,11 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::Value;
-use sha1::{Digest, Sha1};
 use tauri::Emitter;
 
 use crate::paths;
@@ -250,84 +249,13 @@ struct Job {
     size: u64,
 }
 
-/// 计算文件 SHA-1。
-fn file_sha1(path: &Path) -> Option<String> {
-    let mut file = fs::File::open(path).ok()?;
-    let mut hasher = Sha1::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf).ok()?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Some(hex::encode(hasher.finalize()))
-}
-
-/// 目标文件是否已完整存在（有校验和时校验，没有则只看存在与非空）。
-fn file_ok(path: &Path, expected_sha1: &str) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() || meta.len() == 0 {
-        return false;
-    }
-    if expected_sha1.is_empty() {
-        return true;
-    }
-    file_sha1(path)
-        .map(|h| h.eq_ignore_ascii_case(expected_sha1))
-        .unwrap_or(false)
-}
-
-/// 原子写入：先写 `.part` 再改名，避免中断留下半个文件。
-fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let tmp = dest.with_extension("part");
-    {
-        let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(bytes).map_err(|e| e.to_string())?;
-        f.flush().map_err(|e| e.to_string())?;
-    }
-    fs::rename(&tmp, dest).map_err(|e| e.to_string())
-}
-
 /// 下载单个任务（已存在且校验通过则跳过）。
-async fn run_job(client: &reqwest::Client, job: Job) -> Result<(), String> {
-    if file_ok(&job.dest, &job.sha1) {
-        return Ok(());
-    }
-    let bytes = client
-        .get(&job.url)
-        .send()
-        .await
-        .map_err(|e| format!("下载失败 {}：{e}", job.url))?
-        .error_for_status()
-        .map_err(|e| format!("下载失败 {}：{e}", job.url))?
-        .bytes()
-        .await
-        .map_err(|e| format!("读取失败 {}：{e}", job.url))?;
-
-    if !job.sha1.is_empty() {
-        let mut hasher = Sha1::new();
-        hasher.update(&bytes);
-        let got = hex::encode(hasher.finalize());
-        if !got.eq_ignore_ascii_case(&job.sha1) {
-            return Err(format!("校验失败 {}：期望 {} 实际 {}", job.url, job.sha1, got));
-        }
-    } else if job.size > 0 && bytes.len() as u64 != job.size {
-        return Err(format!(
-            "大小不符 {}：期望 {} 实际 {}",
-            job.url,
-            job.size,
-            bytes.len()
-        ));
-    }
-
-    write_atomic(&job.dest, &bytes)
+async fn run_job(
+    client: &reqwest::Client,
+    job: Job,
+    threads: usize,
+) -> Result<(), String> {
+    crate::download::fetch_to_file(client, &job.url, &job.dest, &job.sha1, job.size, threads).await
 }
 
 /// 并发执行下载任务，按阶段回报进度。
@@ -336,6 +264,7 @@ async fn run_jobs(
     jobs: Vec<Job>,
     stage: &str,
     app: Option<&tauri::AppHandle>,
+    threads: usize,
 ) -> Result<(), String> {
     use futures::StreamExt;
 
@@ -343,11 +272,12 @@ async fn run_jobs(
     if total == 0 {
         return Ok(());
     }
+    let threads = crate::download::clamp_threads(threads);
     let mut stream = futures::stream::iter(jobs.into_iter().map(|job| {
         let client = client.clone();
-        async move { run_job(&client, job).await }
+        async move { run_job(&client, job, threads).await }
     }))
-    .buffer_unordered(8);
+    .buffer_unordered(threads);
 
     let mut done = 0usize;
     while let Some(result) = stream.next().await {
@@ -733,7 +663,8 @@ pub async fn provision(
         }
     }
 
-    run_jobs(&client, jobs, "正在下载依赖库", app).await?;
+    let threads = crate::config::load().threads();
+    run_jobs(&client, jobs, "正在下载依赖库", app, threads).await?;
 
     // 2. 资源索引与资源对象。
     let mut asset_index_id = String::new();
@@ -751,6 +682,7 @@ pub async fn provision(
                 }],
                 "正在下载资源索引",
                 app,
+                threads,
             )
             .await?;
 
@@ -774,7 +706,7 @@ pub async fn provision(
                     size: object.size,
                 });
             }
-            run_jobs(&client, jobs, "正在下载资源文件", app).await?;
+            run_jobs(&client, jobs, "正在下载资源文件", app, threads).await?;
 
             // 老版本（1.7 以前）游戏从虚拟目录 / resources 目录读资源。
             if index_file.is_virtual || index_file.map_to_resources {

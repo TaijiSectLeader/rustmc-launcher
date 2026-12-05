@@ -417,9 +417,13 @@ function renderEntryList(list) {
     const title = esc(e.id || e.title);
     const sub = esc(e.mc_version || e.entry_sub || e.author || e.release_time || '');
     const tag = esc(e.version_type || e.kind || '');
+    // 原版版本没有图标，内容条目才有；图标加载失败时回落到方块占位。
+    const icon = e.icon_url
+      ? `<img class="entry-icon" data-icon="${esc(e.icon_url)}" alt="" loading="lazy" />`
+      : '<div class="cube"></div>';
     return `
       <div class="entry">
-        <div class="cube"></div>
+        ${icon}
         <div class="entry-main">
           <div class="entry-title">${title}</div>
           <div class="entry-sub">${sub}</div>
@@ -428,6 +432,24 @@ function renderEntryList(list) {
         ${state.dlCategory === 'game' ? `<button class="btn secondary" style="width:auto;" data-dl="${esc(e.id)}">下载</button>` : ''}
       </div>`;
   }).join('');
+
+  // 直接加载失败时改用后端代取（部分 CDN 会拦 Referer），仍失败则显示占位方块。
+  list.querySelectorAll('img[data-icon]').forEach((img) => {
+    const url = img.dataset.icon;
+    img.addEventListener('error', async () => {
+      if (img.dataset.retried) {
+        img.replaceWith(Object.assign(document.createElement('div'), { className: 'cube' }));
+        return;
+      }
+      img.dataset.retried = '1';
+      try {
+        img.src = await call('fetch_icon', { url });
+      } catch (_) {
+        img.replaceWith(Object.assign(document.createElement('div'), { className: 'cube' }));
+      }
+    });
+    img.src = url;
+  });
 
   list.querySelectorAll('[data-dl]').forEach((btn) => {
     btn.onclick = () => downloadVersion(btn.dataset.dl);
@@ -519,8 +541,8 @@ function renderSettings(view) {
     <div class="card form-grid">
       <h3>启动器设置</h3>
       <div class="field">
-        <label>下载并发线程数</label>
-        <input type="number" id="cfg-threads" value="${c.download_threads ?? 4}" min="1" max="16" />
+        <label>下载线程数（1–256，单文件自动分片多线程）</label>
+        <input type="number" id="cfg-threads" value="${c.download_threads ?? 4}" min="1" max="256" />
       </div>
       <div class="row">
         <div class="field" style="flex:1;">
@@ -550,7 +572,7 @@ function renderSettings(view) {
     const threads = Number($('#cfg-threads').value);
     const minMem = Number($('#cfg-minmem').value);
     const maxMem = Number($('#cfg-maxmem').value);
-    if (!Number.isInteger(threads) || threads < 1 || threads > 16) { toast('下载线程数需为 1–16 的整数'); return; }
+    if (!Number.isInteger(threads) || threads < 1 || threads > 256) { toast('下载线程数需为 1–256 的整数'); return; }
     if (!Number.isInteger(minMem) || minMem <= 0 || !Number.isInteger(maxMem) || maxMem <= 0) { toast('内存需为正整数 MB'); return; }
     if (minMem > maxMem) { toast('最小内存不能大于最大内存'); return; }
     const next = {

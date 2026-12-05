@@ -19,6 +19,7 @@ mod content;
 mod java;
 mod launch;
 mod options;
+mod download;
 mod loaders;
 mod model;
 mod paths;
@@ -55,6 +56,7 @@ pub fn run() {
             loaders::install_loader,
             // 内容
             content::search_content,
+            content::fetch_icon,
             content::project_versions,
             content::list_installed,
             content::delete_installed,

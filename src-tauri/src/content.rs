@@ -1,5 +1,6 @@
 //! 内容平台：Modrinth / CurseForge(MCIM 镜像) 搜索、版本查询、本地安装登记与扫描。
 
+use base64::Engine as _;
 use serde::Deserialize;
 use std::fs;
 
@@ -303,6 +304,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[ignore = "需要联网访问 CurseForge 镜像"]
     async fn cf_search_parses() {
         let entries = search_curseforge("mod".into(), "".into())
             .await
@@ -312,4 +314,63 @@ mod tests {
         assert!(!e.project_id.is_empty());
         assert!(!e.title.is_empty());
     }
+}
+
+/// 把远程图标转成 data URI 返回给前端。
+///
+/// 直接用 `<img src>` 加载时，部分 CDN 会因 Referer / TLS 策略拒绝，
+/// 这里由后端代取并缓存到内存，保证图标稳定显示。
+#[tauri::command]
+pub async fn fetch_icon(url: String) -> Result<String, String> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+
+    if !url.starts_with("https://") {
+        return Err("仅允许 https 图片地址".into());
+    }
+    if let Some(hit) = cache.lock().ok().and_then(|c| c.get(&url).cloned()) {
+        return Ok(hit);
+    }
+
+    let client = reqwest::Client::builder()
+        .user_agent("MCWeatherLauncher/0.1")
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("图标下载失败：{e}"))?
+        .error_for_status()
+        .map_err(|e| format!("图标下载失败：{e}"))?;
+
+    let mime = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("image/png")
+        .split(';')
+        .next()
+        .unwrap_or("image/png")
+        .to_string();
+    if !mime.starts_with("image/") {
+        return Err(format!("不是图片：{mime}"));
+    }
+
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    if bytes.len() > 2 * 1024 * 1024 {
+        return Err("图标过大".into());
+    }
+    let data = format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&bytes)
+    );
+    if let Ok(mut c) = cache.lock() {
+        c.insert(url, data.clone());
+    }
+    Ok(data)
 }

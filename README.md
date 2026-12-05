@@ -20,8 +20,9 @@
 - **Java 自动匹配**：优先读版本 JSON 的 `javaVersion`，回退到版本规则表；跨平台检测（Linux / Windows / macOS），探测带超时。
 - **Fabric / Quilt 安装**：拉取官方 profile JSON（`inheritsFrom` 继承原版），合并版本描述并补齐加载器依赖，可直接启动。
 - **账号**：离线账号增删与切换，生成合法离线 UUID。
-- **内容检索**：Modrinth 与 CurseForge（MCIM 免 key 镜像）双来源，模组 / 整合包 / 光影 / 资源包 / 世界分类。
+- **内容检索**：Modrinth 与 CurseForge（MCIM 免 key 镜像）双来源，模组 / 整合包 / 光影 / 资源包 / 世界分类；条目带图标，直连失败时由后端代取并缓存。
 - **实例设置**：每个实例可单独选游戏语言（16 种），并可跳过首次启动的旁白 / 无障碍选项页；设置直接写入 `options.txt`（`lang`、`onboardAccessibility`、`tutorialStep`、`skipMultiplayerWarning`），启动前自动兜底，玩家在游戏内改过的语言不会被强行覆盖。
+- **下载加速**：线程数可设 1–256；单文件自动按 `Range` 分片多线程（≥1MB 才切，片下限 256KB），服务器不支持分片时自动退回单连接；全程流式落盘不占内存，SHA-1 校验后原子改名。
 - **设置**：下载线程、内存、JVM 参数、背景天气。
 - **AI 助手**：可配置 OpenAI 兼容接口。
 

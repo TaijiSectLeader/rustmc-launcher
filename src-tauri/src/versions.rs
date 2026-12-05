@@ -122,8 +122,9 @@ struct VersionJson {
 struct DownloadArtifact {
     url: String,
     #[serde(default)]
-    #[allow(dead_code)]
     size: u64,
+    #[serde(default)]
+    sha1: String,
 }
 
 /// 下载指定版本：拉版本 JSON → 下载客户端 jar → 下载依赖库与资源 → 登记本地实例。
@@ -194,15 +195,17 @@ pub async fn download_version_inner(
     let dir = instance_dir(&version_id);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let jar_name = format!("{version_id}.jar");
-    let jar_bytes = client
-        .get(&client_jar.url)
-        .send()
-        .await
-        .map_err(|e| format!("客户端下载失败：{e}"))?
-        .bytes()
-        .await
-        .map_err(|e| format!("客户端读取失败：{e}"))?;
-    fs::write(dir.join(&jar_name), &jar_bytes).map_err(|e| e.to_string())?;
+    // 客户端 jar 体积较大，走多线程分片下载（线程数取自设置）。
+    let threads = crate::config::load().threads();
+    crate::download::fetch_to_file(
+        &client,
+        &client_jar.url,
+        &dir.join(&jar_name),
+        &client_jar.sha1,
+        client_jar.size,
+        threads,
+    )
+    .await?;
     // 缓存完整版本 JSON，启动与依赖供给都以此为准，避免再次联网。
     fs::write(dir.join("version.json"), &body_text).map_err(|e| e.to_string())?;
 

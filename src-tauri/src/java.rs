@@ -469,16 +469,20 @@ pub async fn download_jre_inner(major: u32) -> Result<String, String> {
         .user_agent("MCWeatherLauncher/0.1")
         .build()
         .map_err(|e| e.to_string())?;
-    let bytes = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("JRE 下载失败：{e}"))?
-        .error_for_status()
-        .map_err(|e| format!("JRE 下载失败：{e}"))?
-        .bytes()
-        .await
-        .map_err(|e| format!("JRE 读取失败：{e}"))?;
+    // JRE 包约 40–50MB，走多线程分片下载并落盘到临时文件。
+    let archive = target.join(if cfg!(target_os = "windows") { "jre.zip" } else { "jre.tar.gz" });
+    crate::download::fetch_to_file(
+        &client,
+        &url,
+        &archive,
+        "",
+        0,
+        crate::config::load().threads(),
+    )
+    .await
+    .map_err(|e| format!("JRE 下载失败：{e}"))?;
+    let bytes = fs::read(&archive).map_err(|e| format!("JRE 读取失败：{e}"))?;
+    let _ = fs::remove_file(&archive);
 
     if cfg!(target_os = "windows") {
         extract_zip(&bytes, &target)?;
