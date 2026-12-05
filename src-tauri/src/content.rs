@@ -523,7 +523,7 @@ pub async fn project_versions(project_id: String) -> Result<Vec<ContentVersion>,
 /// 内容接口统一 UA，Modrinth 要求可识别的 User-Agent。
 fn content_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .user_agent("MCWeatherLauncher/0.1.7 (github.com/TaijiSectLeader/rustmc-launcher)")
+        .user_agent("MCWeatherLauncher/0.1.8 (github.com/TaijiSectLeader/rustmc-launcher)")
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| e.to_string())

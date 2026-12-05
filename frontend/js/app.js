@@ -355,24 +355,34 @@ async function openInstanceManager() {
 
   const scanOthers = async () => {
     results.innerHTML = '<div class="dim">正在扫描…</div>';
-    let found = [];
+    let report = { games: [], roots: [], errors: [] };
     try {
-      found = await call('scan_other_launchers');
-    } catch (_) { results.innerHTML = ''; return; }
-    if (!found.length) {
-      results.innerHTML = '<div class="dim">没有找到其他启动器的游戏。请确认目录下有 versions 文件夹，或手动添加目录后再扫描。</div>';
+      report = await call('scan_other_launchers_report');
+    } catch (_) {
+      results.innerHTML = '<div class="dim">扫描失败，请稍后重试。</div>';
       return;
     }
-    results.innerHTML = found.map((g) => `
+    const found = report.games || [];
+    const roots = report.roots || [];
+    const rootLines = roots.map((r) => `
+      <div class="dim path-line" title="${esc(r.path)}">${esc(r.source)} · ${esc(r.path)} · ${r.versions} 个版本目录</div>`).join('');
+    if (!found.length) {
+      results.innerHTML = `
+        <div class="dim" style="margin-bottom:6px;">没有找到可读取的游戏。已检查 ${roots.length} 个目录：</div>
+        ${rootLines || '<div class="dim">没有扫描到任何候选目录，请在上方手动添加。</div>'}
+        <div class="dim" style="margin-top:6px;">请确认填的是包含 <code>versions</code> 的目录；HMCL 便携版可以直接填 HMCL 所在文件夹，会自动向下查找。</div>`;
+      return;
+    }
+    results.innerHTML = `<div class="dim" style="margin-bottom:6px;">已检查 ${roots.length} 个目录，找到 ${found.length} 个版本：</div>` + found.map((g) => `
       <div class="mgr-row">
         <div class="mgr-info">
-          <div class="instance-name">${esc(g.name)}${g.imported ? '<span class="badge-ext">已登记</span>' : ''}</div>
-          <div class="muted">${esc(g.source)} · MC ${esc(g.mc_version)} · ${esc(g.loader)}${g.loader_version ? ' ' + esc(g.loader_version) : ''} · ${g.sizeMb}MB</div>
+          <div class="instance-name">${esc(g.name)}${g.imported ? '<span class="badge-ext">已登记</span>' : ''}${g.hasJar === false ? '<span class="badge-ext">缺少 jar</span>' : ''}</div>
+          <div class="muted">${esc(g.source)} · MC ${esc(g.mc_version)} · ${esc(g.loader)}${g.loader_version ? ' ' + esc(g.loader_version) : ''} · ${g.hasJar === false ? '无法启动' : g.sizeMb + 'MB'}</div>
           <div class="dim path-line" title="${esc(g.path)}">${esc(g.path)}</div>
         </div>
         <div class="mgr-actions">
-          <button class="btn secondary btn-sm" data-act="link" data-root="${esc(g.root)}" data-id="${esc(g.id)}">原地登记</button>
-          <button class="btn btn-sm" data-act="copy" data-root="${esc(g.root)}" data-id="${esc(g.id)}">复制导入</button>
+          <button class="btn secondary btn-sm" data-act="link" data-root="${esc(g.root)}" data-id="${esc(g.id)}" ${g.hasJar === false ? 'disabled' : ''}>原地登记</button>
+          <button class="btn btn-sm" data-act="copy" data-root="${esc(g.root)}" data-id="${esc(g.id)}" ${g.hasJar === false ? 'disabled' : ''}>复制导入</button>
         </div>
       </div>`).join('');
     results.querySelectorAll('button[data-act]').forEach((btn) => {
@@ -411,6 +421,8 @@ async function openInstanceManager() {
   });
   mask.querySelector('#btn-scan-others').onclick = scanOthers;
   renderCustomDirs();
+  // 打开实例管理就自动扫一次，避免用户以为“添加了目录却没生效”。
+  scanOthers();
 }
 
 
@@ -437,6 +449,7 @@ const GAME_LANGUAGES = [
 
 // 关闭弹窗并清理遮罩。
 function closeModal() {
+  cancelMsAuth();
   // 可能残留多个遮罩（反复开关弹窗时），全部移除避免挡住点击。
   document.querySelectorAll('#modal-mask').forEach((m) => m.remove());
 }
@@ -671,8 +684,20 @@ async function openAccountManager() {
 
 /* ---------------- 添加账号（离线 / 第三方 / 微软） ---------------- */
 let msPollTimer = null;
+let msAuthSeq = 0;
+let activeMsAuthId = null;
+
+// 关闭弹窗时取消仍在等待的浏览器授权，立即释放本地回调端口。
+function cancelMsAuth() {
+  const id = activeMsAuthId;
+  activeMsAuthId = null;
+  if (!id) return;
+  msAuthSeq++;
+  invoke('ms_login_authorization_cancel', { loginId: id }).catch(() => {});
+}
 
 function stopMsPoll() {
+  msAuthSeq++;
   if (msPollTimer) {
     clearInterval(msPollTimer);
     msPollTimer = null;
@@ -682,7 +707,7 @@ function stopMsPoll() {
 async function addAccountDialog() {
   stopMsPoll();
   const cfg = state.config || {};
-  const hasClientId = !!(cfg.microsoft_client_id && cfg.microsoft_client_id.trim());
+  const customClientId = (cfg.microsoft_client_id || '').trim();
 
   const mask = document.createElement('div');
   mask.id = 'modal-mask';
@@ -721,8 +746,11 @@ async function addAccountDialog() {
         </div>
 
         <div class="acc-pane hidden" data-pane="microsoft">
-          ${hasClientId ? `
-          <div class="dim">点击「开始登录」会自动打开浏览器并复制代码，粘贴后授权即可，无需在启动器里输入密码。</div>
+          <div class="dim">点击「浏览器登录」会打开微软官方授权页，授权后自动返回启动器，无需输入密码。</div>
+          <div id="ms-browser-box" class="ms-box hidden">
+            <div>浏览器没有自动打开？<a href="#" id="ms-auth-link">点此打开微软登录页</a></div>
+            <div class="dim" id="ms-browser-status">等待浏览器授权…</div>
+          </div>
           <div id="ms-box" class="ms-box hidden">
             <div>在浏览器打开：<b id="ms-uri"></b></div>
             <div>输入代码：<b class="ms-code" id="ms-code"></b></div>
@@ -731,16 +759,19 @@ async function addAccountDialog() {
               <button class="btn secondary btn-sm" id="ms-copy">复制代码</button>
             </div>
             <div class="dim" id="ms-status">等待授权…</div>
-          </div>` : `
-          <div class="dim">
-            微软登录需要一个 Azure 应用的客户端 ID（公共客户端 + 设备码流），
-            请先到「设置 → 微软登录」填写后再回来。
-          </div>`}
+          </div>
+          <div class="row" style="margin-top:8px;">
+            <button class="btn secondary btn-sm" id="ms-use-device">改用设备码登录</button>
+          </div>
+          <div class="dim" style="margin-top:8px;">
+            ${customClientId
+              ? `当前使用自定义 Client ID：${esc(customClientId)}`
+              : '使用内置的 HMCL 兼容公共 Client ID；如遇微软限制，可在设置里换成自己的 Azure 应用。'}
+          </div>
         </div>
       </div>
       <div class="modal-actions">
         <button class="btn secondary" id="acc-cancel">取消</button>
-        <button class="btn hidden" id="acc-goset">去设置</button>
         <button class="btn" id="acc-submit">确认添加</button>
       </div>
     </div>`;
@@ -748,18 +779,11 @@ async function addAccountDialog() {
   document.body.appendChild(mask);
 
   const submit = mask.querySelector('#acc-submit');
-  const goset = mask.querySelector('#acc-goset');
   let activeTab = 'offline';
 
-  // 微软登录未配置 Client ID 时，只在该标签页把主按钮换成「去设置」。
   const syncFooter = () => {
-    const msBlocked = activeTab === 'microsoft' && !hasClientId;
-    goset.classList.toggle('hidden', !msBlocked);
-    submit.classList.toggle('hidden', msBlocked);
-    if (!msBlocked) {
-      submit.disabled = false;
-      submit.textContent = activeTab === 'microsoft' ? '开始登录' : '确认添加';
-    }
+    submit.disabled = false;
+    submit.textContent = activeTab === 'microsoft' ? '浏览器登录' : '确认添加';
   };
 
   mask.querySelectorAll('.tab').forEach((btn) => {
@@ -773,12 +797,7 @@ async function addAccountDialog() {
   });
   syncFooter();
   closeBtnHandler(mask);
-
-  goset.onclick = () => {
-    stopMsPoll();
-    closeModal();
-    switchView('settings');
-  };
+  mask.querySelector('#ms-use-device').onclick = () => startMsLogin(mask, submit);
 
   submit.onclick = async () => {
     try {
@@ -795,13 +814,13 @@ async function addAccountDialog() {
         submit.textContent = '登录中…';
         await call('third_party_login', { server, username: user, password: pass });
       } else {
-        await startMsLogin(mask, submit);
+        await startMsBrowserLogin(mask, submit);
         return;
       }
       await refreshAccountsAndClose('账号已添加');
     } catch (_) {
       submit.disabled = false;
-      submit.textContent = activeTab === 'microsoft' ? '开始登录' : '确认添加';
+      submit.textContent = activeTab === 'microsoft' ? '浏览器登录' : '确认添加';
     }
   };
 }
@@ -844,12 +863,64 @@ async function openMsLoginPage(url) {
   }
 }
 
+async function startMsBrowserLogin(mask, submit) {
+  const box = mask.querySelector('#ms-browser-box');
+  const deviceBox = mask.querySelector('#ms-box');
+  const statusEl = mask.querySelector('#ms-browser-status');
+  const link = mask.querySelector('#ms-auth-link');
+  if (msPollTimer) stopMsPoll();
+  const seq = ++msAuthSeq;
+
+  submit.disabled = true;
+  submit.textContent = '启动浏览器…';
+  box.classList.remove('hidden');
+  deviceBox.classList.add('hidden');
+  statusEl.textContent = '正在创建微软登录会话…';
+
+  let info;
+  try {
+    info = await call('ms_login_authorization_start');
+  } catch (err) {
+    if (seq !== msAuthSeq) return;
+    statusEl.textContent = typeof err === 'string' ? err : '无法启动微软登录';
+    submit.disabled = false;
+    submit.textContent = '重新登录';
+    return;
+  }
+  if (seq !== msAuthSeq) return;
+  activeMsAuthId = info.loginId;
+
+  const opened = await openMsLoginPage(info.authUrl);
+  link.href = info.authUrl;
+  link.onclick = (e) => { e.preventDefault(); openMsLoginPage(info.authUrl); };
+  statusEl.textContent = opened
+    ? '已打开系统浏览器，请在微软页面完成授权…'
+    : '浏览器没有自动打开，请点击上面的链接完成授权…';
+  submit.textContent = '等待浏览器授权…';
+
+  try {
+    const account = await call('ms_login_authorization_wait', { loginId: info.loginId });
+    if (activeMsAuthId === info.loginId) activeMsAuthId = null;
+    if (seq !== msAuthSeq) return;
+    avatarCache.clear();
+    await refreshAccountsAndClose(`已登录微软账号：${account.name}`);
+  } catch (err) {
+    if (activeMsAuthId === info.loginId) activeMsAuthId = null;
+    if (seq !== msAuthSeq) return;
+    statusEl.textContent = typeof err === 'string' ? err : '登录失败';
+    submit.disabled = false;
+    submit.textContent = '重新登录';
+  }
+}
+
 async function startMsLogin(mask, submit) {
   const box = mask.querySelector('#ms-box');
+  const browserBox = mask.querySelector('#ms-browser-box');
   const codeEl = mask.querySelector('#ms-code');
   const uriEl = mask.querySelector('#ms-uri');
   const statusEl = mask.querySelector('#ms-status');
   if (msPollTimer) { stopMsPoll(); }
+  browserBox.classList.add('hidden');
 
   submit.disabled = true;
   submit.textContent = '获取代码…';
@@ -858,7 +929,7 @@ async function startMsLogin(mask, submit) {
     info = await call('ms_login_start');
   } catch (_) {
     submit.disabled = false;
-    submit.textContent = '开始登录';
+    submit.textContent = '重新登录';
     return;
   }
   box.classList.remove('hidden');
@@ -1348,11 +1419,11 @@ function renderSettings(view) {
         </div>
       </div>
       <div class="field">
-        <label>微软登录 Client ID（Azure 应用客户端 ID）</label>
-        <input type="text" id="cfg-msid" value="${esc(c.microsoft_client_id || '')}" placeholder="00000000-0000-0000-0000-000000000000" />
+        <label>微软登录 Client ID（可选，留空用内置）</label>
+        <input type="text" id="cfg-msid" value="${esc(c.microsoft_client_id || '')}" placeholder="留空使用内置公共 Client ID" />
         <div class="dim">
-          在 Azure 门户注册应用：账户类型选「个人 Microsoft 账户」，开启「允许公共客户端流」，
-          然后把这个应用的客户端 ID 填到这里；注册页 https://portal.azure.com/#blade/Microsoft_AAD_RegisteredApps/ApplicationsListBlade
+          默认使用 HMCL 正式版同款公共 Client ID，开箱即可浏览器登录。若你想用自己注册的 Azure 应用，
+          账户类型选「个人 Microsoft 账户」，开启「允许公共客户端流」，把客户端 ID 填到这里覆盖内置值。
         </div>
       </div>
       <button class="btn" id="cfg-save" style="width:auto;">保存设置</button>

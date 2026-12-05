@@ -33,6 +33,7 @@ mod weather;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(accounts::MsAuthState::default())
         .invoke_handler(tauri::generate_handler![
             // 配置
             config::get_config,
@@ -45,6 +46,9 @@ pub fn run() {
             accounts::third_party_login,
             accounts::ms_login_start,
             accounts::ms_login_poll,
+            accounts::ms_login_authorization_start,
+            accounts::ms_login_authorization_wait,
+            accounts::ms_login_authorization_cancel,
             accounts::select_account,
             accounts::remove_account,
             accounts::refresh_account,
@@ -56,6 +60,7 @@ pub fn run() {
             versions::download_version,
             // 其他启动器游戏接入
             import::scan_other_launchers,
+            import::scan_other_launchers_report,
             import::import_external_game,
             // 启动
             launch::launch_version,

@@ -4,6 +4,7 @@
 //! - `link`：原地登记，游戏目录、依赖库、资源、存档全部用对方目录，不复制；
 //! - `copy`：把版本目录复制进本启动器，依赖在首次启动时按版本 JSON 补齐。
 
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -31,8 +32,29 @@ pub struct FoundGame {
     pub path: String,
     pub jar: String,
     pub size_mb: u64,
+    /// 版本目录里是否能找到客户端 jar；false 时只能看到版本信息，不能启动。
+    pub has_jar: bool,
     /// 是否已经登记/导入过。
     pub imported: bool,
+}
+
+/// 一次扫描中检查过的根目录，用于前端在“没找到游戏”时解释原因。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScannedRoot {
+    pub source: String,
+    pub path: String,
+    /// 该目录下 `versions` 里的版本目录数量。
+    pub versions: usize,
+}
+
+/// 扫描结果：游戏列表 + 检查过的根目录 + 错误。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanReport {
+    pub games: Vec<FoundGame>,
+    pub roots: Vec<ScannedRoot>,
+    pub errors: Vec<String>,
 }
 
 /// 收集可能存在的其他启动器根目录，去重后返回 `(来源名称, 路径)`。
@@ -108,6 +130,9 @@ fn candidate_roots() -> Vec<(String, PathBuf)> {
 }
 
 /// 把用户输入的目录展开成一个或多个 `.minecraft` 根目录。
+///
+/// 除了 `.minecraft` / Prism 实例这两种标准布局，还会在用户选中的启动器文件夹里
+/// 向下找几层，兼容“HMCL 文件夹里再套一层 `.minecraft`”这类常见便携版布局。
 fn expand_custom_root(raw: &str) -> Vec<PathBuf> {
     // 允许用户从文件管理器复制路径时带上引号，也支持 `~/...` 写法。
     let text = raw.trim().trim_matches('"').trim();
@@ -132,45 +157,84 @@ fn expand_custom_root(raw: &str) -> Vec<PathBuf> {
     }
 
     let mut out = Vec::new();
+    let mut out_keys = HashSet::new();
     let mut push = |p: PathBuf| {
-        if p.is_dir() && !out.iter().any(|existing: &PathBuf| existing == &p) {
+        if !p.is_dir() {
+            return;
+        }
+        let key = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if out_keys.insert(key) {
             out.push(p);
         }
     };
 
-    // 直接指向包含了 versions 的 .minecraft 根目录。
-    if path.join("versions").is_dir() {
-        push(path.clone());
-    }
-    // 指向 Prism / MultiMC 的单个实例目录。
-    for child in ["minecraft", ".minecraft"] {
-        let candidate = path.join(child);
-        if candidate.join("versions").is_dir() {
-            push(candidate);
-        }
-    }
-    // 指向 instances 总目录，或者包含 instances 的启动器数据目录。
-    for instances in [path.join("instances"), path.clone()] {
-        if !instances.is_dir() {
-            continue;
-        }
-        if let Ok(entries) = fs::read_dir(&instances) {
-            for entry in entries.flatten() {
-                for child in ["minecraft", ".minecraft"] {
-                    let candidate = entry.path().join(child);
-                    if candidate.join("versions").is_dir() {
-                        push(candidate);
-                    }
-                }
-            }
-        }
-    }
-    // 用户直接把 `.../versions` 粘进来时，回退到它的父目录。
+    // 用户直接把 `.../versions` 粘进来：根目录就是它的父目录。
     if path.file_name().is_some_and(|name| name == "versions")
         && let Some(parent) = path.parent()
         && parent.join("versions").is_dir()
     {
         push(parent.to_path_buf());
+    }
+
+    // 广度优先向下找 `versions`。标准 `.minecraft` 只会走一层，便携版启动器
+    // 目录则可能在两三层之后才出现游戏目录。
+    let mut queue = VecDeque::from([(path, 0usize)]);
+    let mut seen = HashSet::new();
+    while let Some((dir, depth)) = queue.pop_front() {
+        let canonical = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if !seen.insert(canonical) {
+            continue;
+        }
+        if dir.file_name().is_some_and(|name| name == "versions") {
+            continue;
+        }
+        if dir.join("versions").is_dir() {
+            push(dir.clone());
+        }
+        if depth >= 4 {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let child = entry.path();
+            if !child.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name == "versions" {
+                push(dir.clone());
+                continue;
+            }
+            if matches!(
+                name.as_str(),
+                "libraries"
+                    | "assets"
+                    | "runtime"
+                    | "jre"
+                    | "java"
+                    | "logs"
+                    | "crash-reports"
+                    | "saves"
+                    | "mods"
+                    | "resourcepacks"
+                    | "shaderpacks"
+                    | "screenshots"
+                    | "backups"
+                    | "config"
+                    | "cache"
+                    | "natives"
+                    | "downloads"
+                    | "installer"
+                    | "tmp"
+                    | ".git"
+                    | "node_modules"
+            ) {
+                continue;
+            }
+            queue.push_back((child, depth + 1));
+        }
     }
 
     out
@@ -251,7 +315,8 @@ fn version_json_path(dir: &Path, dir_name: &str) -> Option<PathBuf> {
         let path = entry.path();
         if path.extension().is_some_and(|e| e == "json")
             && let Ok(text) = fs::read_to_string(&path)
-            && let Ok(json) = serde_json::from_str::<serde_json::Value>(&text)
+            && let Ok(json) =
+                serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}'))
             && (json.get("id").is_some()
                 || json.get("inheritsFrom").is_some()
                 || json.get("mainClass").is_some())
@@ -290,7 +355,7 @@ fn inspect_version(root: &Path, source: &str, dir: &Path) -> Option<FoundGame> {
     let dir_name = dir.file_name()?.to_string_lossy().into_owned();
     let json_path = version_json_path(dir, &dir_name)?;
     let text = fs::read_to_string(&json_path).ok()?;
-    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let json: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
 
     let id = json
         .get("id")
@@ -303,8 +368,13 @@ fn inspect_version(root: &Path, source: &str, dir: &Path) -> Option<FoundGame> {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let jar = find_jar(root, &id, dir, &inherits)?;
-    let jar_name = jar.file_name()?.to_string_lossy().into_owned();
+    let jar = find_jar(root, &id, dir, &inherits);
+    let jar_name = jar
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let has_jar = jar.is_some();
     let mc_version = if inherits.is_empty() {
         id.clone()
     } else {
@@ -318,7 +388,9 @@ fn inspect_version(root: &Path, source: &str, dir: &Path) -> Option<FoundGame> {
     } else {
         format!("{mc_version} {loader} {loader_version}")
     };
-    let size_mb = fs::metadata(&jar)
+    let size_mb = jar
+        .as_ref()
+        .and_then(|p| fs::metadata(p).ok())
         .map(|m| m.len() / 1024 / 1024)
         .unwrap_or(0);
 
@@ -338,35 +410,66 @@ fn inspect_version(root: &Path, source: &str, dir: &Path) -> Option<FoundGame> {
         path: dir.display().to_string(),
         jar: jar_name,
         size_mb,
+        has_jar,
         imported,
     })
 }
 
-/// 扫描所有已知启动器目录，返回可读取的游戏列表。
-#[tauri::command]
-pub fn scan_other_launchers() -> Vec<FoundGame> {
-    let mut out = Vec::new();
+/// 扫描所有已知启动器目录，返回游戏列表和诊断信息。
+fn scan_all() -> ScanReport {
+    let mut games = Vec::new();
+    let mut roots_out = Vec::new();
+    let mut errors = Vec::new();
     for (source, root) in candidate_roots() {
         let versions_dir = root.join("versions");
-        let Ok(entries) = fs::read_dir(versions_dir) else {
-            continue;
+        let entries = match fs::read_dir(&versions_dir) {
+            Ok(entries) => entries,
+            Err(err) => {
+                errors.push(format!("{}：{}", versions_dir.display(), err));
+                continue;
+            }
         };
+        let mut version_count = 0usize;
         for entry in entries.flatten() {
             let dir = entry.path();
             if !dir.is_dir() {
                 continue;
             }
-            if let Some(game) = inspect_version(&root, &source, &dir) {
-                out.push(game);
+            version_count += 1;
+            match inspect_version(&root, &source, &dir) {
+                Some(game) => games.push(game),
+                None => errors.push(format!("{}：缺少可读取的版本 JSON", dir.display())),
             }
         }
+        roots_out.push(ScannedRoot {
+            source: source.clone(),
+            path: root.display().to_string(),
+            versions: version_count,
+        });
     }
-    out.sort_by(|a, b| {
+    games.sort_by(|a, b| {
         a.source
             .cmp(&b.source)
             .then_with(|| a.mc_version.cmp(&b.mc_version))
     });
-    out
+    games.dedup_by(|a, b| a.key == b.key);
+    ScanReport {
+        games,
+        roots: roots_out,
+        errors,
+    }
+}
+
+/// 扫描所有已知启动器目录，返回可读取的游戏列表。
+#[tauri::command]
+pub fn scan_other_launchers() -> Vec<FoundGame> {
+    scan_all().games
+}
+
+/// 扫描并返回诊断信息：检查了哪些根目录、每个目录有多少版本、哪些版本读不出来。
+#[tauri::command]
+pub fn scan_other_launchers_report() -> ScanReport {
+    scan_all()
 }
 
 /// 生成不冲突的实例 id。
@@ -444,8 +547,9 @@ pub fn import_external_game(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let jar_abs = find_jar(&root_path, &id, &src_dir, &inherits)
-        .ok_or_else(|| "找不到客户端 jar".to_string())?;
+    let jar_abs = find_jar(&root_path, &id, &src_dir, &inherits).ok_or_else(|| {
+        "该版本没有客户端 jar，可能未下载完整；请先在原启动器补全游戏文件".to_string()
+    })?;
 
     let now = crate::versions::chrono_like_now_reexport();
     let new_id = unique_id(&id, if mode == "link" { "ext" } else { "copy" });
@@ -621,5 +725,47 @@ mod tests {
         assert_eq!(expanded, vec![prism.join("minecraft")]);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn custom_root_finds_nested_portable_launcher() {
+        let base = std::env::temp_dir().join(format!("mc-nested-root-{}", std::process::id()));
+        let game = base.join("HMCL-3.17.3").join(".minecraft");
+        let version = game.join("versions").join("1.20.1");
+        std::fs::create_dir_all(&version).unwrap();
+        std::fs::write(
+            version.join("1.20.1.json"),
+            r#"{"id":"1.20.1","mainClass":"net.minecraft.client.main.Main"}"#,
+        )
+        .unwrap();
+        std::fs::write(version.join("1.20.1.jar"), b"fake").unwrap();
+
+        let expanded = expand_custom_root(base.to_str().unwrap());
+        assert!(
+            expanded
+                .iter()
+                .any(|p| fs::canonicalize(p).ok() == fs::canonicalize(&game).ok()),
+            "应找到便携启动器里嵌套的 .minecraft：{expanded:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn missing_jar_is_listed_but_not_runnable() {
+        let root = std::env::temp_dir().join(format!("mc-no-jar-{}", std::process::id()));
+        let dir = root.join("versions").join("1.20.1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("1.20.1.json"),
+            r#"{"id":"1.20.1","mainClass":"net.minecraft.client.main.Main"}"#,
+        )
+        .unwrap();
+
+        let game = inspect_version(&root, "自定义目录", &dir).expect("至少应列出该版本");
+        assert!(!game.has_jar);
+        assert_eq!(game.size_mb, 0);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

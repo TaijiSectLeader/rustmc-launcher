@@ -6,10 +6,19 @@
 //!
 //! 密码只在本次请求中使用，绝不落盘；落盘的是可续期的令牌。
 
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use sha1::Digest;
+use sha2::{Digest as Sha2Digest, Sha256};
+use std::collections::HashMap;
 use std::fs;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
 
 use crate::model::{Account, AccountView};
 use crate::paths;
@@ -79,7 +88,14 @@ pub fn offline_uuid(name: &str) -> String {
     hasher.update(format!("OfflinePlayer:{name}").as_bytes());
     let digest = hasher.finalize();
     let h = &hex::encode(digest)[0..32];
-    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
 }
 
 /// 把 32 位无横线 UUID 格式化成带横线的标准形式。
@@ -150,7 +166,11 @@ pub fn find_account(id: &str) -> Option<Account> {
 
 #[tauri::command]
 pub fn list_accounts() -> Vec<AccountView> {
-    load_store().accounts.iter().map(AccountView::from).collect()
+    load_store()
+        .accounts
+        .iter()
+        .map(AccountView::from)
+        .collect()
 }
 
 #[tauri::command]
@@ -163,7 +183,11 @@ pub fn add_offline_account(name: String) -> Result<AccountView, String> {
         return Err("玩家名不能超过 16 个字符".into());
     }
     let mut store = load_store();
-    if store.accounts.iter().any(|a| a.name.eq_ignore_ascii_case(&name)) {
+    if store
+        .accounts
+        .iter()
+        .any(|a| a.name.eq_ignore_ascii_case(&name))
+    {
         return Err("该玩家名已存在".into());
     }
     let account = Account {
@@ -308,7 +332,10 @@ pub async fn third_party_login(
         return Err(format!("登录失败：{msg}"));
     }
 
-    let data: YggdrasilResponse = resp.json().await.map_err(|e| format!("响应解析失败：{e}"))?;
+    let data: YggdrasilResponse = resp
+        .json()
+        .await
+        .map_err(|e| format!("响应解析失败：{e}"))?;
     let profile = data
         .selected_profile
         .ok_or_else(|| "该账号还没有创建角色，请先在服务器官网创建".to_string())?;
@@ -340,11 +367,41 @@ pub fn set_skin_url(id: &str, url: &str) {
     }
 }
 
-/* ---------------- 微软正版（设备码） ---------------- */
+/* ---------------- 微软正版（浏览器授权码 / 设备码） ---------------- */
 
+/// HMCL 正式发行版内置的公共客户端 ID（见其 `assets/hmcl.properties`）。
+/// 这里作为默认值，用户可在设置里换成自己的 Azure 应用；留空即使用它。
+const DEFAULT_MS_CLIENT_ID: &str = "6a3728d6-27a3-4180-99bb-479895b8f88e";
+const MS_AUTHORIZE: &str = "https://login.live.com/oauth20_authorize.srf";
+const MS_LIVE_TOKEN: &str = "https://login.live.com/oauth20_token.srf";
 const MS_DEVICECODE: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode";
 const MS_TOKEN: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token";
 const MS_SCOPE: &str = "XboxLive.signin offline_access";
+const MS_REDIRECT_PORTS: [u16; 5] = [29111, 29112, 29113, 29114, 29115];
+
+struct PendingAuth {
+    receiver: oneshot::Receiver<Result<String, String>>,
+    client_id: String,
+    code_verifier: String,
+    redirect_uri: String,
+}
+
+/// 浏览器授权码登录的待完成会话。Tauri 关闭窗口后进程结束，无需额外清理。
+#[derive(Default)]
+pub struct MsAuthState {
+    pending: Mutex<HashMap<String, PendingAuth>>,
+    /// 单独保存取消信号：等待命令会把 PendingAuth 移出 map，但关闭弹窗仍需能中断它。
+    cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+}
+
+/// 浏览器登录第一步：前端拿 `authUrl` 打开系统浏览器。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MsAuthStart {
+    pub login_id: String,
+    pub auth_url: String,
+    pub redirect_uri: String,
+}
 
 /// 设备码登录第一步的返回，前端据此展示代码并轮询。
 #[derive(Debug, Clone, Serialize)]
@@ -374,11 +431,286 @@ struct DeviceCodeResponse {
 fn client_id() -> Result<String, String> {
     let id = crate::config::load().microsoft_client_id.trim().to_string();
     if id.is_empty() {
-        return Err(
-            "尚未配置微软登录 Client ID：请到「设置 → 微软登录」填入 Azure 应用的客户端 ID".into(),
-        );
+        // 与 HMCL 正式发行版一致，开箱即用；用户仍可在设置里覆盖。
+        return Ok(DEFAULT_MS_CLIENT_ID.to_string());
     }
     Ok(id)
+}
+
+/// 生成 URL-safe 随机串，用于 state / PKCE verifier / 登录会话 id。
+fn random_urlsafe(bytes: usize) -> String {
+    use rand::Rng;
+    let mut buf = vec![0u8; bytes];
+    rand::rng().fill_bytes(&mut buf);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
+}
+
+/// PKCE S256：BASE64URL(SHA256(verifier))。
+fn pkce_challenge(verifier: &str) -> String {
+    let digest = Sha256::digest(verifier.as_bytes());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
+}
+
+/// 找到可用的本地回调端口（HMCL 使用同样的 29111–29115）。
+async fn bind_oauth_listener() -> Result<(u16, TcpListener), String> {
+    let mut last = String::new();
+    for port in MS_REDIRECT_PORTS {
+        match TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(listener) => return Ok((port, listener)),
+            Err(err) => last = err.to_string(),
+        }
+    }
+    Err(format!("无法启动本地登录回调服务：{last}"))
+}
+
+fn html_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn oauth_page(title: &str, detail: &str) -> String {
+    let title = html_escape(title);
+    let detail = html_escape(detail);
+    format!(
+        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <title>{title}</title><style>\
+         body{{font-family:system-ui,-apple-system,'Segoe UI',sans-serif;background:#0f172a;\
+         color:#e2e8f0;display:flex;min-height:100vh;align-items:center;justify-content:center}}\
+         .box{{background:#1e293b;padding:36px 44px;border-radius:16px;text-align:center;max-width:520px}}\
+         h1{{font-size:20px;margin:0 0 12px}}p{{color:#94a3b8;line-height:1.7;margin:0}}\
+         </style></head><body><div class=\"box\"><h1>{title}</h1><p>{detail}</p>\
+         <p>可以关闭此页面，回到启动器继续。</p></div></body></html>"
+    )
+}
+
+/// 等待浏览器跳转到 `/auth-response`，校验 state 后取出授权码。
+async fn wait_oauth_callback(
+    listener: TcpListener,
+    expected_state: &str,
+    cancel: Arc<AtomicBool>,
+) -> Result<String, String> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(900);
+    let mut socket = loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("登录已取消".to_string());
+        }
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return Err("登录超时（15 分钟），请重试".to_string());
+        }
+        match tokio::time::timeout(
+            left.min(std::time::Duration::from_secs(1)),
+            listener.accept(),
+        )
+        .await
+        {
+            Ok(Ok((socket, _))) => break socket,
+            Ok(Err(e)) => return Err(format!("本地登录回调失败：{e}")),
+            Err(_) => continue,
+        }
+    };
+    let mut buf = vec![0u8; 16 * 1024];
+    let read = tokio::time::timeout(std::time::Duration::from_secs(15), socket.read(&mut buf))
+        .await
+        .map_err(|_| "读取登录回调超时".to_string())?
+        .map_err(|e| format!("读取登录回调失败：{e}"))?;
+    let request = String::from_utf8_lossy(&buf[..read]);
+    let first_line = request.lines().next().unwrap_or("");
+    let target = first_line.split_whitespace().nth(1).unwrap_or("");
+
+    let (title, detail, result) =
+        if let Ok(url) = reqwest::Url::parse(&format!("http://localhost{target}")) {
+            let params: HashMap<String, String> = url.query_pairs().into_owned().collect();
+            if let Some(err) = params.get("error") {
+                let desc = params
+                    .get("error_description")
+                    .map(|s| s.as_str())
+                    .unwrap_or("微软未返回授权码");
+                (
+                    "登录未完成",
+                    desc.to_string(),
+                    Err(format!("登录未完成：{err}")),
+                )
+            } else if params.get("state").map(|s| s.as_str()) != Some(expected_state) {
+                (
+                    "登录校验失败",
+                    "state 不匹配，请回到启动器重新发起登录。".to_string(),
+                    Err("登录回调 state 校验失败".to_string()),
+                )
+            } else if let Some(code) = params.get("code") {
+                (
+                    "登录成功",
+                    "微软账号已授权，正在返回启动器…".to_string(),
+                    Ok(code.clone()),
+                )
+            } else {
+                (
+                    "登录未完成",
+                    "没有收到授权码，请回到启动器重试。".to_string(),
+                    Err("登录回调缺少授权码".to_string()),
+                )
+            }
+        } else {
+            (
+                "登录回调无效",
+                "无法解析浏览器的回调地址。".to_string(),
+                Err("登录回调地址无效".to_string()),
+            )
+        };
+
+    let body = oauth_page(title, &detail);
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = socket.write_all(response.as_bytes()).await;
+    let _ = socket.shutdown().await;
+    result
+}
+
+/// 浏览器授权码登录第一步：启动本地回调服务并返回微软授权页。
+#[tauri::command]
+pub async fn ms_login_authorization_start(
+    state: tauri::State<'_, MsAuthState>,
+) -> Result<MsAuthStart, String> {
+    let client_id = client_id()?;
+    let (port, listener) = bind_oauth_listener().await?;
+    let redirect_uri = format!("http://localhost:{port}/auth-response");
+    let state_token = random_urlsafe(32);
+    let code_verifier = random_urlsafe(64);
+    let challenge = pkce_challenge(&code_verifier);
+
+    let mut url = reqwest::Url::parse(MS_AUTHORIZE).map_err(|e| e.to_string())?;
+    url.query_pairs_mut()
+        .append_pair("client_id", &client_id)
+        .append_pair("response_type", "code")
+        .append_pair("redirect_uri", &redirect_uri)
+        .append_pair("scope", MS_SCOPE)
+        .append_pair("prompt", "select_account")
+        .append_pair("code_challenge", &challenge)
+        .append_pair("state", &state_token)
+        .append_pair("code_challenge_method", "S256");
+
+    let login_id = random_urlsafe(18);
+    let (tx, receiver) = oneshot::channel();
+    let expected_state = state_token.clone();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let task_cancel = cancel.clone();
+    tokio::spawn(async move {
+        let result = wait_oauth_callback(listener, &expected_state, task_cancel).await;
+        let _ = tx.send(result);
+    });
+    state
+        .cancels
+        .lock()
+        .map_err(|e| e.to_string())?
+        .insert(login_id.clone(), cancel);
+    state.pending.lock().map_err(|e| e.to_string())?.insert(
+        login_id.clone(),
+        PendingAuth {
+            receiver,
+            client_id,
+            code_verifier,
+            redirect_uri: redirect_uri.clone(),
+        },
+    );
+
+    Ok(MsAuthStart {
+        login_id,
+        auth_url: url.to_string(),
+        redirect_uri,
+    })
+}
+
+/// 取消尚未完成的浏览器授权会话：前端关闭弹窗时调用，立即释放本地回调端口。
+#[tauri::command]
+pub fn ms_login_authorization_cancel(
+    login_id: String,
+    state: tauri::State<'_, MsAuthState>,
+) -> Result<(), String> {
+    if let Some(cancel) = state
+        .cancels
+        .lock()
+        .map_err(|e| e.to_string())?
+        .remove(&login_id)
+    {
+        cancel.store(true, Ordering::Relaxed);
+    }
+    let _ = state
+        .pending
+        .lock()
+        .map_err(|e| e.to_string())?
+        .remove(&login_id);
+    Ok(())
+}
+
+/// 浏览器授权码登录第二步：等待回调、兑换令牌并完成 Xbox/Minecraft 链路。
+#[tauri::command]
+pub async fn ms_login_authorization_wait(
+    login_id: String,
+    state: tauri::State<'_, MsAuthState>,
+) -> Result<AccountView, String> {
+    let pending = state
+        .pending
+        .lock()
+        .map_err(|e| e.to_string())?
+        .remove(&login_id)
+        .ok_or_else(|| "登录会话不存在或已过期，请重新发起".to_string())?;
+
+    let result = finish_authorization(pending).await;
+    let _ = state
+        .cancels
+        .lock()
+        .map_err(|e| e.to_string())?
+        .remove(&login_id);
+    result
+}
+
+async fn finish_authorization(pending: PendingAuth) -> Result<AccountView, String> {
+    let code = tokio::time::timeout(std::time::Duration::from_secs(900), pending.receiver)
+        .await
+        .map_err(|_| "登录超时（15 分钟），请重试".to_string())?
+        .map_err(|_| "登录窗口已关闭，请重新发起".to_string())??;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(MS_LIVE_TOKEN)
+        .form(&[
+            ("client_id", pending.client_id.as_str()),
+            ("code", code.as_str()),
+            ("grant_type", "authorization_code"),
+            ("code_verifier", pending.code_verifier.as_str()),
+            ("redirect_uri", pending.redirect_uri.as_str()),
+            ("scope", MS_SCOPE),
+        ])
+        .send()
+        .await
+        .map_err(|e| format!("兑换微软令牌失败：{e}"))?;
+    let status = resp.status();
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(format!("兑换微软令牌失败：{}", short_error(&text)));
+    }
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let access_token = v
+        .get("access_token")
+        .and_then(|t| t.as_str())
+        .ok_or("微软未返回 access_token")?
+        .to_string();
+    let refresh_token = v
+        .get("refresh_token")
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .to_string();
+    let expires_in = v.get("expires_in").and_then(|t| t.as_u64()).unwrap_or(3600);
+
+    let account = complete_xbox_chain(&access_token, &refresh_token, expires_in).await?;
+    let saved = upsert(account)?;
+    Ok(AccountView::from(&saved))
 }
 
 /// 发起微软设备码登录。
@@ -591,7 +923,19 @@ async fn complete_xbox_chain(
         .ok_or("Minecraft 未返回 access_token")?
         .to_string();
 
-    // 4. 玩家档案（确认是否拥有游戏）
+    // 4. 检查游戏所有权。HMCL 也做这一步：仅凭 Minecraft 令牌可能拿到档案，
+    //    但账号不一定真正拥有 Java 版。
+    let entitlement_resp = client
+        .get("https://api.minecraftservices.com/entitlements/mcstore")
+        .bearer_auth(&mc_token)
+        .send()
+        .await
+        .map_err(|e| format!("检查游戏所有权失败：{e}"))?;
+    if !entitlement_resp.status().is_success() {
+        return Err("该微软账号未拥有 Minecraft: Java 版".into());
+    }
+
+    // 5. 玩家档案（确认是否拥有游戏）
     let profile_resp = client
         .get("https://api.minecraftservices.com/minecraft/profile")
         .bearer_auth(&mc_token)
@@ -621,7 +965,10 @@ async fn complete_xbox_chain(
         .and_then(|s| s.get("url"))
         .and_then(|v| v.as_str())
         .unwrap_or("")
-        .replace("http://textures.minecraft.net", "https://textures.minecraft.net");
+        .replace(
+            "http://textures.minecraft.net",
+            "https://textures.minecraft.net",
+        );
 
     Ok(Account {
         id: format!("ms-{}", format_uuid(uuid).replace('-', "")),
@@ -645,12 +992,11 @@ pub async fn refresh_microsoft(account: &Account) -> Result<Account, String> {
     }
     let client = reqwest::Client::new();
     let resp = client
-        .post(MS_TOKEN)
+        .post(MS_LIVE_TOKEN)
         .form(&[
             ("client_id", client_id.as_str()),
             ("grant_type", "refresh_token"),
             ("refresh_token", account.refresh_token.as_str()),
-            ("scope", MS_SCOPE),
         ])
         .send()
         .await
@@ -723,5 +1069,74 @@ mod tests {
         // Java 版 OfflinePlayer 的 UUID 计算规则。
         assert_eq!(offline_uuid("Steve").len(), 36);
         assert_ne!(offline_uuid("Steve"), offline_uuid("Alex"));
+    }
+
+    #[test]
+    fn pkce_matches_rfc_vector() {
+        // RFC 7636 附录 B 的示例。
+        assert_eq!(
+            pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+    }
+
+    #[test]
+    fn oauth_page_escapes_microsoft_error() {
+        let page = oauth_page("<script>", "\"x\" & y");
+        assert!(page.contains("&lt;script&gt;"));
+        assert!(page.contains("&quot;x&quot; &amp; y"));
+        assert!(!page.contains("<script>"));
+    }
+
+    #[tokio::test]
+    async fn oauth_callback_reads_code_and_checks_state() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(wait_oauth_callback(
+            listener,
+            "expected-state",
+            Arc::new(AtomicBool::new(false)),
+        ));
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        stream
+            .write_all(
+                b"GET /auth-response?code=the-code&state=expected-state HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut buf = [0u8; 256];
+        let _ = stream.read(&mut buf).await.unwrap();
+        assert_eq!(task.await.unwrap().unwrap(), "the-code");
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(wait_oauth_callback(
+            listener,
+            "expected-state",
+            Arc::new(AtomicBool::new(false)),
+        ));
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        stream
+            .write_all(
+                b"GET /auth-response?code=the-code&state=wrong HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let _ = stream.read(&mut buf).await.unwrap();
+        assert!(task.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn oauth_callback_cancel_stops_waiting() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let cancel = Arc::new(AtomicBool::new(true));
+        let err = wait_oauth_callback(listener, "expected-state", cancel)
+            .await
+            .unwrap_err();
+        assert!(err.contains("取消"));
     }
 }
