@@ -86,7 +86,6 @@ jobs:
         run: npm install -g @tauri-apps/cli@^2
 
       - name: 构建安装包
-        working-directory: src-tauri
         run: tauri build --target ${{ matrix.target }}
 
       - name: 归集产物
