@@ -128,7 +128,7 @@ function renderPlay(view) {
         <span class="avatar sm"></span>
         <div>
           <div class="account-name">${esc(a.name)}</div>
-          <div class="account-kind">${a.kind === 'offline' ? '离线登录' : '第三方账号'}</div>
+          <div class="account-kind">${kindLabel(a.kind)}</div>
         </div>
       </div>`)
     .join('');
@@ -140,12 +140,12 @@ function renderPlay(view) {
           <div class="avatar"></div>
           <div>
             <div class="account-name">${acc ? esc(acc.name) : '未登录'}</div>
-            <div class="account-kind">${acc ? (acc.kind === 'offline' ? '离线登录' : '第三方账号') : '请添加账号'}</div>
+            <div class="account-kind">${acc ? kindLabel(acc.kind) : '请添加账号'}</div>
           </div>
         </div>
 
         <div class="account-list">${accRows || '<div class="muted">暂无账号</div>'}</div>
-        <button class="btn secondary" id="btn-add-account">添加离线账号</button>
+        <button class="btn secondary" id="btn-add-account">添加账号</button>
         <button class="btn" id="btn-export-log">导出游戏日志</button>
 
         <div class="detail-box">
@@ -222,8 +222,13 @@ const GAME_LANGUAGES = [
 
 // 关闭弹窗并清理遮罩。
 function closeModal() {
-  const mask = document.getElementById('modal-mask');
-  if (mask) mask.remove();
+  // 可能残留多个遮罩（反复开关弹窗时），全部移除避免挡住点击。
+  document.querySelectorAll('#modal-mask').forEach((m) => m.remove());
+}
+
+function closeBtnHandler(mask) {
+  const btn = mask.querySelector('#acc-cancel, #set-cancel');
+  if (btn) btn.onclick = () => { stopMsPoll(); closeModal(); };
 }
 
 async function openInstanceSettings() {
@@ -283,15 +288,204 @@ async function openInstanceSettings() {
   };
 }
 
+function kindLabel(kind) {
+  if (kind === 'offline') return '离线登录';
+  if (kind === 'microsoft') return '微软正版';
+  if (kind === 'thirdparty') return '第三方外置登录';
+  return '账号';
+}
+
+/* ---------------- 添加账号（离线 / 第三方 / 微软） ---------------- */
+let msPollTimer = null;
+
+function stopMsPoll() {
+  if (msPollTimer) {
+    clearInterval(msPollTimer);
+    msPollTimer = null;
+  }
+}
+
 async function addAccountDialog() {
-  const name = prompt('输入离线玩家名：');
-  if (!name) return;
+  stopMsPoll();
+  const cfg = state.config || {};
+  const hasClientId = !!(cfg.microsoft_client_id && cfg.microsoft_client_id.trim());
+
+  const mask = document.createElement('div');
+  mask.id = 'modal-mask';
+  mask.className = 'modal-mask';
+  mask.innerHTML = `
+    <div class="modal-card">
+      <div class="modal-title">添加账号</div>
+      <div class="tabs" id="acc-tabs">
+        <button class="tab active" data-tab="offline">离线登录</button>
+        <button class="tab" data-tab="thirdparty">第三方登录</button>
+        <button class="tab" data-tab="microsoft">微软正版</button>
+      </div>
+      <div class="modal-body">
+        <div class="acc-pane" data-pane="offline">
+          <div class="field">
+            <label>玩家名（1–16 字符）</label>
+            <input type="text" id="acc-name" placeholder="例如 Steve" maxlength="16" />
+          </div>
+          <div class="dim">离线账号仅用于单人游戏与离线服务器，UUID 由玩家名推导。</div>
+        </div>
+
+        <div class="acc-pane hidden" data-pane="thirdparty">
+          <div class="field">
+            <label>认证服务器地址</label>
+            <input type="text" id="acc-server" placeholder="https://littleskin.cn/api/yggdrasil" />
+          </div>
+          <div class="field">
+            <label>邮箱 / 用户名</label>
+            <input type="text" id="acc-user" placeholder="you@example.com" />
+          </div>
+          <div class="field">
+            <label>密码</label>
+            <input type="password" id="acc-pass" placeholder="只在登录时使用，不会保存" />
+          </div>
+          <div class="dim">支持 authlib-injector / Yggdrasil 协议的外置登录服务器；密码不落盘，只保存 accessToken。</div>
+        </div>
+
+        <div class="acc-pane hidden" data-pane="microsoft">
+          ${hasClientId ? `
+          <div class="dim">点击「开始登录」后会给出一个代码，在浏览器打开链接输入代码即可授权，无需输入密码。</div>
+          <div id="ms-box" class="ms-box hidden">
+            <div>在浏览器打开：<b id="ms-uri"></b></div>
+            <div>输入代码：<b class="ms-code" id="ms-code"></b></div>
+            <div class="dim" id="ms-status">等待授权…</div>
+          </div>` : `
+          <div class="dim">
+            微软登录需要一个 Azure 应用的客户端 ID（公共客户端 + 设备码流），
+            请先到「设置 → 微软登录」填写后再回来。
+          </div>`}
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn secondary" id="acc-cancel">取消</button>
+        <button class="btn hidden" id="acc-goset">去设置</button>
+        <button class="btn" id="acc-submit">确认添加</button>
+      </div>
+    </div>`;
+  mask.addEventListener('click', (e) => { if (e.target === mask) { stopMsPoll(); closeModal(); } });
+  document.body.appendChild(mask);
+
+  const submit = mask.querySelector('#acc-submit');
+  const goset = mask.querySelector('#acc-goset');
+  let activeTab = 'offline';
+
+  // 微软登录未配置 Client ID 时，只在该标签页把主按钮换成「去设置」。
+  const syncFooter = () => {
+    const msBlocked = activeTab === 'microsoft' && !hasClientId;
+    goset.classList.toggle('hidden', !msBlocked);
+    submit.classList.toggle('hidden', msBlocked);
+    if (!msBlocked) {
+      submit.disabled = false;
+      submit.textContent = activeTab === 'microsoft' ? '开始登录' : '确认添加';
+    }
+  };
+
+  mask.querySelectorAll('.tab').forEach((btn) => {
+    btn.onclick = () => {
+      activeTab = btn.dataset.tab;
+      mask.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b === btn));
+      mask.querySelectorAll('.acc-pane').forEach((p) => p.classList.toggle('hidden', p.dataset.pane !== activeTab));
+      if (msPollTimer && activeTab !== 'microsoft') stopMsPoll();
+      syncFooter();
+    };
+  });
+  syncFooter();
+  closeBtnHandler(mask);
+
+  goset.onclick = () => {
+    stopMsPoll();
+    closeModal();
+    switchView('settings');
+  };
+
+  submit.onclick = async () => {
+    try {
+      if (activeTab === 'offline') {
+        const name = mask.querySelector('#acc-name').value.trim();
+        if (!name) { toast('请输入玩家名'); return; }
+        await call('add_offline_account', { name });
+      } else if (activeTab === 'thirdparty') {
+        const server = mask.querySelector('#acc-server').value.trim();
+        const user = mask.querySelector('#acc-user').value.trim();
+        const pass = mask.querySelector('#acc-pass').value;
+        if (!server || !user || !pass) { toast('请填写服务器地址、账号与密码'); return; }
+        submit.disabled = true;
+        submit.textContent = '登录中…';
+        await call('third_party_login', { server, username: user, password: pass });
+      } else {
+        await startMsLogin(mask, submit);
+        return;
+      }
+      await refreshAccountsAndClose('账号已添加');
+    } catch (_) {
+      submit.disabled = false;
+      submit.textContent = activeTab === 'microsoft' ? '开始登录' : '确认添加';
+    }
+  };
+}
+
+async function refreshAccountsAndClose(msg) {
+  state.accounts = await call('list_accounts');
+  closeModal();
+  render();
+  toast(msg);
+}
+
+async function startMsLogin(mask, submit) {
+  const box = mask.querySelector('#ms-box');
+  const codeEl = mask.querySelector('#ms-code');
+  const uriEl = mask.querySelector('#ms-uri');
+  const statusEl = mask.querySelector('#ms-status');
+  if (msPollTimer) { stopMsPoll(); }
+
+  submit.disabled = true;
+  submit.textContent = '获取代码…';
+  let info;
   try {
-    await call('add_offline_account', { name });
-    state.accounts = await call('list_accounts');
-    render();
-    toast('账号已添加');
-  } catch (_) { /* 错误已提示 */ }
+    info = await call('ms_login_start');
+  } catch (_) {
+    submit.disabled = false;
+    submit.textContent = '开始登录';
+    return;
+  }
+  box.classList.remove('hidden');
+  codeEl.textContent = info.userCode;
+  uriEl.textContent = info.verificationUri;
+  statusEl.textContent = `等待授权…（${Math.round(info.expiresIn / 60)} 分钟内有效）`;
+  submit.textContent = '等待授权…';
+
+  const deadline = Date.now() + info.expiresIn * 1000;
+  let interval = Math.max(2, info.interval || 5) * 1000;
+
+  const tick = async () => {
+    if (Date.now() > deadline) {
+      stopMsPoll();
+      statusEl.textContent = '设备码已过期，请重新开始。';
+      submit.disabled = false;
+      submit.textContent = '重新开始';
+      return;
+    }
+    try {
+      const res = await call('ms_login_poll', { deviceCode: info.deviceCode });
+      if (res.status === 'done') {
+        stopMsPoll();
+        await refreshAccountsAndClose(`已登录微软账号：${res.account.name}`);
+      } else if (res.status === 'slowDown') {
+        interval += 3000;
+        statusEl.textContent = '等待授权…（已放慢轮询）';
+      }
+    } catch (err) {
+      stopMsPoll();
+      statusEl.textContent = typeof err === 'string' ? err : '登录失败';
+      submit.disabled = false;
+      submit.textContent = '重新开始';
+    }
+  };
+  msPollTimer = setInterval(tick, interval);
 }
 
 async function launchSelected() {
@@ -565,6 +759,14 @@ function renderSettings(view) {
           <option value="rainy" ${c.weather === 'rainy' ? 'selected' : ''}>雨天</option>
         </select>
       </div>
+      <div class="field">
+        <label>微软登录 Client ID（Azure 应用客户端 ID）</label>
+        <input type="text" id="cfg-msid" value="${esc(c.microsoft_client_id || '')}" placeholder="00000000-0000-0000-0000-000000000000" />
+        <div class="dim">
+          在 Azure 门户注册应用：账户类型选「个人 Microsoft 账户」，开启「允许公共客户端流」，
+          然后把这个应用的客户端 ID 填到这里；注册页 https://portal.azure.com/#blade/Microsoft_AAD_RegisteredApps/ApplicationsListBlade
+        </div>
+      </div>
       <button class="btn" id="cfg-save" style="width:auto;">保存设置</button>
     </div>`;
 
@@ -582,6 +784,7 @@ function renderSettings(view) {
       max_memory_mb: maxMem,
       jvm_args: $('#cfg-jvm').value,
       weather: $('#cfg-weather').value,
+      microsoft_client_id: $('#cfg-msid').value.trim(),
     };
     await call('save_config', { config: next });
     state.config = await call('get_config');

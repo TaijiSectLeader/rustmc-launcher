@@ -19,11 +19,16 @@
 - **原版下载与启动**：拉取 Mojang 版本清单，下载客户端 jar、全部依赖库、资源索引与 objects、解压原生库，组装完整 classpath 与官方参数后启动；支持断点续传与 SHA-1 校验。
 - **Java 自动匹配**：优先读版本 JSON 的 `javaVersion`，回退到版本规则表；跨平台检测（Linux / Windows / macOS），探测带超时。
 - **Fabric / Quilt 安装**：拉取官方 profile JSON（`inheritsFrom` 继承原版），合并版本描述并补齐加载器依赖，可直接启动。
-- **账号**：离线账号增删与切换，生成合法离线 UUID。
+- **账号（三种登录方式，均永久保存）**：
+  - **离线登录**：输入玩家名即可，按 Java 规范生成离线 UUID；重启后仍在。
+  - **第三方外置登录**：填认证服务器地址（authlib-injector / Yggdrasil 协议，如 `https://littleskin.cn/api/yggdrasil`）、邮箱与密码登录，自动取角色 UUID 与 accessToken；密码不落盘。启动时自动下载并挂载 authlib-injector（官方分发站 + SHA-256 校验），可直接进外置服务器。
+  - **微软正版**：设备码流程（浏览器输入代码授权，不在启动器里输密码），走 Xbox Live → XSTS → Minecraft Services 全链路，校验是否拥有 Java 版；accessToken 两小时过期，启动前用 refresh_token 自动续期。
+  - 账号按 UUID 去重，令牌 / UUID / 认证服务器全部写入 `accounts.json`，重启启动器后账号与登录态都还在。
+- **设置 → 微软登录**：填入 Azure 应用（公共客户端 + 设备码流）的 Client ID 后即可使用微软登录；未配置时会明确提示。
 - **内容检索**：Modrinth 与 CurseForge（MCIM 免 key 镜像）双来源，模组 / 整合包 / 光影 / 资源包 / 世界分类；条目带图标，直连失败时由后端代取并缓存。
 - **实例设置**：每个实例可单独选游戏语言（16 种），并可跳过首次启动的旁白 / 无障碍选项页；设置直接写入 `options.txt`（`lang`、`onboardAccessibility`、`tutorialStep`、`skipMultiplayerWarning`），启动前自动兜底，玩家在游戏内改过的语言不会被强行覆盖。
 - **下载加速**：线程数可设 1–256；单文件自动按 `Range` 分片多线程（≥1MB 才切，片下限 256KB），服务器不支持分片时自动退回单连接；全程流式落盘不占内存，SHA-1 校验后原子改名。
-- **设置**：下载线程、内存、JVM 参数、背景天气。
+- **设置**：下载线程、内存、JVM 参数、背景天气、微软登录 Client ID。
 - **AI 助手**：可配置 OpenAI 兼容接口。
 
 ## 技术栈
@@ -77,7 +82,6 @@ cargo test e2e_provision -- --ignored   # 真实下载完整版本依赖（联�
 
 ## 尚未接入
 
-- 微软正版设备码登录（当前仅离线账号）
 - Forge / NeoForge / LiteLoader 安装器（依赖安装器处理器链）
 - CurseForge 条目版本文件下载（搜索已可用）
 - 子进程日志实时转发与退出码收集

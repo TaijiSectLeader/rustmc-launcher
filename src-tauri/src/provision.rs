@@ -408,11 +408,10 @@ impl Placeholders {
         assets_dir: &Path,
         asset_index: &str,
         version_type: &str,
-        username: &str,
-        uuid: &str,
+        session: &crate::accounts::Session,
     ) -> Self {
         let mut values = HashMap::new();
-        values.insert("auth_player_name".to_string(), username.to_string());
+        values.insert("auth_player_name".to_string(), session.name.clone());
         values.insert("version_name".to_string(), version_id.to_string());
         values.insert(
             "game_directory".to_string(),
@@ -426,11 +425,14 @@ impl Placeholders {
             "assets_index_name".to_string(),
             asset_index.to_string(),
         );
-        values.insert("auth_uuid".to_string(), uuid.to_string());
-        values.insert("auth_access_token".to_string(), "offline".to_string());
+        values.insert("auth_uuid".to_string(), session.uuid.replace('-', ""));
+        values.insert(
+            "auth_access_token".to_string(),
+            session.access_token.clone(),
+        );
         values.insert("clientid".to_string(), String::new());
         values.insert("auth_xuid".to_string(), String::new());
-        values.insert("user_type".to_string(), "legacy".to_string());
+        values.insert("user_type".to_string(), session.user_type.clone());
         values.insert("version_type".to_string(), version_type.to_string());
         values.insert(
             "natives_directory".to_string(),
@@ -570,6 +572,23 @@ pub async fn provision(
     version_id: &str,
     username: &str,
     uuid: &str,
+    app: Option<&tauri::AppHandle>,
+) -> Result<Provisioned, String> {
+    // 兼容旧调用：按离线会话供给。
+    let session = crate::accounts::Session {
+        name: username.to_string(),
+        uuid: uuid.to_string(),
+        access_token: "offline".into(),
+        user_type: "legacy".into(),
+        auth_server: String::new(),
+    };
+    provision_with_session(version_id, &session, app).await
+}
+
+/// 带登录会话的依赖供给：把真实 accessToken / UUID / userType 写进启动参数。
+pub async fn provision_with_session(
+    version_id: &str,
+    session: &crate::accounts::Session,
     app: Option<&tauri::AppHandle>,
 ) -> Result<Provisioned, String> {
     let meta = crate::versions::load_instance(version_id)
@@ -795,8 +814,7 @@ pub async fn provision(
         &assets_root,
         &prov.asset_index,
         &prov.version_type,
-        username,
-        uuid,
+        session,
     );
 
     // 6. JVM 参数。
@@ -907,8 +925,13 @@ mod tests {
             Path::new("/tmp/assets"),
             "5",
             "release",
-            "Steve",
-            "uuid-1",
+            &crate::accounts::Session {
+                name: "Steve".into(),
+                uuid: "uuid-1".into(),
+                access_token: "offline".into(),
+                user_type: "legacy".into(),
+                auth_server: String::new(),
+            },
         );
         assert_eq!(ph.expand("--username ${auth_player_name}"), "--username Steve");
         assert_eq!(ph.expand("--version ${version_name}"), "--version 1.20.4");
@@ -1013,7 +1036,7 @@ mod tests {
                 .expect("依赖供给失败");
 
             let dir = crate::versions::instance_dir(version);
-            let mut cmd = crate::launch::build_command(&java, &prov, 1024, 2048, "");
+            let mut cmd = crate::launch::build_command(&java, &prov, 1024, 2048, "", None);
             cmd.current_dir(&dir)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())

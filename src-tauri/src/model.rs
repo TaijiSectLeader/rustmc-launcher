@@ -5,7 +5,10 @@
 use serde::{Deserialize, Serialize};
 
 /// 账号条目。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// 令牌与 UUID 都持久化在 `accounts.json` 里，重启后仍可直接启动；
+/// `#[serde(default)]` 保证旧版本只存了 id/name/kind/selected 的账号也能加载。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Account {
     pub id: String,
     pub name: String,
@@ -13,6 +16,21 @@ pub struct Account {
     pub kind: String,
     /// 是否为当前选中账号。
     pub selected: bool,
+    /// 正版 / 外置登录返回的玩家 UUID；离线账号为按名字推导的值。
+    #[serde(default)]
+    pub uuid: String,
+    /// 游戏会话令牌；离线账号为占位值 offline。
+    #[serde(default)]
+    pub access_token: String,
+    /// 微软 refresh_token（用于自动续期）。
+    #[serde(default)]
+    pub refresh_token: String,
+    /// 令牌过期时间（Unix 秒），0 表示不过期 / 未知。
+    #[serde(default)]
+    pub expires_at: u64,
+    /// 第三方认证服务器地址（authlib-injector 根地址）。
+    #[serde(default)]
+    pub auth_server: String,
 }
 
 /// 本地已安装版本 / 实例条目。

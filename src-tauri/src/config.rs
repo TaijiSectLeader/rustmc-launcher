@@ -26,6 +26,8 @@ pub struct AppConfig {
     pub content_sources: Vec<String>,
     /// 背景天气：sunny（晴）/ rainy（雨）。时段由本地时间自动判定。
     pub weather: String,
+    /// 微软登录使用的 Azure 应用客户端 ID（公共客户端，设备码流）。
+    pub microsoft_client_id: String,
 }
 
 impl Default for AppConfig {
@@ -41,6 +43,7 @@ impl Default for AppConfig {
             ai_model: String::new(),
             content_sources: vec!["modrinth".into()],
             weather: "sunny".into(),
+            microsoft_client_id: String::new(),
         }
     }
 }

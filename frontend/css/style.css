@@ -353,3 +353,37 @@ body::before {
   background: rgba(255, 255, 255, 0.08);
   flex: 0 0 auto;
 }
+
+/* 通用隐藏 */
+.hidden { display: none !important; }
+
+/* 弹窗标签页 */
+.tabs { display: flex; gap: 8px; margin-bottom: 16px; }
+.tabs .tab {
+  flex: 1;
+  padding: 8px 10px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--text-dim);
+  font-size: 13px;
+  cursor: pointer;
+}
+.tabs .tab.active {
+  background: var(--btn-blue);
+  border-color: var(--btn-blue);
+  color: #fff;
+}
+.acc-pane.hidden { display: none; }
+.ms-box {
+  margin-top: 12px;
+  padding: 12px;
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+}
+.ms-box.hidden { display: none; }
+.ms-code { font-size: 20px; letter-spacing: 2px; color: var(--cyan); }

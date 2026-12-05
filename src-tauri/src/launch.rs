@@ -71,19 +71,23 @@ pub async fn launch_version(
 
     let cfg = crate::config::load();
 
-    // 解析启动账号名（离线 / 第三方账号使用玩家名）。
-    let account = accounts::list_accounts()
-        .into_iter()
-        .find(|a| a.id == account_id)
-        .or_else(|| accounts::list_accounts().into_iter().find(|a| a.selected));
-    let username = account
-        .as_ref()
-        .map(|a| a.name.clone())
-        .unwrap_or_else(|| "Player".into());
-    let uuid = accounts::offline_uuid(&username);
+    // 解析启动会话：离线用占位令牌，微软 / 第三方用真实令牌。
+    let mut session = accounts::session_for(&account_id).unwrap_or(accounts::Session {
+        name: "Player".into(),
+        uuid: accounts::offline_uuid("Player"),
+        access_token: "offline".into(),
+        user_type: "legacy".into(),
+        auth_server: String::new(),
+    });
+    // 微软令牌两小时过期，启动前过期则自动续期。
+    if let Some(account) = accounts::find_account(&account_id)
+        && account.kind == "microsoft"
+    {
+        session.access_token = accounts::ensure_fresh_token(&account).await?;
+    }
 
     // 供给依赖（已下载过的文件会按校验和跳过）。
-    let prov = provision::provision(&version_id, &username, &uuid, Some(&app)).await?;
+    let prov = provision::provision_with_session(&version_id, &session, Some(&app)).await?;
 
     let required = prov
         .java_major
@@ -108,7 +112,15 @@ pub async fn launch_version(
     // 启动前兜底写入语言与跳过开场提示，保证首次进入不会是英文 + 引导页。
     crate::options::ensure_prelaunch(&version_id)?;
 
-    let mut cmd = build_command(&java.path, &prov, min, max, &jvm_args);
+    // 第三方外置登录需要挂 authlib-injector，否则客户端仍走 Mojang 认证。
+    let agent_arg = if session.auth_server.is_empty() {
+        None
+    } else {
+        let jar = crate::authlib::ensure_jar().await?;
+        Some(format!("-javaagent:{}={}", jar.display(), session.auth_server))
+    };
+
+    let mut cmd = build_command(&java.path, &prov, min, max, &jvm_args, agent_arg.as_deref());
     cmd.current_dir(versions::instance_dir(&version_id));
 
     // Windows 下不额外弹出控制台窗口。
@@ -130,12 +142,16 @@ pub fn build_command(
     min_memory_mb: u32,
     max_memory_mb: u32,
     extra_jvm_args: &str,
+    agent_arg: Option<&str>,
 ) -> Command {
     let mut cmd = Command::new(java_path);
     cmd.arg(format!("-Xms{min_memory_mb}M"))
         .arg(format!("-Xmx{max_memory_mb}M"));
     for arg in extra_jvm_args.split_whitespace() {
         cmd.arg(arg);
+    }
+    if let Some(agent) = agent_arg {
+        cmd.arg(agent);
     }
     for arg in &prov.jvm_args {
         cmd.arg(arg);
@@ -145,4 +161,57 @@ pub fn build_command(
         cmd.arg(arg);
     }
     cmd
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_prov() -> provision::Provisioned {
+        provision::Provisioned {
+            classpath: "a.jar".into(),
+            natives_dir: std::path::PathBuf::from("/tmp/natives"),
+            assets_dir: std::path::PathBuf::from("/tmp/assets"),
+            asset_index: "1.20.4".into(),
+            main_class: "net.minecraft.client.main.Main".into(),
+            java_major: Some(17),
+            jvm_args: vec!["-Djava.library.path=/tmp/natives".into()],
+            game_args: vec!["--username".into(), "Steve".into()],
+            version_type: "release".into(),
+        }
+    }
+
+    #[test]
+    fn agent_arg_goes_before_main_class() {
+        let prov = dummy_prov();
+        let cmd = build_command(
+            "java",
+            &prov,
+            1024,
+            2048,
+            "",
+            Some("-javaagent:/tmp/authlib-injector.jar=https://example.com/api/yggdrasil"),
+        );
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        let agent = args.iter().position(|a| a.starts_with("-javaagent:")).unwrap();
+        let main = args
+            .iter()
+            .position(|a| a == "net.minecraft.client.main.Main")
+            .unwrap();
+        assert!(agent < main, "javaagent 必须在主类之前：{args:?}");
+    }
+
+    #[test]
+    fn no_agent_arg_for_offline() {
+        let prov = dummy_prov();
+        let cmd = build_command("java", &prov, 1024, 2048, "", None);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert!(!args.iter().any(|a| a.starts_with("-javaagent:")));
+    }
 }

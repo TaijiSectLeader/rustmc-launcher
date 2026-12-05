@@ -13,6 +13,7 @@
 //! - `ai`：AI 助手对话
 
 mod accounts;
+mod authlib;
 mod ai;
 mod config;
 mod content;
@@ -36,7 +37,9 @@ pub fn run() {
             // 账号
             accounts::list_accounts,
             accounts::add_offline_account,
-            accounts::add_third_party_account,
+            accounts::third_party_login,
+            accounts::ms_login_start,
+            accounts::ms_login_poll,
             accounts::select_account,
             accounts::remove_account,
             // 版本
