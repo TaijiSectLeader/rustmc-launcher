@@ -9,8 +9,12 @@ use crate::paths;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
-    /// 下载并发线程数。
+    /// 旧版下载线程数：仅用于兼容旧配置，新版本分别读取下面两个字段。
     pub download_threads: u32,
+    /// 单个文件内部的分片线程数（HTTP Range，0 表示沿用旧配置）。
+    pub download_file_threads: u32,
+    /// 同时下载多少个文件（0 表示沿用旧配置）。
+    pub download_task_threads: u32,
     /// 最小 / 最大内存（MB）。
     pub min_memory_mb: u32,
     pub max_memory_mb: u32,
@@ -34,6 +38,9 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             download_threads: 4,
+            // 0 表示旧配置没有这两个字段，读取时回落到 download_threads。
+            download_file_threads: 0,
+            download_task_threads: 0,
             min_memory_mb: 512,
             max_memory_mb: 2048,
             jvm_args: String::new(),
@@ -49,10 +56,39 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    /// 实际使用的下载线程数：收敛到 1–256，越界值不会让下载器停摆。
-    pub fn threads(&self) -> usize {
-        crate::download::clamp_threads(self.download_threads as usize)
+    /// 旧版只有一个下载线程数；升级时把它作为两个新设置的初始值，
+    /// 但最多取 8。否则旧配置里的 256 会变成 256×256 个并发连接。
+    fn legacy_threads(&self) -> u32 {
+        if self.download_threads == 0 {
+            4
+        } else {
+            self.download_threads.min(8)
+        }
     }
+
+    /// 单个文件内部的分片线程数（1–256）。
+    ///
+    /// 新配置优先用 `download_file_threads`；旧配置没有该字段时沿用
+    /// 旧 `download_threads`（最多 8，避免升级后连接数爆炸）。
+    pub fn file_threads(&self) -> usize {
+        let value = if self.download_file_threads == 0 {
+            self.legacy_threads()
+        } else {
+            self.download_file_threads
+        };
+        crate::download::clamp_threads(value as usize)
+    }
+
+    /// 同时下载的文件数（1–256）。
+    pub fn task_threads(&self) -> usize {
+        let value = if self.download_task_threads == 0 {
+            self.legacy_threads()
+        } else {
+            self.download_task_threads
+        };
+        crate::download::clamp_threads(value as usize)
+    }
+
 }
 
 /// 读取配置；文件缺失或损坏时返回默认配置。
@@ -77,4 +113,57 @@ pub fn get_config() -> AppConfig {
 #[tauri::command]
 pub fn save_config(config: AppConfig) -> Result<(), String> {
     save(&config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_thread_setting_is_shared_by_both_limits() {
+        let cfg = AppConfig {
+            download_threads: 8,
+            download_file_threads: 0,
+            download_task_threads: 0,
+            ..Default::default()
+        };
+        assert_eq!(cfg.file_threads(), 8);
+        assert_eq!(cfg.task_threads(), 8);
+    }
+
+    #[test]
+    fn legacy_large_thread_setting_is_capped_on_upgrade() {
+        let cfg = AppConfig {
+            download_threads: 256,
+            download_file_threads: 0,
+            download_task_threads: 0,
+            ..Default::default()
+        };
+        assert_eq!(cfg.file_threads(), 8);
+        assert_eq!(cfg.task_threads(), 8);
+    }
+
+    #[test]
+    fn split_thread_settings_are_independent() {
+        let cfg = AppConfig {
+            download_threads: 8,
+            download_file_threads: 2,
+            download_task_threads: 6,
+            ..Default::default()
+        };
+        assert_eq!(cfg.file_threads(), 2);
+        assert_eq!(cfg.task_threads(), 6);
+    }
+
+    #[test]
+    fn thread_settings_are_clamped() {
+        let cfg = AppConfig {
+            download_threads: 4,
+            download_file_threads: 9999,
+            download_task_threads: 0,
+            ..Default::default()
+        };
+        assert_eq!(cfg.file_threads(), crate::download::MAX_THREADS);
+        assert_eq!(cfg.task_threads(), 4);
+    }
 }

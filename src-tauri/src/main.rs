@@ -14,6 +14,7 @@
 
 mod accounts;
 mod authlib;
+mod avatar;
 mod ai;
 mod config;
 mod content;
@@ -46,6 +47,9 @@ pub fn run() {
             accounts::ms_login_poll,
             accounts::select_account,
             accounts::remove_account,
+            accounts::refresh_account,
+            avatar::get_account_avatar,
+            open_external_url,
             // 版本
             versions::get_manifest,
             versions::list_local_versions,
@@ -79,6 +83,70 @@ pub fn run() {
         .expect("启动器运行失败");
 }
 
+/// 校验微软登录链接：https + 微软官方域名（含子域）。
+fn validate_login_url(url: &str) -> Result<reqwest::Url, String> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| "登录链接无效".to_string())?;
+    if parsed.scheme() != "https" {
+        return Err("登录链接必须使用 https".into());
+    }
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let allowed = [
+        "microsoft.com",
+        "microsoftonline.com",
+        "live.com",
+        "microsoftonline.cn",
+    ];
+    if !allowed.iter().any(|d| host == *d || host.ends_with(&format!(".{d}"))) {
+        return Err("不支持的登录链接域名".into());
+    }
+    Ok(parsed)
+}
+
+/// 用系统默认浏览器打开微软登录页。
+///
+/// 只允许微软官方域名，避免前端把任意 URL 传给系统 shell。
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let parsed = validate_login_url(&url)?;
+
+    #[cfg(target_os = "windows")]
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "start", "", parsed.as_str()])
+        .status();
+    #[cfg(target_os = "macos")]
+    let status = std::process::Command::new("open").arg(parsed.as_str()).status();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let status = std::process::Command::new("xdg-open")
+        .arg(parsed.as_str())
+        .status();
+
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        Ok(_) => Err("系统浏览器启动失败".into()),
+        Err(e) => Err(format!("系统浏览器启动失败：{e}")),
+    }
+}
+
 fn main() {
     run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_url_allows_microsoft_domains() {
+        assert!(validate_login_url("https://microsoft.com/link").is_ok());
+        assert!(validate_login_url("https://login.microsoftonline.com/common/oauth2/deviceauth").is_ok());
+        assert!(validate_login_url("https://account.live.com/").is_ok());
+    }
+
+    #[test]
+    fn login_url_rejects_lookalikes_and_http() {
+        assert!(validate_login_url("https://microsoft.com.evil.example/").is_err());
+        assert!(validate_login_url("https://evil-microsoft.com/").is_err());
+        assert!(validate_login_url("http://microsoft.com/link").is_err());
+        assert!(validate_login_url("javascript:alert(1)").is_err());
+    }
 }

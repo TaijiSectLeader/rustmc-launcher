@@ -72,6 +72,11 @@ pub fn cache_dir() -> PathBuf {
     sub("cache")
 }
 
+/// 玩家皮肤 / 头像缓存目录。
+pub fn skins_dir() -> PathBuf {
+    sub("skins")
+}
+
 /// 启动器主配置文件路径。
 pub fn config_file() -> PathBuf {
     root_dir().join("launcher.json")

@@ -31,6 +31,39 @@ pub struct Account {
     /// 第三方认证服务器地址（authlib-injector 根地址）。
     #[serde(default)]
     pub auth_server: String,
+    /// 官方档案里的皮肤纹理地址（微软账号登录时写入，头像缓存用）。
+    #[serde(default)]
+    pub skin_url: String,
+}
+
+/// 返回给前端的账号视图：不含 access_token / refresh_token。
+///
+/// 令牌只留在后端和 `accounts.json` 中，避免被页面脚本或调试工具直接读走。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AccountView {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub selected: bool,
+    pub uuid: String,
+    pub expires_at: u64,
+    pub auth_server: String,
+    pub skin_url: String,
+}
+
+impl From<&Account> for AccountView {
+    fn from(a: &Account) -> Self {
+        Self {
+            id: a.id.clone(),
+            name: a.name.clone(),
+            kind: a.kind.clone(),
+            selected: a.selected,
+            uuid: a.uuid.clone(),
+            expires_at: a.expires_at,
+            auth_server: a.auth_server.clone(),
+            skin_url: a.skin_url.clone(),
+        }
+    }
 }
 
 /// 本地已安装版本 / 实例条目。
@@ -116,4 +149,25 @@ pub struct TaskRecord {
     pub status: String,
     pub progress: u8,
     pub detail: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_view_does_not_expose_tokens() {
+        let account = Account {
+            id: "acc".into(),
+            name: "Steve".into(),
+            kind: "microsoft".into(),
+            access_token: "super-secret-access".into(),
+            refresh_token: "super-secret-refresh".into(),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&AccountView::from(&account)).unwrap();
+        assert!(!json.contains("super-secret"));
+        assert!(!json.contains("access_token"));
+        assert!(!json.contains("refresh_token"));
+    }
 }

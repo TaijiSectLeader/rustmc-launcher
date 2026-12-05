@@ -11,7 +11,7 @@ use sha1::Digest;
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::model::Account;
+use crate::model::{Account, AccountView};
 use crate::paths;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -20,7 +20,14 @@ struct AccountStore {
 }
 
 fn load_store() -> AccountStore {
-    match fs::read_to_string(paths::accounts_file()) {
+    let path = paths::accounts_file();
+    // 老版本可能以 0644 落盘；启动时顺手收紧权限。
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    match fs::read_to_string(&path) {
         Ok(text) => {
             let mut store = serde_json::from_str::<AccountStore>(&text).unwrap_or_default();
             // 老版本账号没有 uuid / token，这里补一次，避免启动时参数为空。
@@ -40,7 +47,15 @@ fn load_store() -> AccountStore {
 
 fn persist(store: &AccountStore) -> Result<(), String> {
     let text = serde_json::to_string_pretty(store).map_err(|e| e.to_string())?;
-    fs::write(paths::accounts_file(), text).map_err(|e| e.to_string())
+    let path = paths::accounts_file();
+    fs::write(&path, text).map_err(|e| e.to_string())?;
+    // 账号文件里有可续期令牌，Unix 下只允许当前用户读写。
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
 }
 
 fn now_secs() -> u64 {
@@ -134,12 +149,12 @@ pub fn find_account(id: &str) -> Option<Account> {
 }
 
 #[tauri::command]
-pub fn list_accounts() -> Vec<Account> {
-    load_store().accounts
+pub fn list_accounts() -> Vec<AccountView> {
+    load_store().accounts.iter().map(AccountView::from).collect()
 }
 
 #[tauri::command]
-pub fn add_offline_account(name: String) -> Result<Account, String> {
+pub fn add_offline_account(name: String) -> Result<AccountView, String> {
     let name = name.trim().to_string();
     if name.is_empty() {
         return Err("玩家名不能为空".into());
@@ -162,7 +177,7 @@ pub fn add_offline_account(name: String) -> Result<Account, String> {
     };
     store.accounts.push(account.clone());
     persist(&store)?;
-    Ok(account)
+    Ok(AccountView::from(&account))
 }
 
 /// 用一个已完成的登录结果写入/更新账号（同 UUID 视为同一账号，更新令牌）。
@@ -176,6 +191,10 @@ fn upsert(account: Account) -> Result<Account, String> {
     {
         account.id = existing.id.clone();
         account.selected = existing.selected;
+        // 新登录结果没带皮肤地址时，保留上次缓存到的官方纹理。
+        if account.skin_url.is_empty() {
+            account.skin_url = existing.skin_url.clone();
+        }
         *existing = account.clone();
     } else {
         account.selected = store.accounts.is_empty() || account.selected;
@@ -238,7 +257,7 @@ pub async fn third_party_login(
     server: String,
     username: String,
     password: String,
-) -> Result<Account, String> {
+) -> Result<AccountView, String> {
     let mut base = server.trim().trim_end_matches('/').to_string();
     if base.is_empty() {
         return Err("请填写认证服务器地址".into());
@@ -305,8 +324,20 @@ pub async fn third_party_login(
         refresh_token: String::new(),
         expires_at: 0,
         auth_server: base,
+        skin_url: String::new(),
     };
-    upsert(account)
+    upsert(account).map(|a| AccountView::from(&a))
+}
+
+/// 登录完成后补记官方皮肤地址；找不到账号时静默忽略。
+pub fn set_skin_url(id: &str, url: &str) {
+    let mut store = load_store();
+    if let Some(account) = store.accounts.iter_mut().find(|a| a.id == id)
+        && account.skin_url != url
+    {
+        account.skin_url = url.to_string();
+        let _ = persist(&store);
+    }
 }
 
 /* ---------------- 微软正版（设备码） ---------------- */
@@ -404,7 +435,7 @@ pub enum MsPoll {
     /// 微软要求放慢轮询。
     SlowDown,
     /// 登录成功，账号已持久化。
-    Done { account: Box<Account> },
+    Done { account: Box<AccountView> },
 }
 
 /// 轮询设备码登录状态；完成后自动走 Xbox → Minecraft 链路并保存账号。
@@ -450,8 +481,9 @@ pub async fn ms_login_poll(device_code: String) -> Result<MsPoll, String> {
     let expires_in = v.get("expires_in").and_then(|t| t.as_u64()).unwrap_or(3600);
 
     let account = complete_xbox_chain(&ms_token, &refresh_token, expires_in).await?;
+    let saved = upsert(account)?;
     Ok(MsPoll::Done {
-        account: Box::new(upsert(account)?),
+        account: Box::new(AccountView::from(&saved)),
     })
 }
 
@@ -581,6 +613,15 @@ async fn complete_xbox_chain(
         .get("name")
         .and_then(|v| v.as_str())
         .ok_or("档案缺少玩家名")?;
+    // 官方档案的 skins[0].url 指向 64×64 皮肤纹理，头像优先用它。
+    let skin_url = profile
+        .get("skins")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|s| s.get("url"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .replace("http://textures.minecraft.net", "https://textures.minecraft.net");
 
     Ok(Account {
         id: format!("ms-{}", format_uuid(uuid).replace('-', "")),
@@ -592,6 +633,7 @@ async fn complete_xbox_chain(
         refresh_token: refresh_token.to_string(),
         expires_at: now_secs() + expires_in,
         auth_server: String::new(),
+        skin_url,
     })
 }
 
@@ -634,6 +676,17 @@ pub async fn refresh_microsoft(account: &Account) -> Result<Account, String> {
     fresh.selected = account.selected;
     upsert(fresh.clone())?;
     Ok(fresh)
+}
+
+/// 账号管理页「刷新令牌」：目前只有微软账号需要续期。
+#[tauri::command]
+pub async fn refresh_account(account_id: String) -> Result<AccountView, String> {
+    let account = find_account(&account_id).ok_or("账号不存在")?;
+    if account.kind != "microsoft" {
+        return Err("只有微软正版账号需要刷新令牌".into());
+    }
+    let fresh = refresh_microsoft(&account).await?;
+    Ok(AccountView::from(&fresh))
 }
 
 /// 启动前确保令牌可用：微软账号过期则自动续期，其它账号原样返回。

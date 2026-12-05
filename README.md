@@ -22,16 +22,24 @@
 - **账号（三种登录方式，均永久保存）**：
   - **离线登录**：输入玩家名即可，按 Java 规范生成离线 UUID；重启后仍在。
   - **第三方外置登录**：填认证服务器地址（authlib-injector / Yggdrasil 协议，如 `https://littleskin.cn/api/yggdrasil`）、邮箱与密码登录，自动取角色 UUID 与 accessToken；密码不落盘。启动时自动下载并挂载 authlib-injector（官方分发站 + SHA-256 校验），可直接进外置服务器。
-  - **微软正版**：设备码流程（浏览器输入代码授权，不在启动器里输密码），走 Xbox Live → XSTS → Minecraft Services 全链路，校验是否拥有 Java 版；accessToken 两小时过期，启动前用 refresh_token 自动续期。
-  - 账号按 UUID 去重，令牌 / UUID / 认证服务器全部写入 `accounts.json`，重启启动器后账号与登录态都还在。
+  - **微软正版**：设备码流程（点「开始登录」自动拉起系统浏览器并复制代码，不在启动器里输密码），走 Xbox Live → XSTS → Minecraft Services 全链路，校验是否拥有 Java 版；accessToken 两小时过期，启动前用 refresh_token 自动续期。
+  - 账号按 UUID 去重，令牌 / UUID / 认证服务器全部写入 `accounts.json`（Linux/macOS 下自动 `chmod 0600`），重启启动器后账号与登录态都还在。
+  - **主界面账号管理**：账号列下方点「账号管理」可切换当前账号、续期微软令牌、强制刷新头像、删除账号（两步确认）；页面脚本只能拿到 `AccountView`，拿不到 accessToken / refreshToken。
+- **玩家头像**：优先读取微软 `/minecraft/profile` 或外置登录 `sessionserver` 返回的官方皮肤纹理，本地裁出 8×8 脸层与帽子层，按 UUID 缓存 7 天；拿不到官方纹理时才回落到 MCHeads。离线账号使用内置 Steve/Alex，不发网络请求。
 - **设置 → 微软登录**：填入 Azure 应用（公共客户端 + 设备码流）的 Client ID 后即可使用微软登录；未配置时会明确提示。
 - **内容检索**：Modrinth 与 CurseForge（MCIM 免 key 镜像）双来源，模组 / 整合包 / 光影 / 资源包 / 世界分类；条目带图标，直连失败时由后端代取并缓存。
 - **读取其他启动器的游戏**：实例管理里可扫描官方启动器 / HMCL / PCL2 的 `.minecraft`，以及 Prism Launcher、MultiMC（含 Linux Flatpak）的实例目录。支持两种接入方式：**原地登记**直接读对方目录（存档、mods、依赖、资源都不复制），**复制导入**把版本目录复制进本启动器（依赖在首次启动时按版本 JSON 补齐）；父版本继承链（Fabric / Quilt / Forge）会自动识别。
 - **实例设置**：每个实例可单独选游戏语言（16 种），并可跳过首次启动的旁白 / 无障碍选项页；设置直接写入 `options.txt`（`lang`、`onboardAccessibility`、`tutorialStep`、`skipMultiplayerWarning`），启动前自动兜底，玩家在游戏内改过的语言不会被强行覆盖。
-- **下载加速**：线程数可设 1–256；单文件自动按 `Range` 分片多线程（≥1MB 才切，片下限 256KB），服务器不支持分片时自动退回单连接；全程流式落盘不占内存，SHA-1 校验后原子改名。
-- **设置**：下载线程、内存、JVM 参数、背景天气、微软登录 Client ID。
+- **下载加速（双线程分开设置）**：单文件分片线程控制一个文件内部按 HTTP `Range` 切多少片（≥1MB 才切，片下限 256KB，服务器不支持时自动退回单连接）；多文件并发线程控制依赖库／资源文件同时下多少个。两者独立可调（1–256，默认 4），设置页会实时估算峰值连接数（文件数 × 分片数）。从旧版升级时只有一个 `download_threads`，会按最多 8 分别作为两个初始值，避免旧配置里的 256 变成 256×256 个连接。全程流式落盘不占内存，SHA-1 校验后原子改名。
+- **设置**：单文件分片线程、多文件并发线程、内存、JVM 参数、背景天气、微软登录 Client ID。
 - **现实天气背景**：天气可选晴 / 雨 / 自动。自动模式按公网 IP 定位，用 Open-Meteo 取实时天气（雨、雪、雷、冰雹 → 雨天图，其余 → 晴天图），结果缓存 10 分钟；定位或接口失败会回落为晴天，不影响使用。
 - **AI 助手**：可配置 OpenAI 兼容接口。
+
+## 与主流启动器的做法对照
+
+- **微软登录**：HMCL（`HMCLCore/.../auth/OAuth.java`）与 PCL2（`ModLaunch.vb`）都使用 OAuth 2.0 设备码流；Prism Launcher 默认 authorization code + 系统浏览器 + 本机回调，同时保留设备码模式。本启动器采用与 HMCL / PCL2 一致的设备码流，并补上自动拉起浏览器、复制代码和倒计时，减少手动步骤。
+- **玩家头像**：HMCL（`TexturesLoader.java`）、Prism（`MinecraftAccount.cpp`）和 PCL2（`MySkin.xaml.vb`）都不是直接请求头像 CDN，而是取官方 64×64 皮肤纹理，在本地裁 `(8,8,8,8)` 脸层和 `(40,8,8,8)` 帽子层。本启动器沿用同一做法，只有官方纹理不可用时才用 MCHeads 兜底。
+- **下载并发**：Prism 用全局 `NumberOfConcurrentDownloads` 控制同时下载的文件数，单文件主要靠 Range 续传；HMCL 用 `downloadThreads` 控制下载执行器并发，单文件支持 Range 续传。本启动器把「单文件分片」与「多文件并发」拆成两个独立设置，控制更细，同时保留不支持 Range 时自动退回单连接。
 
 ## 技术栈
 
@@ -53,7 +61,8 @@ rustmc-launcher-v2/
 │   │   ├── paths.rs           # 数据目录解析
 │   │   ├── model.rs           # DTO
 │   │   ├── config.rs          # 全局配置
-│   │   ├── accounts.rs        # 账号管理
+│   │   ├── accounts.rs        # 账号管理（离线 / 第三方 / 微软、令牌续期）
+│   │   ├── avatar.rs          # 官方皮肤纹理获取、头像缓存
 │   │   ├── versions.rs        # 版本清单 / 实例 / 下载
 │   │   ├── provision.rs       # 依赖供给：库 / 资产 / 原生库 / classpath / 参数
 │   │   ├── launch.rs          # 启动命令组装与进程拉起
@@ -97,7 +106,7 @@ base64 -w0 codesign.pfx > codesign.pfx.b64
 
 ## 数据目录
 
-`~/.config/mcweather-launcher/`（Windows 为 `%APPDATA%\mcweather-launcher`，macOS 为 `~/Library/Application Support/mcweather-launcher`）：`versions/`、`libraries/`、`assets/`、`jre/`、`logs/`、`launcher.json`、`accounts.json`。
+`~/.config/mcweather-launcher/`（Windows 为 `%APPDATA%\mcweather-launcher`，macOS 为 `~/Library/Application Support/mcweather-launcher`）：`versions/`、`libraries/`、`assets/`、`jre/`、`logs/`、`skins/`、`launcher.json`、`accounts.json`。
 
 ## 尚未接入
 

@@ -267,7 +267,7 @@ pub async fn download_version_inner(
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let jar_name = format!("{version_id}.jar");
     // 客户端 jar 体积较大，走多线程分片下载（线程数取自设置）。
-    let threads = crate::config::load().threads();
+    let threads = crate::config::load().file_threads();
     crate::download::fetch_to_file(
         &client,
         &client_jar.url,

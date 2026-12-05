@@ -114,12 +114,29 @@ body::before {
 .account-col { display: flex; flex-direction: column; gap: 14px; overflow: auto; }
 
 .account-head { display: flex; gap: 12px; align-items: center; }
+/* 头像用 64×64 皮肤裁切：脸在 (8,8)，帽子层在 (40,8)，均 8×8 像素。 */
 .avatar {
-  width: 52px; height: 52px;
-  background: #5a6572;
+  --av-size: 52px;
+  --skin: url("../assets/skin/steve.png");
+  width: var(--av-size);
+  height: var(--av-size);
+  position: relative;
+  overflow: hidden;
+  background: #3a4656;
   border-radius: 8px;
   flex-shrink: 0;
+  image-rendering: pixelated;
 }
+.avatar .av-face, .avatar .av-hat {
+  position: absolute;
+  inset: 0;
+  background-image: var(--skin);
+  background-repeat: no-repeat;
+  background-size: calc(var(--av-size) * 8) calc(var(--av-size) * 8);
+  image-rendering: pixelated;
+}
+.avatar .av-face { background-position: calc(var(--av-size) * -1) calc(var(--av-size) * -1); }
+.avatar .av-hat { background-position: calc(var(--av-size) * -5) calc(var(--av-size) * -1); }
 .account-name { font-size: 17px; font-weight: 600; }
 .account-kind { font-size: 12px; color: var(--text-dim); margin-top: 3px; }
 
@@ -131,7 +148,7 @@ body::before {
   border-radius: 8px; padding: 8px 10px; cursor: pointer;
 }
 .account-item.selected { border-color: var(--cyan); background: rgba(39,214,230,0.12); }
-.avatar.sm { width: 34px; height: 34px; }
+.avatar.sm { --av-size: 34px; }
 .instance-name { font-weight: 600; }
 
 .btn {
@@ -416,3 +433,37 @@ body::before {
 .mgr-actions { display: flex; gap: 8px; flex-shrink: 0; }
 .btn-sm { padding: 5px 10px; font-size: 12px; }
 .path-line { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ============ 账号管理 ============ */
+.acc-mgr-list { display: flex; flex-direction: column; gap: 10px; }
+.acc-mgr-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.04);
+}
+.acc-mgr-main { flex: 1; min-width: 0; }
+.acc-mgr-title { font-size: 14px; font-weight: 600; }
+.acc-mgr-sub { font-size: 12px; color: var(--text-dim); margin-top: 4px; }
+.acc-mgr-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; flex-shrink: 0; }
+.acc-mgr-actions .btn { width: auto; }
+.badge-current {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: #7fe3c8;
+  border: 1px solid rgba(127, 227, 200, 0.45);
+  background: rgba(127, 227, 200, 0.1);
+  vertical-align: middle;
+}
+.btn.danger { color: #ffb4b4; }
+.btn.danger:hover { background: #6b2b31; }
+.ms-actions { display: flex; gap: 8px; margin-top: 8px; }
+.ms-actions .btn { width: auto; }
+.btn.danger-solid { background: #b3363e; color: #fff; }
+.btn.danger-solid:hover { background: #c9444c; }

@@ -20,6 +20,44 @@ const state = {
   activeTask: null,
 };
 
+/* ---------------- 账号头像 ---------------- */
+// 后端返回 data URL，按账号 id 缓存在内存里，避免每次重绘都读盘/联网。
+const avatarCache = new Map();
+
+function avatarHtml(acc, cls = '') {
+  const id = acc && acc.id ? esc(acc.id) : '';
+  return `<span class="avatar ${cls}" ${id ? `data-acc="${id}"` : ''}>
+    <i class="av-face"></i><i class="av-hat"></i>
+  </span>`;
+}
+
+function applyAvatarSkin(el, url) {
+  if (!el || !url) return;
+  el.style.setProperty('--skin', `url("${url}")`);
+}
+
+async function hydrateAvatars(root = document) {
+  const nodes = Array.from(root.querySelectorAll('.avatar[data-acc]'));
+  await Promise.all(nodes.map(async (el) => {
+    const id = el.dataset.acc;
+    if (!id) return;
+    if (avatarCache.has(id)) {
+      const cached = avatarCache.get(id);
+      if (cached) applyAvatarSkin(el, cached);
+      return;
+    }
+    try {
+      // 这里直接 invoke：头像失败是正常回退（离线账号/无皮肤），不弹 toast。
+      const url = await invoke('get_account_avatar', { accountId: id });
+      avatarCache.set(id, url);
+      applyAvatarSkin(el, url);
+    } catch (_) {
+      // 缓存 null，避免每次重绘都重复请求；保持 CSS 内置的 Steve。
+      avatarCache.set(id, null);
+    }
+  }));
+}
+
 /* ---------------- 工具 ---------------- */
 function $(sel) { return document.querySelector(sel); }
 
@@ -152,7 +190,7 @@ function renderPlay(view) {
   const accRows = state.accounts
     .map((a) => `
       <div class="account-item ${acc && a.id === acc.id ? 'selected' : ''}" data-acc="${esc(a.id)}">
-        <span class="avatar sm"></span>
+        ${avatarHtml(a, 'sm')}
         <div>
           <div class="account-name">${esc(a.name)}</div>
           <div class="account-kind">${kindLabel(a.kind)}</div>
@@ -164,7 +202,7 @@ function renderPlay(view) {
     <div class="play-layout">
       <aside class="account-col card">
         <div class="account-head">
-          <div class="avatar"></div>
+          ${acc ? avatarHtml(acc) : '<span class="avatar"><i class="av-face"></i><i class="av-hat"></i></span>'}
           <div>
             <div class="account-name">${acc ? esc(acc.name) : '未登录'}</div>
             <div class="account-kind">${acc ? kindLabel(acc.kind) : '请添加账号'}</div>
@@ -172,7 +210,10 @@ function renderPlay(view) {
         </div>
 
         <div class="account-list">${accRows || '<div class="muted">暂无账号</div>'}</div>
-        <button class="btn secondary" id="btn-add-account">添加账号</button>
+        <div class="row">
+          <button class="btn secondary" id="btn-manage-account">账号管理</button>
+          <button class="btn secondary" id="btn-add-account">添加账号</button>
+        </div>
         <button class="btn" id="btn-export-log">导出游戏日志</button>
 
         <div class="detail-box">
@@ -209,8 +250,10 @@ function renderPlay(view) {
       } catch (_) { /* 错误已提示 */ }
     });
   });
+  $('#btn-manage-account').onclick = openAccountManager;
   $('#btn-add-account').onclick = addAccountDialog;
   $('#btn-export-log').onclick = () => toast('导出游戏日志：日志目录已打开（占位）');
+  hydrateAvatars(view);
   $('#btn-instance-mgr').onclick = openInstanceManager;
   $('#btn-instance-set').onclick = openInstanceSettings;
   $('#btn-launch').onclick = launchSelected;
@@ -405,6 +448,163 @@ function kindLabel(kind) {
   return '账号';
 }
 
+/* ---------------- 账号管理 ---------------- */
+function shortUuid(uuid) {
+  const raw = String(uuid || '').replace(/-/g, '');
+  return raw ? `${raw.slice(0, 8)}…` : '—';
+}
+
+function tokenStatusText(a) {
+  if (a.kind !== 'microsoft') return a.kind === 'thirdparty' ? '外置登录令牌' : '本地离线账号';
+  if (!a.expires_at) return '令牌状态未知';
+  const left = a.expires_at * 1000 - Date.now();
+  if (left <= 0) return '令牌已过期，启动时自动续期';
+  const hours = Math.floor(left / 3600_000);
+  if (hours >= 48) return `令牌有效 · 剩余 ${Math.floor(hours / 24)} 天`;
+  return `令牌有效 · 剩余 ${Math.max(1, hours)} 小时`;
+}
+
+function accountManagerRowsHtml() {
+  if (!state.accounts.length) {
+    return '<div class="dim">还没有账号。点下面的「添加账号」登录微软正版、外置登录或创建离线账号。</div>';
+  }
+  return state.accounts.map((a) => `
+    <div class="acc-mgr-row" data-row="${esc(a.id)}">
+      ${avatarHtml(a)}
+      <div class="acc-mgr-main">
+        <div class="acc-mgr-title">${esc(a.name)}${a.selected ? '<span class="badge-current">当前</span>' : ''}</div>
+        <div class="acc-mgr-sub">${kindLabel(a.kind)} · UUID ${esc(shortUuid(a.uuid))} · ${esc(tokenStatusText(a))}</div>
+        ${a.kind === 'thirdparty' && a.auth_server ? `<div class="dim path-line">${esc(a.auth_server)}</div>` : ''}
+      </div>
+      <div class="acc-mgr-actions">
+        ${a.selected ? '' : `<button class="btn secondary btn-sm" data-act="select">设为当前</button>`}
+        ${a.kind === 'microsoft' ? '<button class="btn secondary btn-sm" data-act="refresh">刷新令牌</button>' : ''}
+        ${a.kind === 'offline' ? '' : '<button class="btn secondary btn-sm" data-act="avatar">刷新头像</button>'}
+        <button class="btn secondary btn-sm danger" data-act="remove">删除</button>
+      </div>
+    </div>`).join('');
+}
+
+async function openAccountManager() {
+  stopMsPoll();
+  closeModal();
+  try {
+    state.accounts = await call('list_accounts');
+  } catch (_) { return; }
+
+  const mask = document.createElement('div');
+  mask.id = 'modal-mask';
+  mask.className = 'modal-mask';
+  mask.innerHTML = `
+    <div class="modal-card" style="width:min(760px,94vw);max-height:88vh;overflow:auto;">
+      <div class="modal-title">账号管理</div>
+      <div class="modal-body">
+        <div class="dim">在这里切换当前账号、续期微软令牌、刷新头像或删除账号。令牌只保存在本机后端，不会发送给页面脚本。</div>
+        <div class="acc-mgr-list" id="acc-mgr-list"></div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn secondary" id="acc-mgr-add">添加账号</button>
+        <button class="btn secondary" id="acc-mgr-close">关闭</button>
+      </div>
+    </div>`;
+  document.body.appendChild(mask);
+
+  const close = () => { closeModal(); render(); };
+  mask.querySelector('#acc-mgr-close').onclick = close;
+  mask.querySelector('#acc-mgr-add').onclick = () => { closeModal(); addAccountDialog(); };
+  mask.addEventListener('click', (e) => { if (e.target === mask) close(); });
+
+  const list = mask.querySelector('#acc-mgr-list');
+  const bindRows = () => {
+    list.querySelectorAll('button[data-act]').forEach((btn) => {
+      btn.onclick = async () => {
+        const row = btn.closest('[data-row]');
+        const id = row && row.dataset.row;
+        const account = state.accounts.find((a) => a.id === id);
+        const act = btn.dataset.act;
+        if (!id || !account) return;
+
+        if (act === 'select') {
+          btn.disabled = true;
+          try {
+            await call('select_account', { id });
+            await refresh();
+            toast(`已切换到 ${account.name}`);
+          } catch (_) { btn.disabled = false; }
+          return;
+        }
+
+        if (act === 'refresh') {
+          btn.disabled = true;
+          btn.textContent = '刷新中…';
+          try {
+            const updated = await call('refresh_account', { accountId: id });
+            avatarCache.delete(id);
+            await refresh();
+            toast(`已刷新 ${updated.name} 的微软令牌`);
+          } catch (_) {
+            btn.disabled = false;
+            btn.textContent = '刷新令牌';
+          }
+          return;
+        }
+
+        if (act === 'avatar') {
+          btn.disabled = true;
+          btn.textContent = '获取中…';
+          try {
+            const url = await call('get_account_avatar', { accountId: id, force: true });
+            avatarCache.set(id, url);
+            applyAvatarSkin(row.querySelector('.avatar'), url);
+            toast('头像已刷新');
+          } catch (_) { /* 错误已提示 */ }
+          btn.disabled = false;
+          btn.textContent = '刷新头像';
+          return;
+        }
+
+        if (act === 'remove') {
+          // 不依赖 WebView 的 confirm（部分 Linux WebKit 会直接返回 false）：
+          // 第一次点击变成「确认删除」，3 秒内再点一次才真正删除。
+          if (btn.dataset.confirm !== '1') {
+            btn.dataset.confirm = '1';
+            btn.textContent = '确认删除';
+            btn.classList.add('danger-solid');
+            setTimeout(() => {
+              if (!btn.isConnected) return;
+              btn.dataset.confirm = '';
+              btn.textContent = '删除';
+              btn.classList.remove('danger-solid');
+            }, 3000);
+            return;
+          }
+          btn.disabled = true;
+          btn.textContent = '删除中…';
+          try {
+            await call('remove_account', { id });
+            avatarCache.delete(id);
+            await refresh();
+            toast('账号已删除');
+          } catch (_) {
+            btn.disabled = false;
+            btn.textContent = '删除';
+          }
+        }
+      };
+    });
+  };
+
+  const refresh = async () => {
+    state.accounts = await call('list_accounts');
+    list.innerHTML = accountManagerRowsHtml();
+    hydrateAvatars(list);
+    bindRows();
+    render();
+  };
+
+  await refresh();
+}
+
 /* ---------------- 添加账号（离线 / 第三方 / 微软） ---------------- */
 let msPollTimer = null;
 
@@ -458,10 +658,14 @@ async function addAccountDialog() {
 
         <div class="acc-pane hidden" data-pane="microsoft">
           ${hasClientId ? `
-          <div class="dim">点击「开始登录」后会给出一个代码，在浏览器打开链接输入代码即可授权，无需输入密码。</div>
+          <div class="dim">点击「开始登录」会自动打开浏览器并复制代码，粘贴后授权即可，无需在启动器里输入密码。</div>
           <div id="ms-box" class="ms-box hidden">
             <div>在浏览器打开：<b id="ms-uri"></b></div>
             <div>输入代码：<b class="ms-code" id="ms-code"></b></div>
+            <div class="ms-actions">
+              <button class="btn secondary btn-sm" id="ms-open">重新打开登录页</button>
+              <button class="btn secondary btn-sm" id="ms-copy">复制代码</button>
+            </div>
             <div class="dim" id="ms-status">等待授权…</div>
           </div>` : `
           <div class="dim">
@@ -545,6 +749,37 @@ async function refreshAccountsAndClose(msg) {
   toast(msg);
 }
 
+// 复制设备码：优先 Clipboard API，失败时退回临时 textarea。
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch (_) { /* 部分 WebView 需要用户手势或降级方案 */ }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  } catch (_) {
+    return false;
+  }
+}
+
+// 调用后端用系统默认浏览器打开微软登录页；失败时保持手动复制链接。
+async function openMsLoginPage(url) {
+  try {
+    await invoke('open_external_url', { url });
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
 async function startMsLogin(mask, submit) {
   const box = mask.querySelector('#ms-box');
   const codeEl = mask.querySelector('#ms-code');
@@ -568,25 +803,43 @@ async function startMsLogin(mask, submit) {
   statusEl.textContent = `等待授权…（${Math.round(info.expiresIn / 60)} 分钟内有效）`;
   submit.textContent = '等待授权…';
 
+  // 与主流启动器一致：拉起系统浏览器，并把设备码放进剪贴板。
+  openMsLoginPage(info.verificationUri);
+  const copied = await copyText(info.userCode);
+  if (copied) statusEl.textContent = '设备码已复制，粘贴到浏览器完成授权…';
+
+  mask.querySelector('#ms-open').onclick = () => openMsLoginPage(info.verificationUri);
+  mask.querySelector('#ms-copy').onclick = async () => {
+    const ok = await copyText(info.userCode);
+    toast(ok ? '设备码已复制' : '复制失败，请手动选中代码');
+  };
+
   const deadline = Date.now() + info.expiresIn * 1000;
   let interval = Math.max(2, info.interval || 5) * 1000;
 
   const tick = async () => {
-    if (Date.now() > deadline) {
+    const left = Math.max(0, deadline - Date.now());
+    if (left <= 0) {
       stopMsPoll();
       statusEl.textContent = '设备码已过期，请重新开始。';
       submit.disabled = false;
       submit.textContent = '重新开始';
       return;
     }
+    const mins = Math.floor(left / 60_000);
+    const secs = Math.floor((left % 60_000) / 1000);
+    statusEl.textContent = `等待授权…（剩余 ${mins}:${String(secs).padStart(2, '0')}）`;
     try {
       const res = await call('ms_login_poll', { deviceCode: info.deviceCode });
-      if (res.status === 'done') {
-        stopMsPoll();
-        await refreshAccountsAndClose(`已登录微软账号：${res.account.name}`);
+      if (res.status === 'pending') {
+        statusEl.textContent = `等待授权…（剩余 ${mins}:${String(secs).padStart(2, '0')}）`;
       } else if (res.status === 'slowDown') {
         interval += 3000;
-        statusEl.textContent = '等待授权…（已放慢轮询）';
+        statusEl.textContent = '等待授权…（微软要求放慢轮询，已自动调整）';
+      } else if (res.status === 'done') {
+        stopMsPoll();
+        avatarCache.clear();
+        await refreshAccountsAndClose(`已登录微软账号：${res.account.name}`);
       }
     } catch (err) {
       stopMsPoll();
@@ -841,13 +1094,24 @@ async function installLoader(type, mc, loaderVersion) {
 /* ---------------- 设置页 ---------------- */
 function renderSettings(view) {
   const c = state.config || {};
+  // 旧版只有一个 download_threads；升级时按最多 8 展示，避免 256×256 的连接数。
+  const legacyThreads = Math.min(Number(c.download_threads) || 4, 8);
   view.innerHTML = `
     <div class="card form-grid">
       <h3>启动器设置</h3>
-      <div class="field">
-        <label>下载线程数（1–256，单文件自动分片多线程）</label>
-        <input type="number" id="cfg-threads" value="${c.download_threads ?? 4}" min="1" max="256" />
+      <div class="row">
+        <div class="field" style="flex:1;">
+          <label>单文件分片线程数（1–256）</label>
+          <input type="number" id="cfg-file-threads" value="${c.download_file_threads || legacyThreads}" min="1" max="256" />
+          <div class="dim">一个大文件（游戏 jar、JRE 包）内部按 Range 切成多少片同时下。</div>
+        </div>
+        <div class="field" style="flex:1;">
+          <label>多文件并发线程数（1–256）</label>
+          <input type="number" id="cfg-task-threads" value="${c.download_task_threads || legacyThreads}" min="1" max="256" />
+          <div class="dim">依赖库／资源文件同时下载多少个文件。</div>
+        </div>
       </div>
+      <div class="dim" id="cfg-thread-total"></div>
       <div class="row">
         <div class="field" style="flex:1;">
           <label>最小内存（MB）</label>
@@ -887,16 +1151,33 @@ function renderSettings(view) {
       <button class="btn" id="cfg-save" style="width:auto;">保存设置</button>
     </div>`;
 
+  const syncThreadTotal = () => {
+    const f = Number($('#cfg-file-threads').value) || 0;
+    const t = Number($('#cfg-task-threads').value) || 0;
+    const el = $('#cfg-thread-total');
+    if (!el) return;
+    const total = f * t;
+    el.textContent = `峰值连接数约 ${total} 个（${t} 个文件 × 每个 ${f} 片）。设得太高可能被下载源限速，建议合计不超过 64。`;
+    el.style.color = total > 64 ? '#f0a35e' : '';
+  };
+  $('#cfg-file-threads').oninput = syncThreadTotal;
+  $('#cfg-task-threads').oninput = syncThreadTotal;
+  syncThreadTotal();
+
   $('#cfg-save').onclick = async () => {
-    const threads = Number($('#cfg-threads').value);
+    const fileThreads = Number($('#cfg-file-threads').value);
+    const taskThreads = Number($('#cfg-task-threads').value);
     const minMem = Number($('#cfg-minmem').value);
     const maxMem = Number($('#cfg-maxmem').value);
-    if (!Number.isInteger(threads) || threads < 1 || threads > 256) { toast('下载线程数需为 1–256 的整数'); return; }
+    if (!Number.isInteger(fileThreads) || fileThreads < 1 || fileThreads > 256) { toast('单文件分片线程数需为 1–256 的整数'); return; }
+    if (!Number.isInteger(taskThreads) || taskThreads < 1 || taskThreads > 256) { toast('多文件并发线程数需为 1–256 的整数'); return; }
     if (!Number.isInteger(minMem) || minMem <= 0 || !Number.isInteger(maxMem) || maxMem <= 0) { toast('内存需为正整数 MB'); return; }
     if (minMem > maxMem) { toast('最小内存不能大于最大内存'); return; }
     const next = {
       ...state.config,
-      download_threads: threads,
+      download_threads: taskThreads,
+      download_file_threads: fileThreads,
+      download_task_threads: taskThreads,
       min_memory_mb: minMem,
       max_memory_mb: maxMem,
       jvm_args: $('#cfg-jvm').value,

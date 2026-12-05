@@ -477,7 +477,7 @@ pub async fn download_jre_inner(major: u32) -> Result<String, String> {
         &archive,
         "",
         0,
-        crate::config::load().threads(),
+        crate::config::load().file_threads(),
     )
     .await
     .map_err(|e| format!("JRE 下载失败：{e}"))?;

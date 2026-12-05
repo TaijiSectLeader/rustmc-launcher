@@ -253,9 +253,18 @@ struct Job {
 async fn run_job(
     client: &reqwest::Client,
     job: Job,
-    threads: usize,
+    file_threads: usize,
 ) -> Result<(), String> {
-    crate::download::fetch_to_file(client, &job.url, &job.dest, &job.sha1, job.size, threads).await
+    // 单个文件内部按 Range 分片，使用独立的「单文件分片线程数」。
+    crate::download::fetch_to_file(
+        client,
+        &job.url,
+        &job.dest,
+        &job.sha1,
+        job.size,
+        file_threads,
+    )
+    .await
 }
 
 /// 并发执行下载任务，按阶段回报进度。
@@ -264,7 +273,8 @@ async fn run_jobs(
     jobs: Vec<Job>,
     stage: &str,
     app: Option<&tauri::AppHandle>,
-    threads: usize,
+    task_threads: usize,
+    file_threads: usize,
 ) -> Result<(), String> {
     use futures::StreamExt;
 
@@ -272,12 +282,15 @@ async fn run_jobs(
     if total == 0 {
         return Ok(());
     }
-    let threads = crate::download::clamp_threads(threads);
+    // 两个维度彼此独立：task_threads 控制同时下几个文件，
+    // file_threads 控制每个文件内部切几片。
+    let task_threads = crate::download::clamp_threads(task_threads);
+    let file_threads = crate::download::clamp_threads(file_threads);
     let mut stream = futures::stream::iter(jobs.into_iter().map(|job| {
         let client = client.clone();
-        async move { run_job(&client, job, threads).await }
+        async move { run_job(&client, job, file_threads).await }
     }))
-    .buffer_unordered(threads);
+    .buffer_unordered(task_threads);
 
     let mut done = 0usize;
     while let Some(result) = stream.next().await {
@@ -712,8 +725,10 @@ pub async fn provision_with_session(
         }
     }
 
-    let threads = crate::config::load().threads();
-    run_jobs(&client, jobs, "正在下载依赖库", app, threads).await?;
+    let cfg = crate::config::load();
+    let task_threads = cfg.task_threads();
+    let file_threads = cfg.file_threads();
+    run_jobs(&client, jobs, "正在下载依赖库", app, task_threads, file_threads).await?;
 
     // 2. 资源索引与资源对象。
     let mut asset_index_id = String::new();
@@ -731,7 +746,8 @@ pub async fn provision_with_session(
                 }],
                 "正在下载资源索引",
                 app,
-                threads,
+                task_threads,
+                file_threads,
             )
             .await?;
 
@@ -755,7 +771,15 @@ pub async fn provision_with_session(
                     size: object.size,
                 });
             }
-            run_jobs(&client, jobs, "正在下载资源文件", app, threads).await?;
+            run_jobs(
+                &client,
+                jobs,
+                "正在下载资源文件",
+                app,
+                task_threads,
+                file_threads,
+            )
+            .await?;
 
             // 老版本（1.7 以前）游戏从虚拟目录 / resources 目录读资源。
             if index_file.is_virtual || index_file.map_to_resources {
