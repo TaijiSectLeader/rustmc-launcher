@@ -1,0 +1,647 @@
+/* MC 天气启动器 —— 前端逻辑（全新重写） */
+
+const tauriCore = (window.__TAURI__ && window.__TAURI__.core) || window.__TAURI__ || {};
+const { invoke } = tauriCore;
+
+/* ---------------- 全局状态 ---------------- */
+const state = {
+  view: 'play',
+  accounts: [],
+  localVersions: [],
+  selectedInstance: null,
+  config: null,
+  tasks: [],
+  // 下载页
+  dlCategory: 'game',
+  dlSource: 'modrinth',
+  entries: [],
+  loading: false,
+  loader: { mcVersion: '', versions: [], selected: '' },
+  activeTask: null,
+};
+
+/* ---------------- 工具 ---------------- */
+function $(sel) { return document.querySelector(sel); }
+
+// 转义外部/用户文本，避免拼进 innerHTML 时破坏 DOM 或注入。
+function esc(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function toast(msg) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.classList.remove('hidden');
+  clearTimeout(toast._timer);
+  toast._timer = setTimeout(() => t.classList.add('hidden'), 2600);
+}
+
+async function call(cmd, args = {}) {
+  try {
+    return await invoke(cmd, args);
+  } catch (err) {
+    const msg = typeof err === 'string' ? err : (err.message || JSON.stringify(err));
+    toast(msg);
+    throw err;
+  }
+}
+
+/* ---------------- 动态背景：时段 × 天气 ---------------- */
+// 时段按本地小时判定：早上 5–10 / 中午 11–13 / 下午 14–17 / 晚上 18–4
+function slotOfHour(hour) {
+  if (hour >= 5 && hour < 11) return 'morning';
+  if (hour >= 11 && hour < 14) return 'noon';
+  if (hour >= 14 && hour < 18) return 'afternoon';
+  return 'night';
+}
+
+function currentWeather() {
+  return (state.config && state.config.weather) || 'sunny';
+}
+
+// 依据当前时段 + 配置天气设置整窗背景。
+function applyBackground() {
+  const slot = slotOfHour(new Date().getHours());
+  const weather = currentWeather();
+  document.body.style.backgroundImage = `url("assets/bg/${weather}_${slot}.png")`;
+}
+
+/* ---------------- 任务队列（前端内存） ---------------- */
+function addTask(name) {
+  const id = `task-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  state.tasks.unshift({ id, name, status: 'running', progress: 0, detail: '排队中' });
+  renderTasks();
+  return id;
+}
+function updateTask(id, progress, detail, status) {
+  const t = state.tasks.find((x) => x.id === id);
+  if (!t) return;
+  t.progress = progress;
+  t.detail = detail;
+  if (status) t.status = status;
+  renderTasks();
+}
+
+/* ---------------- 路由 ---------------- */
+function switchView(view) {
+  state.view = view;
+  document.querySelectorAll('.nav-btn').forEach((b) => {
+    b.classList.toggle('active', b.dataset.view === view);
+  });
+  render();
+}
+
+function render() {
+  const view = $('#view');
+  switch (state.view) {
+    case 'play': renderPlay(view); break;
+    case 'download': renderDownload(view); break;
+    case 'settings': renderSettings(view); break;
+    case 'java': renderJava(view); break;
+    case 'ai': renderAi(view); break;
+    case 'tasks': renderTasks(view); break;
+  }
+}
+
+/* ---------------- 启动页 ---------------- */
+function renderPlay(view) {
+  const acc = state.accounts.find((a) => a.selected) || state.accounts[0];
+  const instanceRows = state.localVersions
+    .map((v) => `
+      <div class="instance-item ${state.selectedInstance === v.id ? 'selected' : ''}" data-id="${esc(v.id)}">
+        <span class="check"></span>
+        <div>
+          <div class="instance-name">${esc(v.name)}</div>
+          <div class="muted">${esc(v.mc_version)} · ${esc(v.loader)}${v.loader_version ? ' ' + esc(v.loader_version) : ''}</div>
+        </div>
+      </div>`)
+    .join('');
+
+  const accRows = state.accounts
+    .map((a) => `
+      <div class="account-item ${acc && a.id === acc.id ? 'selected' : ''}" data-acc="${esc(a.id)}">
+        <span class="avatar sm"></span>
+        <div>
+          <div class="account-name">${esc(a.name)}</div>
+          <div class="account-kind">${a.kind === 'offline' ? '离线登录' : '第三方账号'}</div>
+        </div>
+      </div>`)
+    .join('');
+
+  view.innerHTML = `
+    <div class="play-layout">
+      <aside class="account-col card">
+        <div class="account-head">
+          <div class="avatar"></div>
+          <div>
+            <div class="account-name">${acc ? esc(acc.name) : '未登录'}</div>
+            <div class="account-kind">${acc ? (acc.kind === 'offline' ? '离线登录' : '第三方账号') : '请添加账号'}</div>
+          </div>
+        </div>
+
+        <div class="account-list">${accRows || '<div class="muted">暂无账号</div>'}</div>
+        <button class="btn secondary" id="btn-add-account">添加离线账号</button>
+        <button class="btn" id="btn-export-log">导出游戏日志</button>
+
+        <div class="detail-box">
+          <div class="detail-title">实例详情</div>
+          ${instanceDetailHtml()}
+        </div>
+
+        <button class="btn secondary" id="btn-instance-mgr">实例管理</button>
+        <button class="btn secondary" id="btn-instance-set">实例设置</button>
+        <button class="btn" id="btn-launch">▶ 启动游戏</button>
+      </aside>
+
+      <section class="canvas-col card">
+        <div class="detail-title">本机已安装版本</div>
+        <div class="instance-list" style="margin-top:12px;">
+          ${instanceRows || '<div class="muted">暂无已安装版本，请到下载页下载。</div>'}
+        </div>
+      </section>
+    </div>`;
+
+  // 事件绑定
+  view.querySelectorAll('.instance-item[data-id]').forEach((el) => {
+    el.addEventListener('click', () => {
+      state.selectedInstance = el.dataset.id;
+      renderPlay(view);
+    });
+  });
+  view.querySelectorAll('.account-item[data-acc]').forEach((el) => {
+    el.addEventListener('click', async () => {
+      try {
+        await call('select_account', { id: el.dataset.acc });
+        state.accounts = await call('list_accounts');
+        renderPlay(view);
+      } catch (_) { /* 错误已提示 */ }
+    });
+  });
+  $('#btn-add-account').onclick = addAccountDialog;
+  $('#btn-export-log').onclick = () => toast('导出游戏日志：日志目录已打开（占位）');
+  $('#btn-instance-mgr').onclick = () => toast('实例管理（占位）');
+  $('#btn-instance-set').onclick = () => toast('实例设置（占位）');
+  $('#btn-launch').onclick = launchSelected;
+}
+
+function instanceDetailHtml() {
+  const v = state.localVersions.find((x) => x.id === state.selectedInstance);
+  if (!v) return `<div class="dim">未选择实例</div>`;
+  return `
+    <div>模组加载器：${esc(v.loader)}</div>
+    <div>加载器版本：${esc(v.loader_version || '—')}</div>
+    <div>游戏版本：MC ${esc(v.mc_version)}</div>
+    <div>Java：${esc(v.java || '自动检测')}</div>`;
+}
+
+async function addAccountDialog() {
+  const name = prompt('输入离线玩家名：');
+  if (!name) return;
+  try {
+    await call('add_offline_account', { name });
+    state.accounts = await call('list_accounts');
+    render();
+    toast('账号已添加');
+  } catch (_) { /* 错误已提示 */ }
+}
+
+async function launchSelected() {
+  if (!state.selectedInstance) { toast('请先选择要启动的实例'); return; }
+  const acc = state.accounts.find((a) => a.selected) || state.accounts[0];
+  const taskId = addTask('启动 ' + state.selectedInstance);
+  state.activeTask = taskId;
+  updateTask(taskId, 10, '正在校验依赖…', 'running');
+  try {
+    await call('launch_version', {
+      versionId: state.selectedInstance,
+      accountId: acc ? acc.id : '',
+      options: {},
+    });
+    updateTask(taskId, 100, '游戏进程已拉起', 'done');
+    toast('游戏已启动');
+  } catch (err) {
+    const msg = typeof err === 'string' ? err : (err && err.message) || '启动失败';
+    updateTask(taskId, 0, msg, 'failed');
+  } finally {
+    state.activeTask = null;
+  }
+}
+
+/* ---------------- 下载页 ---------------- */
+const DL_CATEGORIES = [
+  { key: 'game', label: '游戏下载' },
+  { key: 'modpack', label: '整合包下载' },
+  { key: 'mod', label: '模组下载' },
+  { key: 'shader', label: '光影下载' },
+  { key: 'resourcepack', label: '资源包下载' },
+  { key: 'world', label: '世界下载' },
+  { key: 'loader', label: '加载器下载' },
+];
+
+function renderDownload(view) {
+  const catBtns = DL_CATEGORIES.map((c) =>
+    `<button class="cat-btn ${state.dlCategory === c.key ? 'active' : ''}" data-cat="${c.key}">${c.label}</button>`
+  ).join('');
+
+  view.innerHTML = `
+    <div class="dl-layout">
+      <aside class="dl-cats">${catBtns}</aside>
+      <section class="dl-main card">
+        <div class="search-row">
+          <input type="text" id="dl-search" placeholder="搜索…" />
+          <select id="dl-source">
+            <option value="modrinth" ${state.dlSource === 'modrinth' ? 'selected' : ''}>Modrinth</option>
+            <option value="curseforge" ${state.dlSource === 'curseforge' ? 'selected' : ''}>CurseForge</option>
+          </select>
+          <select id="dl-type">
+            <option value="">全部类型</option>
+            <option value="release">正式版</option>
+            <option value="snapshot">快照版</option>
+          </select>
+          <button class="btn" id="dl-search-btn" style="width:auto;">搜索</button>
+        </div>
+        <div class="entry-list" id="dl-list"></div>
+      </section>
+    </div>`;
+
+  view.querySelectorAll('.cat-btn').forEach((b) => {
+    b.addEventListener('click', () => {
+      state.dlCategory = b.dataset.cat;
+      state.entries = [];
+      renderDownload(view);
+      loadDownloadEntries();
+    });
+  });
+  $('#dl-source').onchange = () => {
+    state.dlSource = $('#dl-source').value;
+    loadDownloadEntries();
+  };
+  $('#dl-search-btn').onclick = loadDownloadEntries;
+  // 游戏 / 加载器分类不涉及内容来源，隐藏来源下拉。
+  const sourceSel = $('#dl-source');
+  if (state.dlCategory === 'game' || state.dlCategory === 'loader') {
+    sourceSel.style.display = 'none';
+  }
+  loadDownloadEntries();
+}
+
+async function loadDownloadEntries() {
+  const list = $('#dl-list');
+  if (!list) return;
+  state.loading = true;
+  list.innerHTML = `<div class="loading-text">正在加载…</div><div class="loading-bar"></div>`;
+
+  try {
+    if (state.dlCategory === 'game') {
+      const manifest = await call('get_manifest');
+      const typeFilter = $('#dl-type').value;
+      const kw = $('#dl-search').value.trim().toLowerCase();
+      state.entries = manifest
+        .filter((v) => (!typeFilter || v.version_type === typeFilter))
+        .filter((v) => !kw || v.id.toLowerCase().includes(kw));
+    } else if (state.dlCategory === 'loader') {
+      await renderLoaderPanel(list);
+      state.loading = false;
+      return;
+    } else {
+      const kw = $('#dl-search').value.trim();
+      state.entries = await call('search_content', {
+        kind: state.dlCategory,
+        query: kw,
+        loader: '',
+        source: state.dlSource,
+      });
+    }
+    renderEntryList(list);
+  } catch (_) {
+    list.innerHTML = `<div class="muted">加载失败，请稍后重试。</div>`;
+  }
+  state.loading = false;
+}
+
+function renderEntryList(list) {
+  if (!state.entries.length) {
+    list.innerHTML = `<div class="muted">没有匹配的条目。</div>`;
+    return;
+  }
+  list.innerHTML = state.entries.map((e) => {
+    const title = esc(e.id || e.title);
+    const sub = esc(e.mc_version || e.entry_sub || e.author || e.release_time || '');
+    const tag = esc(e.version_type || e.kind || '');
+    return `
+      <div class="entry">
+        <div class="cube"></div>
+        <div class="entry-main">
+          <div class="entry-title">${title}</div>
+          <div class="entry-sub">${sub}</div>
+        </div>
+        ${tag ? `<span class="entry-tag">${tag}</span>` : ''}
+        ${state.dlCategory === 'game' ? `<button class="btn secondary" style="width:auto;" data-dl="${esc(e.id)}">下载</button>` : ''}
+      </div>`;
+  }).join('');
+
+  list.querySelectorAll('[data-dl]').forEach((btn) => {
+    btn.onclick = () => downloadVersion(btn.dataset.dl);
+  });
+}
+
+async function downloadVersion(versionId) {
+  const taskId = addTask('下载 ' + versionId);
+  state.activeTask = taskId;
+  updateTask(taskId, 5, '正在拉取版本信息…', 'running');
+  try {
+    const local = await call('download_version', { versionId });
+    state.localVersions = await call('list_local_versions');
+    state.selectedInstance = local.id;
+    updateTask(taskId, 100, '下载完成', 'done');
+    toast(`版本 ${versionId} 下载完成`);
+  } catch (err) {
+    const msg = typeof err === 'string' ? err : (err && err.message) || '下载失败';
+    updateTask(taskId, 0, msg, 'failed');
+  } finally {
+    state.activeTask = null;
+  }
+}
+
+/* 加载器面板 */
+async function renderLoaderPanel(list) {
+  list.innerHTML = `
+    <div class="form-grid">
+      <div class="field">
+        <label>MC 版本</label>
+        <input type="text" id="loader-mc" placeholder="例如 1.20.1" value="${state.loader.mcVersion}" />
+      </div>
+      <div class="row">
+        <select id="loader-type">
+          <option value="fabric">Fabric</option>
+          <option value="quilt">Quilt</option>
+          <option value="forge">Forge</option>
+          <option value="neoforge">NeoForge</option>
+          <option value="liteloader">LiteLoader</option>
+        </select>
+        <button class="btn secondary" id="loader-list-btn" style="width:auto;">拉取版本</button>
+      </div>
+      <div class="entry-list" id="loader-versions"></div>
+    </div>`;
+
+  $('#loader-list-btn').onclick = async () => {
+    const mc = $('#loader-mc').value.trim();
+    const type = $('#loader-type').value;
+    if (!mc) { toast('请填写 MC 版本'); return; }
+    state.loader.mcVersion = mc;
+    const vlist = $('#loader-versions');
+    vlist.innerHTML = `<div class="loading-text">正在拉取…</div><div class="loading-bar"></div>`;
+    try {
+      state.loader.versions = await call('list_loader', { loader: type, mcVersion: mc });
+      vlist.innerHTML = state.loader.versions.map((v) => `
+        <div class="entry">
+          <div class="entry-main">
+            <div class="entry-title">${esc(v.version)}</div>
+            <div class="entry-sub">${esc(v.mc_version)}${v.stable ? ' · 稳定' : ''}</div>
+          </div>
+          <button class="btn secondary" style="width:auto;" data-loader="${esc(v.version)}">安装</button>
+        </div>`).join('') || '<div class="muted">无可用版本</div>';
+      vlist.querySelectorAll('[data-loader]').forEach((b) => {
+        b.onclick = () => installLoader(type, mc, b.dataset.loader);
+      });
+    } catch (_) {
+      vlist.innerHTML = `<div class="muted">拉取失败</div>`;
+    }
+  };
+}
+
+async function installLoader(type, mc, loaderVersion) {
+  const taskId = addTask(`安装 ${type} ${loaderVersion}`);
+  updateTask(taskId, 20, '正在登记加载器实例…', 'running');
+  try {
+    await call('install_loader', { loader: type, mcVersion: mc, loaderVersion });
+    state.localVersions = await call('list_local_versions');
+    updateTask(taskId, 100, '安装完成', 'done');
+    toast('加载器安装完成');
+  } catch (_) {
+    updateTask(taskId, 0, '安装失败', 'failed');
+  }
+}
+
+/* ---------------- 设置页 ---------------- */
+function renderSettings(view) {
+  const c = state.config || {};
+  view.innerHTML = `
+    <div class="card form-grid">
+      <h3>启动器设置</h3>
+      <div class="field">
+        <label>下载并发线程数</label>
+        <input type="number" id="cfg-threads" value="${c.download_threads ?? 4}" min="1" max="16" />
+      </div>
+      <div class="row">
+        <div class="field" style="flex:1;">
+          <label>最小内存（MB）</label>
+          <input type="number" id="cfg-minmem" value="${c.min_memory_mb ?? 512}" />
+        </div>
+        <div class="field" style="flex:1;">
+          <label>最大内存（MB）</label>
+          <input type="number" id="cfg-maxmem" value="${c.max_memory_mb ?? 2048}" />
+        </div>
+      </div>
+      <div class="field">
+        <label>附加 JVM 参数</label>
+        <textarea id="cfg-jvm" placeholder="-XX:+G1GC …">${esc(c.jvm_args || '')}</textarea>
+      </div>
+      <div class="field">
+        <label>背景天气（时段按当前时间自动切换）</label>
+        <select id="cfg-weather">
+          <option value="sunny" ${(c.weather || 'sunny') === 'sunny' ? 'selected' : ''}>晴天</option>
+          <option value="rainy" ${c.weather === 'rainy' ? 'selected' : ''}>雨天</option>
+        </select>
+      </div>
+      <button class="btn" id="cfg-save" style="width:auto;">保存设置</button>
+    </div>`;
+
+  $('#cfg-save').onclick = async () => {
+    const threads = Number($('#cfg-threads').value);
+    const minMem = Number($('#cfg-minmem').value);
+    const maxMem = Number($('#cfg-maxmem').value);
+    if (!Number.isInteger(threads) || threads < 1 || threads > 16) { toast('下载线程数需为 1–16 的整数'); return; }
+    if (!Number.isInteger(minMem) || minMem <= 0 || !Number.isInteger(maxMem) || maxMem <= 0) { toast('内存需为正整数 MB'); return; }
+    if (minMem > maxMem) { toast('最小内存不能大于最大内存'); return; }
+    const next = {
+      ...state.config,
+      download_threads: threads,
+      min_memory_mb: minMem,
+      max_memory_mb: maxMem,
+      jvm_args: $('#cfg-jvm').value,
+      weather: $('#cfg-weather').value,
+    };
+    await call('save_config', { config: next });
+    state.config = await call('get_config');
+    applyBackground();
+    toast('设置已保存');
+  };
+}
+
+/* ---------------- Java 页 ---------------- */
+async function renderJava(view) {
+  view.innerHTML = `
+    <div class="card form-grid">
+      <h3>Java 运行时</h3>
+      <div class="field">
+        <label>自定义 Java 路径（留空自动检测）</label>
+        <input type="text" id="java-custom" placeholder="/usr/lib/jvm/…/bin/java" />
+      </div>
+      <div class="row">
+        <button class="btn secondary" id="java-detect" style="width:auto;">重新检测</button>
+        <button class="btn" id="java-dl-8" style="width:auto;">下载 JRE 8</button>
+        <button class="btn" id="java-dl-17" style="width:auto;">下载 JRE 17</button>
+        <button class="btn" id="java-dl-21" style="width:auto;">下载 JRE 21</button>
+      </div>
+      <div class="entry-list" id="java-list"><div class="loading-text">正在检测…</div></div>
+    </div>`;
+
+  const refresh = async () => {
+    const list = $('#java-list');
+    try {
+      const entries = await call('detect_java');
+      list.innerHTML = entries.map((j) => `
+        <div class="entry">
+          <div class="entry-main">
+            <div class="entry-title">Java ${esc(j.major)} · ${esc(j.version)}</div>
+            <div class="entry-sub">${esc(j.path)}</div>
+          </div>
+        </div>`).join('') || '<div class="muted">未检测到 Java</div>';
+    } catch (_) { list.innerHTML = '<div class="muted">检测失败</div>'; }
+  };
+  $('#java-detect').onclick = refresh;
+  const dl = (major) => async () => {
+    const taskId = addTask(`下载 JRE ${major}`);
+    try { await call('download_jre', { major }); updateTask(taskId, 100, '完成', 'done'); }
+    catch (_) { updateTask(taskId, 0, '失败', 'failed'); }
+  };
+  $('#java-dl-8').onclick = dl(8);
+  $('#java-dl-17').onclick = dl(17);
+  $('#java-dl-21').onclick = dl(21);
+  refresh();
+}
+
+/* ---------------- AI 设置页 ---------------- */
+function renderAi(view) {
+  const c = state.config || {};
+  view.innerHTML = `
+    <div class="card form-grid">
+      <h3>启动器 AI 设置</h3>
+      <div class="field">
+        <label>接口地址</label>
+        <input type="text" id="ai-endpoint" placeholder="https://api.openai.com/v1" value="${esc(c.ai_endpoint || '')}" />
+      </div>
+      <div class="field">
+        <label>API Key</label>
+        <input type="password" id="ai-key" placeholder="sk-…" value="${esc(c.ai_key || '')}" />
+      </div>
+      <div class="field">
+        <label>模型名</label>
+        <input type="text" id="ai-model" placeholder="gpt-4o-mini" value="${esc(c.ai_model || '')}" />
+      </div>
+      <button class="btn" id="ai-save" style="width:auto;">保存配置</button>
+      <div class="field">
+        <label>对话助手</label>
+        <textarea id="ai-input" placeholder="输入消息…"></textarea>
+      </div>
+      <div class="row">
+        <button class="btn" id="ai-send" style="width:auto;">发送</button>
+      </div>
+      <div class="entry-list" id="ai-log"></div>
+    </div>`;
+
+  $('#ai-save').onclick = async () => {
+    const next = {
+      ...state.config,
+      ai_endpoint: $('#ai-endpoint').value,
+      ai_key: $('#ai-key').value,
+      ai_model: $('#ai-model').value,
+    };
+    await call('save_config', { config: next });
+    state.config = await call('get_config');
+    toast('AI 配置已保存');
+  };
+  $('#ai-send').onclick = sendAi;
+}
+
+async function sendAi() {
+  const input = $('#ai-input');
+  const log = $('#ai-log');
+  const msg = input.value.trim();
+  if (!msg) return;
+  log.innerHTML += `<div class="entry"><div class="entry-main"><div class="entry-title">我</div><div class="entry-sub">${esc(msg)}</div></div></div>`;
+  input.value = '';
+  const btn = $('#ai-send');
+  if (btn) btn.disabled = true;
+  try {
+    const reply = await call('ai_chat', { message: msg });
+    log.innerHTML += `<div class="entry"><div class="entry-main"><div class="entry-title">AI</div><div class="entry-sub">${esc(reply)}</div></div></div>`;
+  } catch (err) {
+    const text = err && err.message ? err.message : '回复失败';
+    log.innerHTML += `<div class="entry"><div class="entry-main"><div class="entry-title">AI</div><div class="entry-sub">${esc(text)}</div></div></div>`;
+  } finally {
+    if (btn) btn.disabled = false;
+    log.scrollTop = log.scrollHeight;
+  }
+}
+
+/* ---------------- 任务页 ---------------- */
+function renderTasks(view) {
+  if (view) {
+    view.innerHTML = `
+      <div class="card">
+        <h3>后台任务列表</h3>
+        <div class="task-list" id="task-list" style="margin-top:12px;"></div>
+      </div>`;
+  }
+  const box = $('#task-list');
+  if (!box) return;
+  box.innerHTML = state.tasks.map((t) => `
+    <div class="task">
+      <div class="task-head">
+        <span>${esc(t.name)}</span>
+        <span>${t.status === 'done' ? '完成' : t.status === 'failed' ? '失败' : '进行中'} ${esc(t.progress)}%</span>
+      </div>
+      <div class="progress"><i style="width:${esc(t.progress)}%"></i></div>
+      <div class="task-detail">${esc(t.detail)}</div>
+    </div>`).join('') || '<div class="muted">暂无后台任务</div>';
+}
+
+/* ---------------- 初始化 ---------------- */
+async function init() {
+  document.querySelectorAll('.nav-btn').forEach((b) => {
+    b.addEventListener('click', () => switchView(b.dataset.view));
+  });
+
+  // 后端依赖下载进度：驱动当前任务的进度条。
+  const tauriEvent = (window.__TAURI__ && window.__TAURI__.event) || null;
+  if (tauriEvent) {
+    tauriEvent.listen('provision-progress', (e) => {
+      const p = (e && e.payload) || {};
+      const id = state.activeTask;
+      if (!id) return;
+      const total = p.total || 0;
+      const done = p.done || 0;
+      const pct = total > 0 ? Math.min(95, 10 + Math.round((done / total) * 85)) : 50;
+      updateTask(id, pct, `${p.stage || '下载中'} ${done}/${total}`, 'running');
+    });
+  }
+
+  try {
+    state.config = await call('get_config');
+    state.accounts = await call('list_accounts');
+    state.localVersions = await call('list_local_versions');
+  } catch (_) { /* 占位容错 */ }
+  applyBackground();
+  // 每分钟检查时段变化，跨时段自动切换背景。
+  setInterval(applyBackground, 60_000);
+  render();
+}
+
+init();

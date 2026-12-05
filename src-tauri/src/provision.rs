@@ -1,0 +1,1119 @@
+//! 游戏依赖供给：依赖库、资源文件、原生库解压与 classpath 组装。
+//!
+//! 流程对齐 HMCL / Prism Launcher 等主流启动器的标准做法：
+//! 1. 按 `rules` 过滤当前系统可用的依赖库；
+//! 2. 下载客户端 jar 与全部 libraries（含当前平台的原生库分类器）；
+//! 3. 下载资源索引与 objects，必要时生成 virtual / resources 目录；
+//! 4. 解压原生库到实例 `natives/` 目录；
+//! 5. 组装 classpath 与游戏 / JVM 参数。
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use serde_json::Value;
+use sha1::{Digest, Sha1};
+use tauri::Emitter;
+
+use crate::paths;
+
+const RESOURCES_BASE: &str = "https://resources.download.minecraft.net";
+
+/* ---------------- 版本 JSON 结构 ---------------- */
+
+/// 官方版本 JSON（只声明启动所需的字段）。
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct VersionDetail {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub main_class: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub assets: String,
+    #[serde(default)]
+    pub asset_index: Option<AssetIndexRef>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub downloads: HashMap<String, Artifact>,
+    #[serde(default)]
+    pub libraries: Vec<Library>,
+    #[serde(default)]
+    pub arguments: Option<Arguments>,
+    #[serde(default)]
+    pub minecraft_arguments: String,
+    #[serde(default)]
+    pub java_version: Option<JavaVersion>,
+    #[serde(rename = "type", default)]
+    pub version_type: String,
+    /// 继承的原版版本 id（Fabric / Quilt 等加载器 profile 使用）。
+    #[serde(default)]
+    pub inherits_from: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct Artifact {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub sha1: String,
+    #[serde(default)]
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetIndexRef {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub sha1: String,
+    #[serde(default)]
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct Library {
+    #[serde(default)]
+    pub name: String,
+    /// Maven 仓库基地址（加载器 profile 常用这种写法，没有 downloads 字段）。
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub downloads: Option<LibDownloads>,
+    #[serde(default)]
+    pub rules: Vec<Rule>,
+    #[serde(default)]
+    pub natives: HashMap<String, String>,
+    #[serde(default)]
+    pub extract: Option<Extract>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct LibDownloads {
+    #[serde(default)]
+    pub artifact: Option<Artifact>,
+    #[serde(default)]
+    pub classifiers: HashMap<String, Artifact>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct Rule {
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub os: Option<OsRule>,
+    #[serde(default)]
+    pub features: Option<HashMap<String, bool>>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct OsRule {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub arch: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct Extract {
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct Arguments {
+    #[serde(default)]
+    pub game: Vec<Value>,
+    #[serde(default)]
+    pub jvm: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct JavaVersion {
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub component: String,
+    #[serde(default)]
+    pub major_version: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct AssetIndexFile {
+    #[serde(default)]
+    objects: HashMap<String, AssetObject>,
+    #[serde(rename = "virtual", default)]
+    is_virtual: bool,
+    #[serde(rename = "map_to_resources", default)]
+    map_to_resources: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct AssetObject {
+    hash: String,
+    #[serde(default)]
+    size: u64,
+}
+
+/* ---------------- 平台判定 ---------------- */
+
+/// 当前系统在版本 JSON 中的名称。
+pub fn os_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "osx"
+    } else {
+        "linux"
+    }
+}
+
+/// 当前架构在版本 JSON 中的名称。
+pub fn os_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86" => "x86",
+        "aarch64" => "arm64",
+        _ => "x86_64",
+    }
+}
+
+/// classpath 分隔符。
+pub fn classpath_separator() -> &'static str {
+    if cfg!(target_os = "windows") { ";" } else { ":" }
+}
+
+/// 按官方规则判断一组 rule 在当前环境下是否放行。
+///
+/// 语义：无 rule 时默认放行；否则按顺序匹配，最后一条命中规则决定结果。
+pub fn rule_allows(rules: &[Rule]) -> bool {
+    if rules.is_empty() {
+        return true;
+    }
+    let mut allowed = false;
+    for rule in rules {
+        let mut applies = true;
+        if let Some(os) = &rule.os {
+            if !os.name.is_empty() && os.name != os_name() {
+                applies = false;
+            }
+            if !os.arch.is_empty() && os.arch != os_arch() {
+                applies = false;
+            }
+        }
+        if let Some(features) = &rule.features {
+            // 启动器未开放 demo / 自定义分辨率等开关，一律按 false 处理。
+            if features.values().any(|v| *v) {
+                applies = false;
+            }
+        }
+        if applies {
+            allowed = rule.action == "allow";
+        }
+    }
+    allowed
+}
+
+/// 由 Maven 坐标推导库文件相对路径，如 `net.foo:bar:1.0` → `net/foo/bar/1.0/bar-1.0.jar`。
+fn maven_path(name: &str) -> Option<String> {
+    let mut parts = name.split(':');
+    let group = parts.next()?;
+    let artifact = parts.next()?;
+    let version = parts.next()?;
+    let classifier = parts.next();
+    let file = match classifier {
+        Some(c) => format!("{artifact}-{version}-{c}.jar"),
+        None => format!("{artifact}-{version}.jar"),
+    };
+    Some(format!(
+        "{}/{artifact}/{version}/{file}",
+        group.replace('.', "/")
+    ))
+}
+
+/* ---------------- 下载基础能力 ---------------- */
+
+struct Job {
+    url: String,
+    dest: PathBuf,
+    sha1: String,
+    size: u64,
+}
+
+/// 计算文件 SHA-1。
+fn file_sha1(path: &Path) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut hasher = Sha1::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(hex::encode(hasher.finalize()))
+}
+
+/// 目标文件是否已完整存在（有校验和时校验，没有则只看存在与非空）。
+fn file_ok(path: &Path, expected_sha1: &str) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return false;
+    }
+    if expected_sha1.is_empty() {
+        return true;
+    }
+    file_sha1(path)
+        .map(|h| h.eq_ignore_ascii_case(expected_sha1))
+        .unwrap_or(false)
+}
+
+/// 原子写入：先写 `.part` 再改名，避免中断留下半个文件。
+fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = dest.with_extension("part");
+    {
+        let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(bytes).map_err(|e| e.to_string())?;
+        f.flush().map_err(|e| e.to_string())?;
+    }
+    fs::rename(&tmp, dest).map_err(|e| e.to_string())
+}
+
+/// 下载单个任务（已存在且校验通过则跳过）。
+async fn run_job(client: &reqwest::Client, job: Job) -> Result<(), String> {
+    if file_ok(&job.dest, &job.sha1) {
+        return Ok(());
+    }
+    let bytes = client
+        .get(&job.url)
+        .send()
+        .await
+        .map_err(|e| format!("下载失败 {}：{e}", job.url))?
+        .error_for_status()
+        .map_err(|e| format!("下载失败 {}：{e}", job.url))?
+        .bytes()
+        .await
+        .map_err(|e| format!("读取失败 {}：{e}", job.url))?;
+
+    if !job.sha1.is_empty() {
+        let mut hasher = Sha1::new();
+        hasher.update(&bytes);
+        let got = hex::encode(hasher.finalize());
+        if !got.eq_ignore_ascii_case(&job.sha1) {
+            return Err(format!("校验失败 {}：期望 {} 实际 {}", job.url, job.sha1, got));
+        }
+    } else if job.size > 0 && bytes.len() as u64 != job.size {
+        return Err(format!(
+            "大小不符 {}：期望 {} 实际 {}",
+            job.url,
+            job.size,
+            bytes.len()
+        ));
+    }
+
+    write_atomic(&job.dest, &bytes)
+}
+
+/// 并发执行下载任务，按阶段回报进度。
+async fn run_jobs(
+    client: &reqwest::Client,
+    jobs: Vec<Job>,
+    stage: &str,
+    app: Option<&tauri::AppHandle>,
+) -> Result<(), String> {
+    use futures::StreamExt;
+
+    let total = jobs.len();
+    if total == 0 {
+        return Ok(());
+    }
+    let mut stream = futures::stream::iter(jobs.into_iter().map(|job| {
+        let client = client.clone();
+        async move { run_job(&client, job).await }
+    }))
+    .buffer_unordered(8);
+
+    let mut done = 0usize;
+    while let Some(result) = stream.next().await {
+        result?;
+        done += 1;
+        if (done.is_multiple_of(5) || done == total)
+            && let Some(app) = app {
+                let _ = app.emit(
+                    "provision-progress",
+                    serde_json::json!({
+                        "stage": stage,
+                        "done": done,
+                        "total": total,
+                    }),
+                );
+            }
+    }
+    Ok(())
+}
+
+/* ---------------- 供给主流程 ---------------- */
+
+/// 供给完成后的启动所需信息。
+pub struct Provisioned {
+    pub classpath: String,
+    #[allow(dead_code)]
+    pub natives_dir: PathBuf,
+    #[allow(dead_code)]
+    pub assets_dir: PathBuf,
+    pub asset_index: String,
+    pub main_class: String,
+    pub java_major: Option<u32>,
+    pub jvm_args: Vec<String>,
+    pub game_args: Vec<String>,
+    pub version_type: String,
+}
+
+/// 读取实例目录下缓存的 `version.json`。
+pub fn load_detail(version_id: &str) -> Option<VersionDetail> {
+    let path = crate::versions::instance_dir(version_id).join("version.json");
+    let text = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// 读取某个已安装版本的 `version.json`。
+fn load_version_json(version_id: &str) -> Option<VersionDetail> {
+    let path = crate::versions::instance_dir(version_id).join("version.json");
+    let text = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// 把父版本（原版）与子版本（加载器 profile）合并成完整描述。
+fn merge_detail(parent: VersionDetail, child: VersionDetail) -> VersionDetail {
+    let mut merged = parent;
+    if !child.main_class.is_empty() {
+        merged.main_class = child.main_class.clone();
+    }
+    merged.id = if child.id.is_empty() {
+        merged.id
+    } else {
+        child.id.clone()
+    };
+    if child.java_version.is_some() {
+        merged.java_version = child.java_version.clone();
+    }
+    if child.asset_index.is_some() {
+        merged.asset_index = child.asset_index.clone();
+    }
+    if !child.version_type.is_empty() {
+        merged.version_type = child.version_type.clone();
+    }
+    if !child.downloads.is_empty() {
+        merged.downloads = child.downloads.clone();
+    }
+
+    // 加载器库优先，随后是原版库。
+    let mut libraries = child.libraries.clone();
+    libraries.extend(merged.libraries.clone());
+    merged.libraries = libraries;
+
+    let base_args = merged.arguments.take();
+    merged.arguments = match (base_args, child.arguments.clone()) {
+        (Some(mut base), Some(extra)) => {
+            base.game.extend(extra.game);
+            base.jvm.extend(extra.jvm);
+            Some(base)
+        }
+        (Some(base), None) => Some(base),
+        (None, Some(extra)) => Some(extra),
+        (None, None) => None,
+    };
+    if !child.minecraft_arguments.is_empty() {
+        merged.minecraft_arguments = child.minecraft_arguments.clone();
+    }
+    merged
+}
+
+/// 沿 `inheritsFrom` 链向上合并，最多 5 层，防止配置异常导致死循环。
+fn resolve_inheritance(mut detail: VersionDetail) -> Result<VersionDetail, String> {
+    let mut depth = 0;
+    while !detail.inherits_from.is_empty() {
+        if depth >= 5 {
+            return Err("版本继承链过深，请检查版本 JSON".into());
+        }
+        let parent_id = detail.inherits_from.clone();
+        let parent = load_version_json(&parent_id).ok_or_else(|| {
+            format!("缺少父版本 {parent_id}，请先下载该原版版本")
+        })?;
+        detail = merge_detail(parent, detail);
+        depth += 1;
+    }
+    Ok(detail)
+}
+
+/// 组装启动参数中的占位符取值。
+struct Placeholders {
+    values: HashMap<String, String>,
+}
+
+impl Placeholders {
+    /// 按启动上下文构建全部占位符。
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        version_id: &str,
+        game_dir: &Path,
+        classpath: &str,
+        natives_dir: &Path,
+        assets_dir: &Path,
+        asset_index: &str,
+        version_type: &str,
+        username: &str,
+        uuid: &str,
+    ) -> Self {
+        let mut values = HashMap::new();
+        values.insert("auth_player_name".to_string(), username.to_string());
+        values.insert("version_name".to_string(), version_id.to_string());
+        values.insert(
+            "game_directory".to_string(),
+            game_dir.to_string_lossy().into_owned(),
+        );
+        values.insert(
+            "assets_root".to_string(),
+            assets_dir.to_string_lossy().into_owned(),
+        );
+        values.insert(
+            "assets_index_name".to_string(),
+            asset_index.to_string(),
+        );
+        values.insert("auth_uuid".to_string(), uuid.to_string());
+        values.insert("auth_access_token".to_string(), "offline".to_string());
+        values.insert("clientid".to_string(), String::new());
+        values.insert("auth_xuid".to_string(), String::new());
+        values.insert("user_type".to_string(), "legacy".to_string());
+        values.insert("version_type".to_string(), version_type.to_string());
+        values.insert(
+            "natives_directory".to_string(),
+            natives_dir.to_string_lossy().into_owned(),
+        );
+        values.insert("launcher_name".to_string(), "MCWeatherLauncher".to_string());
+        values.insert(
+            "launcher_version".to_string(),
+            env!("CARGO_PKG_VERSION").to_string(),
+        );
+        values.insert("classpath".to_string(), classpath.to_string());
+        values.insert(
+            "classpath_separator".to_string(),
+            classpath_separator().to_string(),
+        );
+        values.insert(
+            "library_directory".to_string(),
+            paths::libraries_dir().to_string_lossy().into_owned(),
+        );
+        Self { values }
+    }
+
+    /// 替换 `${key}` 形式的占位符；未知占位符原样保留。
+    fn expand(&self, raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len());
+        let mut rest = raw;
+        while let Some(start) = rest.find("${") {
+            out.push_str(&rest[..start]);
+            let after = &rest[start + 2..];
+            match after.find('}') {
+                Some(end) => {
+                    let key = &after[..end];
+                    match self.values.get(key) {
+                        Some(v) => out.push_str(v),
+                        None => {
+                            out.push_str("${");
+                            out.push_str(key);
+                            out.push('}');
+                        }
+                    }
+                    rest = &after[end + 1..];
+                }
+                None => {
+                    out.push_str("${");
+                    rest = after;
+                }
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+}
+
+/// 把 arguments 中的字符串 / 带 rules 的对象展开为参数列表。
+fn expand_argument_list(list: &[Value], ph: &Placeholders) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in list {
+        match item {
+            Value::String(s) => out.push(ph.expand(s)),
+            Value::Object(map) => {
+                let rules = map
+                    .get("rules")
+                    .and_then(|v| serde_json::from_value::<Vec<Rule>>(v.clone()).ok())
+                    .unwrap_or_default();
+                if !rule_allows(&rules) {
+                    continue;
+                }
+                match map.get("value") {
+                    Some(Value::String(s)) => out.push(ph.expand(s)),
+                    Some(Value::Array(items)) => {
+                        for v in items {
+                            if let Some(s) = v.as_str() {
+                                out.push(ph.expand(s));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// 把旧版 `minecraftArguments` 字符串切成参数（支持双引号包裹的片段）。
+fn split_legacy_args(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote = false;
+    for ch in raw.chars() {
+        match ch {
+            '"' => in_quote = !in_quote,
+            ' ' if !in_quote => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// 解压原生库 jar 到目录，跳过 `extract.exclude` 指定的前缀。
+fn extract_natives(jar: &Path, dest: &Path, exclude: &[String]) -> Result<(), String> {
+    let file = fs::File::open(jar).map_err(|e| e.to_string())?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
+        let Some(name) = entry.enclosed_name() else {
+            continue;
+        };
+        let name_str = name.to_string_lossy().replace('\\', "/");
+        if entry.is_dir() {
+            continue;
+        }
+        if exclude.iter().any(|prefix| name_str.starts_with(prefix)) {
+            continue;
+        }
+        let out = dest.join(&name);
+        if let Some(parent) = out.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut buf = Vec::new();
+        entry.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        fs::write(&out, buf).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// 供给指定实例的全部依赖，返回启动所需信息。
+pub async fn provision(
+    version_id: &str,
+    username: &str,
+    uuid: &str,
+    app: Option<&tauri::AppHandle>,
+) -> Result<Provisioned, String> {
+    let meta = crate::versions::load_instance(version_id)
+        .ok_or_else(|| "实例不存在，请先下载该版本".to_string())?;
+    let mut detail = load_detail(version_id)
+        .ok_or_else(|| "实例缺少版本元数据，请重新下载该版本".to_string())?;
+    detail = resolve_inheritance(detail)?;
+
+    let client = reqwest::Client::builder()
+        .user_agent("MCWeatherLauncher/0.1")
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let lib_root = paths::libraries_dir();
+    let assets_root = paths::assets_dir();
+    let natives_dir = crate::versions::instance_dir(version_id).join("natives");
+    fs::create_dir_all(&natives_dir).map_err(|e| e.to_string())?;
+
+    // 1. 依赖库与原生库。
+    let mut jobs = Vec::new();
+    let mut classpath_entries: Vec<PathBuf> = Vec::new();
+    let mut native_jars: Vec<(PathBuf, Vec<String>)> = Vec::new();
+
+    for lib in &detail.libraries {
+        if !rule_allows(&lib.rules) {
+            continue;
+        }
+        // 没有 downloads、但有 maven 基地址的库（加载器 profile 常见写法）。
+        let Some(downloads) = &lib.downloads else {
+            if let (Some(base), Some(rel)) = (&lib.url, maven_path(&lib.name))
+                && !base.is_empty()
+                && !rel.is_empty()
+            {
+                let dest = lib_root.join(&rel);
+                jobs.push(Job {
+                    url: format!("{}/{rel}", base.trim_end_matches('/')),
+                    dest: dest.clone(),
+                    sha1: String::new(),
+                    size: 0,
+                });
+                classpath_entries.push(dest);
+            }
+            continue;
+        };
+
+        if let Some(artifact) = &downloads.artifact
+            && !artifact.url.is_empty() {
+                let rel = if artifact.path.is_empty() {
+                    maven_path(&lib.name).unwrap_or_default()
+                } else {
+                    artifact.path.clone()
+                };
+                if !rel.is_empty() {
+                    let dest = lib_root.join(&rel);
+                    jobs.push(Job {
+                        url: artifact.url.clone(),
+                        dest: dest.clone(),
+                        sha1: artifact.sha1.clone(),
+                        size: artifact.size,
+                    });
+                    classpath_entries.push(dest);
+                }
+            }
+
+        // 原生库：取当前平台对应的 classifier。
+        if let Some(classifier_raw) = lib.natives.get(os_name()) {
+            let classifier = classifier_raw.replace("${arch}", os_arch());
+            if let Some(artifact) = downloads.classifiers.get(&classifier)
+                && !artifact.url.is_empty() {
+                    let rel = if artifact.path.is_empty() {
+                        maven_path(&format!("{}:{}", lib.name, classifier)).unwrap_or_default()
+                    } else {
+                        artifact.path.clone()
+                    };
+                    if !rel.is_empty() {
+                        let dest = lib_root.join(&rel);
+                        jobs.push(Job {
+                            url: artifact.url.clone(),
+                            dest: dest.clone(),
+                            sha1: artifact.sha1.clone(),
+                            size: artifact.size,
+                        });
+                        let exclude = lib
+                            .extract
+                            .as_ref()
+                            .map(|e| e.exclude.clone())
+                            .unwrap_or_default();
+                        native_jars.push((dest, exclude));
+                    }
+                }
+        }
+    }
+
+    run_jobs(&client, jobs, "正在下载依赖库", app).await?;
+
+    // 2. 资源索引与资源对象。
+    let mut asset_index_id = String::new();
+    if let Some(index) = &detail.asset_index {
+        asset_index_id = index.id.clone();
+        if !index.url.is_empty() {
+            let index_path = assets_root.join("indexes").join(format!("{}.json", index.id));
+            run_jobs(
+                &client,
+                vec![Job {
+                    url: index.url.clone(),
+                    dest: index_path.clone(),
+                    sha1: index.sha1.clone(),
+                    size: index.size,
+                }],
+                "正在下载资源索引",
+                app,
+            )
+            .await?;
+
+            let text = fs::read_to_string(&index_path).map_err(|e| e.to_string())?;
+            let index_file: AssetIndexFile =
+                serde_json::from_str(&text).map_err(|e| format!("资源索引解析失败：{e}"))?;
+
+            let mut jobs = Vec::with_capacity(index_file.objects.len());
+            for object in index_file.objects.values() {
+                if object.hash.len() < 2 {
+                    continue;
+                }
+                let dest = assets_root
+                    .join("objects")
+                    .join(&object.hash[..2])
+                    .join(&object.hash);
+                jobs.push(Job {
+                    url: format!("{}/{}/{}", RESOURCES_BASE, &object.hash[..2], object.hash),
+                    dest,
+                    sha1: object.hash.clone(),
+                    size: object.size,
+                });
+            }
+            run_jobs(&client, jobs, "正在下载资源文件", app).await?;
+
+            // 老版本（1.7 以前）游戏从虚拟目录 / resources 目录读资源。
+            if index_file.is_virtual || index_file.map_to_resources {
+                let virtual_root = assets_root.join("virtual").join(&index.id);
+                let legacy_root = crate::versions::instance_dir(version_id).join("resources");
+                for (name, object) in &index_file.objects {
+                    let src = assets_root
+                        .join("objects")
+                        .join(&object.hash[..2])
+                        .join(&object.hash);
+                    if index_file.is_virtual {
+                        let dest = virtual_root.join(name);
+                        if let Some(parent) = dest.parent() {
+                            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                        }
+                        if !dest.exists() {
+                            let _ = fs::copy(&src, &dest);
+                        }
+                    }
+                    if index_file.map_to_resources {
+                        let dest = legacy_root.join(name);
+                        if let Some(parent) = dest.parent() {
+                            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                        }
+                        if !dest.exists() {
+                            let _ = fs::copy(&src, &dest);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. 解压原生库。
+    fs::create_dir_all(&natives_dir).map_err(|e| e.to_string())?;
+    for (jar, exclude) in &native_jars {
+        extract_natives(jar, &natives_dir, exclude)?;
+    }
+
+    // 4. classpath：客户端 jar 在前，其余库按版本 JSON 顺序。
+    let jar = crate::versions::instance_dir(version_id).join(&meta.jar);
+    if !jar.exists() {
+        return Err("客户端 jar 缺失，请重新下载该版本".into());
+    }
+    let mut cp_parts = vec![jar.to_string_lossy().into_owned()];
+    cp_parts.extend(
+        classpath_entries
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned()),
+    );
+    let classpath = cp_parts.join(classpath_separator());
+
+    // 5. 先构造占位符上下文（参数里要引用 classpath 等）。
+    let mut prov = Provisioned {
+        classpath,
+        natives_dir: natives_dir.clone(),
+        assets_dir: assets_root.clone(),
+        asset_index: asset_index_id,
+        main_class: detail.main_class.clone(),
+        java_major: detail.java_version.as_ref().and_then(|j| {
+            if j.major_version > 0 {
+                Some(j.major_version)
+            } else {
+                None
+            }
+        }),
+        jvm_args: Vec::new(),
+        game_args: Vec::new(),
+        version_type: if detail.version_type.is_empty() {
+            meta.local.version_type.clone()
+        } else {
+            detail.version_type.clone()
+        },
+    };
+
+    let version_name = if detail.id.is_empty() {
+        meta.local.id.clone()
+    } else {
+        detail.id.clone()
+    };
+    let ph = Placeholders::build(
+        &version_name,
+        &crate::versions::instance_dir(version_id),
+        &prov.classpath,
+        &natives_dir,
+        &assets_root,
+        &prov.asset_index,
+        &prov.version_type,
+        username,
+        uuid,
+    );
+
+    // 6. JVM 参数。
+    let mut jvm_args: Vec<String> = Vec::new();
+    if let Some(args) = &detail.arguments {
+        jvm_args = expand_argument_list(&args.jvm, &ph);
+    }
+    if jvm_args.is_empty() {
+        // 旧版本没有 arguments 字段，使用等价默认值。
+        jvm_args.push(format!("-Djava.library.path={}", natives_dir.to_string_lossy()));
+        jvm_args.push("-cp".into());
+        jvm_args.push(prov.classpath.clone());
+    }
+    prov.jvm_args = jvm_args;
+
+    // 7. 游戏参数。
+    let mut game_args = Vec::new();
+    if let Some(args) = &detail.arguments {
+        game_args = expand_argument_list(&args.game, &ph);
+    }
+    if game_args.is_empty() && !detail.minecraft_arguments.is_empty() {
+        game_args = split_legacy_args(&detail.minecraft_arguments)
+            .into_iter()
+            .map(|s| ph.expand(&s))
+            .collect();
+    }
+    prov.game_args = game_args;
+
+    Ok(prov)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maven_path_standard() {
+        assert_eq!(
+            maven_path("org.lwjgl:lwjgl:3.3.3").unwrap(),
+            "org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3.jar"
+        );
+        assert_eq!(
+            maven_path("org.lwjgl:lwjgl:3.3.3:natives-linux").unwrap(),
+            "org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-linux.jar"
+        );
+    }
+
+    #[test]
+    fn rules_empty_allows() {
+        assert!(rule_allows(&[]));
+    }
+
+    #[test]
+    fn rules_os_filter() {
+        // 只允许「不是当前系统」的规则应被拒绝，反之放行。
+        let other = if os_name() == "windows" { "linux" } else { "windows" };
+        let allow_other = vec![Rule {
+            action: "allow".into(),
+            os: Some(OsRule {
+                name: other.to_string(),
+                arch: String::new(),
+                version: String::new(),
+            }),
+            features: None,
+        }];
+        assert!(!rule_allows(&allow_other));
+
+        let allow_self = vec![Rule {
+            action: "allow".into(),
+            os: Some(OsRule {
+                name: os_name().to_string(),
+                arch: String::new(),
+                version: String::new(),
+            }),
+            features: None,
+        }];
+        assert!(rule_allows(&allow_self));
+    }
+
+    #[test]
+    fn rules_disallow_after_allow() {
+        let rules = vec![
+            Rule {
+                action: "allow".into(),
+                os: None,
+                features: None,
+            },
+            Rule {
+                action: "disallow".into(),
+                os: Some(OsRule {
+                    name: os_name().to_string(),
+                    arch: String::new(),
+                    version: String::new(),
+                }),
+                features: None,
+            },
+        ];
+        assert!(!rule_allows(&rules));
+    }
+
+    #[test]
+    fn placeholder_expands_known_and_keeps_unknown() {
+        let ph = Placeholders::build(
+            "1.20.4",
+            Path::new("/tmp/inst"),
+            "a.jar:b.jar",
+            Path::new("/tmp/natives"),
+            Path::new("/tmp/assets"),
+            "5",
+            "release",
+            "Steve",
+            "uuid-1",
+        );
+        assert_eq!(ph.expand("--username ${auth_player_name}"), "--username Steve");
+        assert_eq!(ph.expand("--version ${version_name}"), "--version 1.20.4");
+        assert_eq!(ph.expand("${unknown_key}"), "${unknown_key}");
+        assert_eq!(
+            ph.expand("-cp ${classpath}"),
+            format!("-cp a.jar{}b.jar", classpath_separator())
+        );
+    }
+
+    #[test]
+    fn legacy_args_split_respects_quotes() {
+        let args = split_legacy_args("--username ${auth_player_name} --demo --width 800");
+        assert_eq!(
+            args,
+            vec!["--username", "${auth_player_name}", "--demo", "--width", "800"]
+        );
+    }
+
+    /// 端到端拉取一个真实版本的完整依赖，校验 classpath 与资源落盘。
+    ///
+    /// 需要联网，默认忽略；用 `cargo test e2e_provision -- --ignored --nocapture` 运行。
+    #[test]
+    #[ignore = "需要联网下载完整版本依赖"]
+    fn e2e_provision_vanilla() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let version = "1.20.4";
+            let local = crate::versions::download_version_inner(version, None)
+                .await
+                .expect("版本下载失败");
+            assert_eq!(local.mc_version, version);
+
+            let uuid = crate::accounts::offline_uuid("Steve");
+            let prov = provision(version, "Steve", &uuid, None)
+                .await
+                .expect("依赖供给失败");
+
+            let entries: Vec<&str> = prov.classpath.split(classpath_separator()).collect();
+            assert!(entries.len() > 40, "classpath 条目过少：{}", entries.len());
+            for entry in &entries {
+                assert!(Path::new(entry).exists(), "classpath 缺少文件：{entry}");
+            }
+            // 1.19 起原生库以 classifier 库形式进入 classpath，不再走 natives 解压；
+            // 旧版本则在版本 JSON 里声明 natives 映射，必须解压到实例目录。
+            let detail = load_detail(version).expect("版本元数据缺失");
+            let detail = resolve_inheritance(detail).expect("版本继承解析失败");
+            let declares_natives = detail.libraries.iter().any(|l| !l.natives.is_empty());
+            if declares_natives {
+                assert!(
+                    prov.natives_dir
+                        .read_dir()
+                        .map(|mut d| d.next().is_some())
+                        .unwrap_or(false),
+                    "旧版原生库未解压"
+                );
+            } else {
+                assert!(
+                    entries.iter().any(|e| e.contains("natives-")),
+                    "现代版本的原生库未进入 classpath"
+                );
+            }
+            assert!(!prov.asset_index.is_empty(), "缺少资源索引 id");
+            assert!(
+                prov.assets_dir
+                    .join("indexes")
+                    .join(format!("{}.json", prov.asset_index))
+                    .exists(),
+                "资源索引文件缺失"
+            );
+            assert!(prov.game_args.iter().any(|a| a == "--username"));
+            assert!(prov.game_args.iter().any(|a| a == "Steve"));
+            assert!(prov.jvm_args.iter().any(|a| a.contains("java.library.path")));
+            println!("classpath 条目数：{}", entries.len());
+            println!("资源目录：{}", prov.assets_dir.display());
+        });
+    }
+
+    /// 真实启动验证：下载 Java 17 → 供给依赖 → 拉起客户端，检查日志无类加载错误。
+    ///
+    /// 需要图形环境（可用 Xvfb）与联网，默认忽略。
+    #[test]
+    #[ignore = "需要图形环境与联网"]
+    fn e2e_launch_vanilla() {
+        use std::process::Stdio;
+
+        let display_ok = std::env::var("DISPLAY").map(|v| !v.is_empty()).unwrap_or(false);
+        if !display_ok {
+            eprintln!("跳过：未设置 DISPLAY");
+            return;
+        }
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let version = "1.20.4";
+            let java = crate::java::download_jre_inner(17).await.expect("JRE 17 下载失败");
+            println!("Java: {java}");
+
+            let uuid = crate::accounts::offline_uuid("Steve");
+            let prov = provision(version, "Steve", &uuid, None)
+                .await
+                .expect("依赖供给失败");
+
+            let dir = crate::versions::instance_dir(version);
+            let mut cmd = crate::launch::build_command(&java, &prov, 1024, 2048, "");
+            cmd.current_dir(&dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+
+            let mut child = cmd.spawn().expect("启动进程失败");
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            let running = child.try_wait().ok().flatten().is_none();
+            let _ = child.kill();
+            let _ = child.wait();
+
+            let log = fs::read_to_string(dir.join("logs/latest.log")).unwrap_or_default();
+            println!("进程仍在运行：{running}");
+            for line in log.lines().take(30) {
+                println!("[log] {line}");
+            }
+
+            assert!(!log.contains("UnsupportedClassVersionError"), "Java 版本不匹配");
+            assert!(!log.contains("ClassNotFoundException"), "classpath 不完整");
+            assert!(
+                log.contains("Setting user") || log.contains("Backend library") || running,
+                "游戏未能进入初始化阶段（日志为空或立即崩溃）"
+            );
+        });
+    }
+
+    #[test]
+    fn classpath_separator_matches_platform() {
+        if cfg!(target_os = "windows") {
+            assert_eq!(classpath_separator(), ";");
+        } else {
+            assert_eq!(classpath_separator(), ":");
+        }
+    }
+}
