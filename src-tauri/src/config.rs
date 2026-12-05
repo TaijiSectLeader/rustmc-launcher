@@ -32,6 +32,8 @@ pub struct AppConfig {
     pub weather: String,
     /// 微软登录使用的 Azure 应用客户端 ID（公共客户端，设备码流）。
     pub microsoft_client_id: String,
+    /// 额外扫描的其他启动器游戏根目录（.minecraft / Prism 实例的 minecraft 目录）。
+    pub extra_game_dirs: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -51,6 +53,7 @@ impl Default for AppConfig {
             content_sources: vec!["modrinth".into()],
             weather: "sunny".into(),
             microsoft_client_id: String::new(),
+            extra_game_dirs: Vec::new(),
         }
     }
 }
@@ -88,7 +91,6 @@ impl AppConfig {
         };
         crate::download::clamp_threads(value as usize)
     }
-
 }
 
 /// 读取配置；文件缺失或损坏时返回默认配置。
@@ -118,6 +120,12 @@ pub fn save_config(config: AppConfig) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extra_game_dirs_defaults_to_empty() {
+        let cfg: AppConfig = serde_json::from_str(r#"{"download_threads":4}"#).unwrap();
+        assert!(cfg.extra_game_dirs.is_empty());
+    }
 
     #[test]
     fn legacy_thread_setting_is_shared_by_both_limits() {

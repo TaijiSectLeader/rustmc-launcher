@@ -27,11 +27,11 @@
   - **主界面账号管理**：账号列下方点「账号管理」可切换当前账号、续期微软令牌、强制刷新头像、删除账号（两步确认）；页面脚本只能拿到 `AccountView`，拿不到 accessToken / refreshToken。
 - **玩家头像**：优先读取微软 `/minecraft/profile` 或外置登录 `sessionserver` 返回的官方皮肤纹理，本地裁出 8×8 脸层与帽子层，按 UUID 缓存 7 天；拿不到官方纹理时才回落到 MCHeads。离线账号使用内置 Steve/Alex，不发网络请求。
 - **设置 → 微软登录**：填入 Azure 应用（公共客户端 + 设备码流）的 Client ID 后即可使用微软登录；未配置时会明确提示。
-- **内容检索**：Modrinth 与 CurseForge（MCIM 免 key 镜像）双来源，模组 / 整合包 / 光影 / 资源包 / 世界分类；条目带图标，直连失败时由后端代取并缓存。
-- **读取其他启动器的游戏**：实例管理里可扫描官方启动器 / HMCL / PCL2 的 `.minecraft`，以及 Prism Launcher、MultiMC（含 Linux Flatpak）的实例目录。支持两种接入方式：**原地登记**直接读对方目录（存档、mods、依赖、资源都不复制），**复制导入**把版本目录复制进本启动器（依赖在首次启动时按版本 JSON 补齐）；父版本继承链（Fabric / Quilt / Forge）会自动识别。
+- **内容检索与下载**：Modrinth 与 CurseForge（MCIM 免 key 镜像）双来源，模组 / 整合包 / 光影 / 资源包 / 世界分类；条目带图标，直连失败时由后端代取并缓存。点条目「下载」会先选版本并按当前实例标记兼容性，文件安装到该实例的 `mods` / `shaderpacks` / `resourcepacks` / `modpacks` / `saves`；世界压缩包自动解压到 `saves`，下载带 SHA-1 校验与断线重试。
+- **读取其他启动器的游戏**：实例管理里可扫描官方启动器 / HMCL / PCL2 的 `.minecraft`，以及 Prism Launcher、MultiMC（含 Linux Flatpak）的实例目录；也可以手动填写任意游戏目录（`.minecraft` 根目录、Prism/MultiMC 单个实例目录或 instances 总目录），添加后立即扫描并持久化，扫描结果标为「自定义目录」。支持两种接入方式：**原地登记**直接读对方目录（存档、mods、依赖、资源都不复制），**复制导入**把版本目录复制进本启动器（依赖在首次启动时按版本 JSON 补齐）；父版本继承链（Fabric / Quilt / Forge）会自动识别。
 - **实例设置**：每个实例可单独选游戏语言（16 种），并可跳过首次启动的旁白 / 无障碍选项页；设置直接写入 `options.txt`（`lang`、`onboardAccessibility`、`tutorialStep`、`skipMultiplayerWarning`），启动前自动兜底，玩家在游戏内改过的语言不会被强行覆盖。
 - **下载加速（双线程分开设置）**：单文件分片线程控制一个文件内部按 HTTP `Range` 切多少片（≥1MB 才切，片下限 256KB，服务器不支持时自动退回单连接）；多文件并发线程控制依赖库／资源文件同时下多少个。两者独立可调（1–256，默认 4），设置页会实时估算峰值连接数（文件数 × 分片数）。从旧版升级时只有一个 `download_threads`，会按最多 8 分别作为两个初始值，避免旧配置里的 256 变成 256×256 个连接。全程流式落盘不占内存，SHA-1 校验后原子改名。
-- **设置**：单文件分片线程、多文件并发线程、内存、JVM 参数、背景天气、微软登录 Client ID。
+- **设置**：单文件分片线程、多文件并发线程、内存、JVM 参数、背景天气、微软登录 Client ID、额外扫描的其他启动器游戏目录（每行一个）。
 - **现实天气背景**：天气可选晴 / 雨 / 自动。自动模式按公网 IP 定位，用 Open-Meteo 取实时天气（雨、雪、雷、冰雹 → 雨天图，其余 → 晴天图），结果缓存 10 分钟；定位或接口失败会回落为晴天，不影响使用。
 - **AI 助手**：可配置 OpenAI 兼容接口。
 
@@ -68,7 +68,7 @@ rustmc-launcher-v2/
 │   │   ├── launch.rs          # 启动命令组装与进程拉起
 │   │   ├── java.rs            # Java 检测与便携 JRE 下载
 │   │   ├── loaders.rs         # 加载器版本查询与 Fabric/Quilt 安装
-│   │   ├── content.rs         # Modrinth / CurseForge 检索
+│   │   ├── content.rs         # Modrinth / CurseForge 检索、版本选择与内容下载安装
 │   │   └── ai.rs              # AI 对话
 │   └── tauri.conf.json        # 含 tauri.{windows,linux,macos}.conf.json 平台覆盖
 └── .github/workflows/release.yml  # 三平台矩阵构建与 Release 发布

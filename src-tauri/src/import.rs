@@ -84,7 +84,8 @@ fn candidate_roots() -> Vec<(String, PathBuf)> {
     }
     // Linux Flatpak 版 Prism。
     if let Some(home) = dirs::home_dir() {
-        let flatpak = home.join(".var/app/org.prismlauncher.PrismLauncher/data/PrismLauncher/instances");
+        let flatpak =
+            home.join(".var/app/org.prismlauncher.PrismLauncher/data/PrismLauncher/instances");
         if let Ok(entries) = fs::read_dir(flatpak) {
             for entry in entries.flatten() {
                 push("Prism Launcher", entry.path().join("minecraft"));
@@ -93,13 +94,101 @@ fn candidate_roots() -> Vec<(String, PathBuf)> {
         }
     }
 
+    // 用户在设置 / 实例管理里手动添加的目录。每项都允许是：
+    // - .minecraft 根目录（包含 versions）
+    // - Prism 实例目录（包含 minecraft 或 .minecraft）
+    // - Prism / MultiMC 的 instances 总目录（扫描每个实例）
+    for raw in crate::config::load().extra_game_dirs {
+        for root in expand_custom_root(&raw) {
+            push("自定义目录", root);
+        }
+    }
+
     roots
+}
+
+/// 把用户输入的目录展开成一个或多个 `.minecraft` 根目录。
+fn expand_custom_root(raw: &str) -> Vec<PathBuf> {
+    // 允许用户从文件管理器复制路径时带上引号，也支持 `~/...` 写法。
+    let text = raw.trim().trim_matches('"').trim();
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let path = if text == "~" {
+        match dirs::home_dir() {
+            Some(home) => home,
+            None => return Vec::new(),
+        }
+    } else if let Some(rest) = text.strip_prefix("~/") {
+        match dirs::home_dir() {
+            Some(home) => home.join(rest),
+            None => return Vec::new(),
+        }
+    } else {
+        PathBuf::from(text)
+    };
+    if !path.is_dir() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let mut push = |p: PathBuf| {
+        if p.is_dir() && !out.iter().any(|existing: &PathBuf| existing == &p) {
+            out.push(p);
+        }
+    };
+
+    // 直接指向包含了 versions 的 .minecraft 根目录。
+    if path.join("versions").is_dir() {
+        push(path.clone());
+    }
+    // 指向 Prism / MultiMC 的单个实例目录。
+    for child in ["minecraft", ".minecraft"] {
+        let candidate = path.join(child);
+        if candidate.join("versions").is_dir() {
+            push(candidate);
+        }
+    }
+    // 指向 instances 总目录，或者包含 instances 的启动器数据目录。
+    for instances in [path.join("instances"), path.clone()] {
+        if !instances.is_dir() {
+            continue;
+        }
+        if let Ok(entries) = fs::read_dir(&instances) {
+            for entry in entries.flatten() {
+                for child in ["minecraft", ".minecraft"] {
+                    let candidate = entry.path().join(child);
+                    if candidate.join("versions").is_dir() {
+                        push(candidate);
+                    }
+                }
+            }
+        }
+    }
+    // 用户直接把 `.../versions` 粘进来时，回退到它的父目录。
+    if path.file_name().is_some_and(|name| name == "versions")
+        && let Some(parent) = path.parent()
+        && parent.join("versions").is_dir()
+    {
+        push(parent.to_path_buf());
+    }
+
+    out
 }
 
 /// 根据路径判断来源启动器名称。
 fn source_for_root(root: &Path) -> String {
     let text = root.to_string_lossy().to_lowercase();
-    if text.contains("prismlauncher") {
+    // 用户手动添加的目录优先标记为“自定义目录”，方便在实例列表里辨认。
+    let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let is_custom = crate::config::load().extra_game_dirs.iter().any(|raw| {
+        expand_custom_root(raw)
+            .iter()
+            .any(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()) == canonical)
+    });
+    if is_custom {
+        "自定义目录".into()
+    } else if text.contains("prismlauncher") {
         "Prism Launcher".into()
     } else if text.contains("multimc") {
         "MultiMC".into()
@@ -180,7 +269,10 @@ fn find_jar(root: &Path, id: &str, dir: &Path, inherits: &str) -> Option<PathBuf
         return Some(own);
     }
     if !inherits.is_empty() {
-        let parent = root.join("versions").join(inherits).join(format!("{inherits}.jar"));
+        let parent = root
+            .join("versions")
+            .join(inherits)
+            .join(format!("{inherits}.jar"));
         if parent.is_file() {
             return Some(parent);
         }
@@ -226,7 +318,9 @@ fn inspect_version(root: &Path, source: &str, dir: &Path) -> Option<FoundGame> {
     } else {
         format!("{mc_version} {loader} {loader_version}")
     };
-    let size_mb = fs::metadata(&jar).map(|m| m.len() / 1024 / 1024).unwrap_or(0);
+    let size_mb = fs::metadata(&jar)
+        .map(|m| m.len() / 1024 / 1024)
+        .unwrap_or(0);
 
     let imported = versions::list_local_versions()
         .iter()
@@ -279,7 +373,13 @@ pub fn scan_other_launchers() -> Vec<FoundGame> {
 fn unique_id(base: &str, suffix: &str) -> String {
     let clean: String = base
         .chars()
-        .map(|c| if c == '/' || c == '\\' || c == ':' { '_' } else { c })
+        .map(|c| {
+            if c == '/' || c == '\\' || c == ':' {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect();
     let clean = clean.trim();
     let clean = if clean.is_empty() { "imported" } else { clean };
@@ -296,7 +396,10 @@ fn unique_id(base: &str, suffix: &str) -> String {
             return candidate;
         }
     }
-    format!("{clean}-{suffix}-{}", crate::versions::chrono_like_now_reexport())
+    format!(
+        "{clean}-{suffix}-{}",
+        crate::versions::chrono_like_now_reexport()
+    )
 }
 
 /// 递归复制目录（外部版本目录通常不大：json + jar + 少量配置）。
@@ -318,7 +421,11 @@ fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
 ///
 /// `mode`：`link` 原地登记 / `copy` 复制导入。
 #[tauri::command]
-pub fn import_external_game(root: String, id: String, mode: String) -> Result<LocalVersion, String> {
+pub fn import_external_game(
+    root: String,
+    id: String,
+    mode: String,
+) -> Result<LocalVersion, String> {
     let root_path = PathBuf::from(&root);
     let src_dir = root_path.join("versions").join(&id);
     if !src_dir.is_dir() {
@@ -421,7 +528,10 @@ pub fn import_external_game(root: String, id: String, mode: String) -> Result<Lo
             }
             let parent_jar = parent_src.join(format!("{}.jar", game.mc_version));
             if parent_jar.is_file() {
-                let _ = fs::copy(&parent_jar, parent_dst.join(format!("{}.jar", game.mc_version)));
+                let _ = fs::copy(
+                    &parent_jar,
+                    parent_dst.join(format!("{}.jar", game.mc_version)),
+                );
             }
         }
     }
@@ -442,7 +552,8 @@ mod tests {
 
     #[test]
     fn loader_inference() {
-        let json = serde_json::json!({"mainClass": "net.fabricmc.loader.impl.launch.knot.KnotClient"});
+        let json =
+            serde_json::json!({"mainClass": "net.fabricmc.loader.impl.launch.knot.KnotClient"});
         let (loader, _) = infer_loader("1.20.4-fabric0.15.7", &json);
         assert_eq!(loader, "Fabric");
         let (loader, _) = infer_loader("1.20.1-forge-47.2.0", &serde_json::json!({}));
@@ -489,5 +600,26 @@ mod tests {
     fn unique_id_avoids_collision() {
         let first = unique_id("绝不存在的版本-测试", "ext");
         assert_eq!(first, "绝不存在的版本-测试");
+    }
+
+    #[test]
+    fn custom_root_accepts_game_root_and_instance_dir() {
+        let base = std::env::temp_dir().join(format!("mc-custom-root-{}", std::process::id()));
+        let game = base.join(".minecraft");
+        std::fs::create_dir_all(game.join("versions")).unwrap();
+        assert_eq!(
+            expand_custom_root(game.to_str().unwrap()),
+            vec![game.clone()]
+        );
+        // 从文件管理器复制路径时常见的引号也应被接受。
+        let quoted = format!("\"{}\"", game.to_string_lossy());
+        assert_eq!(expand_custom_root(&quoted), vec![game.clone()]);
+
+        let prism = base.join("PrismLauncher").join("instances").join("fabric");
+        std::fs::create_dir_all(prism.join("minecraft").join("versions")).unwrap();
+        let expanded = expand_custom_root(prism.to_str().unwrap());
+        assert_eq!(expanded, vec![prism.join("minecraft")]);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

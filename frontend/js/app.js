@@ -71,12 +71,12 @@ function esc(s) {
     .replace(/'/g, '&#39;');
 }
 
-function toast(msg) {
+function toast(msg, duration = 2600) {
   const t = $('#toast');
   t.textContent = msg;
   t.classList.remove('hidden');
   clearTimeout(toast._timer);
-  toast._timer = setTimeout(() => t.classList.add('hidden'), 2600);
+  toast._timer = setTimeout(() => t.classList.add('hidden'), duration);
 }
 
 async function call(cmd, args = {}) {
@@ -84,7 +84,7 @@ async function call(cmd, args = {}) {
     return await invoke(cmd, args);
   } catch (err) {
     const msg = typeof err === 'string' ? err : (err.message || JSON.stringify(err));
-    toast(msg);
+    toast(msg, 6000);
     throw err;
   }
 }
@@ -274,6 +274,7 @@ async function openInstanceManager() {
   let games = [];
   try {
     games = await call('list_local_versions');
+    if (!state.config) state.config = await call('get_config');
   } catch (_) { return; }
 
   const rows = games.map((v) => `
@@ -299,6 +300,12 @@ async function openInstanceManager() {
         <div>
           <div class="mgr-section-title">其他启动器游戏</div>
           <div class="dim" style="margin-bottom:8px;">自动扫描官方启动器 / HMCL / PCL2 的 .minecraft，以及 Prism、MultiMC 的实例目录。可原地登记（直接读对方文件）或复制导入（复制版本，依赖首次启动时补齐）。</div>
+          <div class="row" style="margin-bottom:8px;">
+            <input type="text" id="mgr-custom-dir" placeholder="手动添加目录，例如 D:\\Minecraft\\.minecraft" style="flex:1;" />
+            <button class="btn secondary" id="mgr-add-dir" style="width:auto;">添加并扫描</button>
+          </div>
+          <div class="dim" style="margin-bottom:6px;">目录里必须有 <code>versions</code> 文件夹；Prism / MultiMC 填单个实例目录也可以。</div>
+          <div id="mgr-custom-list" class="mgr-list" style="margin-bottom:10px;"></div>
           <button class="btn secondary" id="btn-scan-others">扫描其他启动器</button>
           <div id="scan-results" class="mgr-list" style="margin-top:10px;"></div>
         </div>
@@ -311,14 +318,49 @@ async function openInstanceManager() {
   mask.addEventListener('click', (e) => { if (e.target === mask) close(); });
 
   const results = mask.querySelector('#scan-results');
-  mask.querySelector('#btn-scan-others').onclick = async () => {
+  const customList = mask.querySelector('#mgr-custom-list');
+  const customInput = mask.querySelector('#mgr-custom-dir');
+
+  const renderCustomDirs = () => {
+    const dirs = (state.config && state.config.extra_game_dirs) || [];
+    customList.innerHTML = dirs.length
+      ? dirs.map((dir) => `
+        <div class="mgr-row" style="padding:6px 8px;">
+          <div class="mgr-info"><div class="dim path-line" title="${esc(dir)}">${esc(dir)}</div></div>
+          <div class="mgr-actions"><button class="btn secondary btn-sm" data-remove-dir="${esc(dir)}">移除</button></div>
+        </div>`).join('')
+      : '<div class="dim">还没有手动添加的目录。</div>';
+    customList.querySelectorAll('[data-remove-dir]').forEach((btn) => {
+      btn.onclick = async () => {
+        btn.disabled = true;
+        const dirs = ((state.config && state.config.extra_game_dirs) || [])
+          .filter((d) => d !== btn.dataset.removeDir);
+        await persistDirs(dirs);
+        toast('已移除目录');
+        scanOthers();
+      };
+    });
+  };
+
+  const persistDirs = async (dirs) => {
+    try {
+      await call('save_config', { config: { ...state.config, extra_game_dirs: dirs } });
+      state.config = await call('get_config');
+      renderCustomDirs();
+    } catch (_) {
+      renderCustomDirs();
+      throw _;
+    }
+  };
+
+  const scanOthers = async () => {
     results.innerHTML = '<div class="dim">正在扫描…</div>';
     let found = [];
     try {
       found = await call('scan_other_launchers');
     } catch (_) { results.innerHTML = ''; return; }
     if (!found.length) {
-      results.innerHTML = '<div class="dim">没有找到其他启动器的游戏。</div>';
+      results.innerHTML = '<div class="dim">没有找到其他启动器的游戏。请确认目录下有 versions 文件夹，或手动添加目录后再扫描。</div>';
       return;
     }
     results.innerHTML = found.map((g) => `
@@ -350,7 +392,27 @@ async function openInstanceManager() {
       };
     });
   };
+
+  mask.querySelector('#mgr-add-dir').onclick = async () => {
+    const raw = customInput.value.trim();
+    if (!raw) { toast('请填写游戏目录'); return; }
+    const dirs = (state.config && state.config.extra_game_dirs) || [];
+    if (dirs.includes(raw)) { toast('这个目录已经添加过了'); return; }
+    if (dirs.length >= 32) { toast('最多添加 32 个目录'); return; }
+    try {
+      await persistDirs([...dirs, raw]);
+      customInput.value = '';
+      toast('已添加目录，正在扫描…');
+      await scanOthers();
+    } catch (_) { /* save_config 已提示错误 */ }
+  };
+  customInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') mask.querySelector('#mgr-add-dir').click();
+  });
+  mask.querySelector('#btn-scan-others').onclick = scanOthers;
+  renderCustomDirs();
 }
+
 
 /* ---------------- 实例设置弹窗（语言 / 跳过开场） ---------------- */
 // 与 Minecraft 的 lang 代码一一对应，值直接写进 options.txt 的 lang 键。
@@ -916,6 +978,8 @@ function renderDownload(view) {
     b.addEventListener('click', () => {
       state.dlCategory = b.dataset.cat;
       state.entries = [];
+      // Modrinth 没有世界分类，切到世界时自动改用 CurseForge。
+      if (state.dlCategory === 'world') state.dlSource = 'curseforge';
       renderDownload(view);
       loadDownloadEntries();
     });
@@ -925,11 +989,20 @@ function renderDownload(view) {
     loadDownloadEntries();
   };
   $('#dl-search-btn').onclick = loadDownloadEntries;
-  // 游戏 / 加载器分类不涉及内容来源，隐藏来源下拉。
+  // 游戏 / 加载器分类不涉及内容来源，隐藏来源下拉；
+  // 正式版 / 快照下拉只对游戏版本有意义。
   const sourceSel = $('#dl-source');
   if (state.dlCategory === 'game' || state.dlCategory === 'loader') {
     sourceSel.style.display = 'none';
   }
+  const typeSel = $('#dl-type');
+  if (state.dlCategory !== 'game') typeSel.style.display = 'none';
+  const searchInput = $('#dl-search');
+  const labels = {
+    game: '搜索游戏版本…', modpack: '搜索整合包…', mod: '搜索模组…',
+    shader: '搜索光影…', resourcepack: '搜索资源包…', world: '搜索世界/存档…',
+  };
+  searchInput.placeholder = labels[state.dlCategory] || '搜索…';
   loadDownloadEntries();
 }
 
@@ -961,8 +1034,9 @@ async function loadDownloadEntries() {
       });
     }
     renderEntryList(list);
-  } catch (_) {
-    list.innerHTML = `<div class="muted">加载失败，请稍后重试。</div>`;
+  } catch (err) {
+    const msg = typeof err === 'string' ? err : (err && err.message) || '加载失败，请稍后重试';
+    list.innerHTML = `<div class="muted">${esc(msg)}</div>`;
   }
   state.loading = false;
 }
@@ -972,6 +1046,7 @@ function renderEntryList(list) {
     list.innerHTML = `<div class="muted">没有匹配的条目。</div>`;
     return;
   }
+  const contentKind = ['mod', 'modpack', 'shader', 'resourcepack', 'world'].includes(state.dlCategory);
   list.innerHTML = state.entries.map((e) => {
     const title = esc(e.id || e.title);
     const sub = esc(e.mc_version || e.entry_sub || e.author || e.release_time || '');
@@ -980,6 +1055,12 @@ function renderEntryList(list) {
     const icon = e.icon_url
       ? `<img class="entry-icon" data-icon="${esc(e.icon_url)}" alt="" loading="lazy" />`
       : '<div class="cube"></div>';
+    let action = '';
+    if (state.dlCategory === 'game') {
+      action = `<button class="btn secondary" style="width:auto;" data-dl="${esc(e.id)}">下载</button>`;
+    } else if (contentKind && e.project_id) {
+      action = `<button class="btn secondary" style="width:auto;" data-content="${esc(e.project_id)}">下载</button>`;
+    }
     return `
       <div class="entry">
         ${icon}
@@ -988,7 +1069,7 @@ function renderEntryList(list) {
           <div class="entry-sub">${sub}</div>
         </div>
         ${tag ? `<span class="entry-tag">${tag}</span>` : ''}
-        ${state.dlCategory === 'game' ? `<button class="btn secondary" style="width:auto;" data-dl="${esc(e.id)}">下载</button>` : ''}
+        ${action}
       </div>`;
   }).join('');
 
@@ -1012,6 +1093,122 @@ function renderEntryList(list) {
 
   list.querySelectorAll('[data-dl]').forEach((btn) => {
     btn.onclick = () => downloadVersion(btn.dataset.dl);
+  });
+
+  list.querySelectorAll('[data-content]').forEach((btn) => {
+    btn.onclick = () => {
+      const entry = state.entries.find((e) => e.project_id === btn.dataset.content);
+      if (entry) openContentVersions(entry, btn);
+    };
+  });
+}
+
+// 选择版本并下载到当前选中的实例。模组/整合包会额外标注加载器是否匹配。
+async function openContentVersions(entry, trigger) {
+  const instanceId = state.selectedInstance;
+  if (!instanceId) {
+    toast('请先在启动页选择一个实例，内容会安装到该实例');
+    return;
+  }
+  const inst = state.localVersions.find((v) => v.id === instanceId);
+  if (!inst) {
+    toast('找不到当前实例，请重新选择');
+    return;
+  }
+  const kind = entry.kind || state.dlCategory;
+  const source = state.dlSource;
+  trigger.disabled = true;
+  trigger.textContent = '读取版本…';
+  let versions = [];
+  try {
+    versions = await call('content_versions', {
+      projectId: entry.project_id,
+      source,
+      kind,
+      mcVersion: inst.mc_version || '',
+      loader: inst.loader || '',
+    });
+  } catch (err) {
+    trigger.disabled = false;
+    trigger.textContent = '下载';
+    const msg = typeof err === 'string' ? err : (err && err.message) || '读取版本失败';
+    toast(msg, 6000);
+    return;
+  }
+  trigger.disabled = false;
+  trigger.textContent = '下载';
+
+  if (!versions.length) {
+    toast('没有找到可下载的版本');
+    return;
+  }
+  const compatible = versions.filter((v) => v.compatible).length;
+  const versionRows = versions.slice(0, 60).map((v) => {
+    const date = (v.date || '').slice(0, 10);
+    const details = [v.mc_version, v.loader].filter(Boolean).map(esc).join(' · ');
+    return `
+      <div class="mgr-row" style="align-items:flex-start;">
+        <div class="mgr-info" style="min-width:0;">
+          <div class="instance-name" style="font-size:13px;">${esc(v.name || v.file_name)}</div>
+          <div class="muted">${details || '版本信息未标注'}${date ? ` · ${esc(date)}` : ''}</div>
+          <div class="dim path-line" title="${esc(v.file_name)}">${esc(v.file_name)}</div>
+        </div>
+        <div class="mgr-actions">
+          ${v.compatible ? '<span class="badge-ext">匹配当前实例</span>' : '<span class="dim">可能不兼容</span>'}
+          <button class="btn ${v.compatible ? '' : 'secondary'} btn-sm" data-dl-version="${esc(v.version_id)}">下载</button>
+        </div>
+      </div>`;
+  }).join('');
+
+  const mask = document.createElement('div');
+  mask.id = 'modal-mask';
+  mask.className = 'modal-mask';
+  mask.innerHTML = `
+    <div class="modal-card" style="width:min(760px,94vw);max-height:86vh;overflow:auto;">
+      <div class="modal-title">下载 ${esc(entry.title || entry.project_id)}</div>
+      <div class="modal-body">
+        <div class="dim" style="margin-bottom:8px;">
+          目标实例：<b>${esc(inst.name)}</b>（MC ${esc(inst.mc_version)} · ${esc(inst.loader)}${inst.loader_version ? ' ' + esc(inst.loader_version) : ''}）
+          · 来源：${source === 'curseforge' ? 'CurseForge' : 'Modrinth'}
+        </div>
+        ${compatible
+          ? `<div class="dim" style="margin-bottom:8px;">有 ${compatible} 个版本与当前实例匹配，已排在前面。</div>`
+          : `<div class="dim" style="margin-bottom:8px;color:#f0a35e;">没有与当前实例完全匹配的版本；仍可手动选择，但游戏可能无法加载。</div>`}
+        ${kind === 'modpack' ? '<div class="dim" style="margin-bottom:8px;">整合包会下载到实例的 modpacks 目录，不会自动解压安装。</div>' : ''}
+        ${kind === 'world' ? '<div class="dim" style="margin-bottom:8px;">世界压缩包会解压到目标实例的 saves 目录，可直接在游戏里打开。</div>' : ''}
+        ${kind === 'mod' && inst.loader === 'Vanilla' ? '<div class="dim" style="margin-bottom:8px;color:#f0a35e;">当前是 Vanilla 实例，没有安装模组加载器；模组放进 mods 也不会生效。</div>' : ''}
+        <div class="mgr-list">${versionRows}</div>
+      </div>
+      <div class="modal-actions"><button class="btn secondary" id="content-close">关闭</button></div>
+    </div>`;
+  document.body.appendChild(mask);
+  const close = () => closeModal();
+  mask.querySelector('#content-close').onclick = close;
+  mask.addEventListener('click', (e) => { if (e.target === mask) close(); });
+
+  mask.querySelectorAll('[data-dl-version]').forEach((btn) => {
+    btn.onclick = async () => {
+      const versionId = btn.dataset.dlVersion;
+      btn.disabled = true;
+      btn.textContent = '下载中…';
+      try {
+        const path = await call('download_content', {
+          projectId: entry.project_id,
+          versionId,
+          kind,
+          source,
+          instanceId,
+        });
+        const name = String(path).split(/[\\/]/).pop();
+        toast(`已下载：${name}`);
+        close();
+      } catch (err) {
+        btn.disabled = false;
+        btn.textContent = '下载';
+        const msg = typeof err === 'string' ? err : (err && err.message) || '下载失败';
+        toast(msg, 6000);
+      }
+    };
   });
 }
 
@@ -1143,6 +1340,14 @@ function renderSettings(view) {
         </div>
       </div>
       <div class="field">
+        <label>额外扫描的其他启动器游戏目录（每行一个）</label>
+        <textarea id="cfg-extra-dirs" placeholder="/home/you/.minecraft&#10;D:\\Minecraft\\.minecraft&#10;/home/you/.local/share/PrismLauncher/instances/1.20.1">${esc((c.extra_game_dirs || []).join('\n'))}</textarea>
+        <div class="dim">
+          填写包含 <code>versions</code> 文件夹的游戏根目录，也可以填 Prism / MultiMC 的单个实例目录。
+          保存后到「实例管理」点「扫描其他启动器」即可接入；手动添加的目录会标为「自定义目录」。
+        </div>
+      </div>
+      <div class="field">
         <label>微软登录 Client ID（Azure 应用客户端 ID）</label>
         <input type="text" id="cfg-msid" value="${esc(c.microsoft_client_id || '')}" placeholder="00000000-0000-0000-0000-000000000000" />
         <div class="dim">
@@ -1175,6 +1380,10 @@ function renderSettings(view) {
     if (!Number.isInteger(taskThreads) || taskThreads < 1 || taskThreads > 256) { toast('多文件并发线程数需为 1–256 的整数'); return; }
     if (!Number.isInteger(minMem) || minMem <= 0 || !Number.isInteger(maxMem) || maxMem <= 0) { toast('内存需为正整数 MB'); return; }
     if (minMem > maxMem) { toast('最小内存不能大于最大内存'); return; }
+    const extraDirs = [...new Set($('#cfg-extra-dirs').value
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean))];
     const next = {
       ...state.config,
       download_threads: taskThreads,
@@ -1185,6 +1394,7 @@ function renderSettings(view) {
       jvm_args: $('#cfg-jvm').value,
       weather: $('#cfg-weather').value,
       microsoft_client_id: $('#cfg-msid').value.trim(),
+      extra_game_dirs: extraDirs,
     };
     await call('save_config', { config: next });
     state.config = await call('get_config');
@@ -1345,7 +1555,7 @@ async function init() {
       const done = p.done || 0;
       const pct = total > 0 ? Math.min(95, 10 + Math.round((done / total) * 85)) : 50;
       updateTask(id, pct, `${p.stage || '下载中'} ${done}/${total}`, 'running');
-    });
+    }).catch(() => { /* 权限缺失时忽略，不影响主流程 */ });
   }
 
   try {

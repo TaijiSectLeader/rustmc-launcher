@@ -120,6 +120,21 @@ pub struct ContentVersion {
     pub loader: String,
     pub downloads: u64,
     pub date: String,
+    /// 可直接下载的文件地址（由内容平台接口返回）。
+    #[serde(default)]
+    pub download_url: String,
+    /// 平台建议的文件名。
+    #[serde(default)]
+    pub file_name: String,
+    /// 文件 SHA-1；为空时不做校验。
+    #[serde(default)]
+    pub sha1: String,
+    /// 文件大小；0 表示未知。
+    #[serde(default)]
+    pub size: u64,
+    /// 是否与当前实例的 MC 版本 / 加载器匹配。
+    #[serde(default)]
+    pub compatible: bool,
 }
 
 /// 加载器可用版本。

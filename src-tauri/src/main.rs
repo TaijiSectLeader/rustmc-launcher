@@ -13,18 +13,18 @@
 //! - `ai`：AI 助手对话
 
 mod accounts;
+mod ai;
 mod authlib;
 mod avatar;
-mod ai;
 mod config;
 mod content;
+mod download;
 mod import;
 mod java;
 mod launch;
-mod options;
-mod download;
 mod loaders;
 mod model;
+mod options;
 mod paths;
 mod provision;
 mod versions;
@@ -71,6 +71,8 @@ pub fn run() {
             // 内容
             content::search_content,
             content::fetch_icon,
+            content::content_versions,
+            content::download_content,
             content::project_versions,
             content::list_installed,
             content::delete_installed,
@@ -96,7 +98,10 @@ fn validate_login_url(url: &str) -> Result<reqwest::Url, String> {
         "live.com",
         "microsoftonline.cn",
     ];
-    if !allowed.iter().any(|d| host == *d || host.ends_with(&format!(".{d}"))) {
+    if !allowed
+        .iter()
+        .any(|d| host == *d || host.ends_with(&format!(".{d}")))
+    {
         return Err("不支持的登录链接域名".into());
     }
     Ok(parsed)
@@ -114,7 +119,9 @@ fn open_external_url(url: String) -> Result<(), String> {
         .args(["/C", "start", "", parsed.as_str()])
         .status();
     #[cfg(target_os = "macos")]
-    let status = std::process::Command::new("open").arg(parsed.as_str()).status();
+    let status = std::process::Command::new("open")
+        .arg(parsed.as_str())
+        .status();
     #[cfg(all(unix, not(target_os = "macos")))]
     let status = std::process::Command::new("xdg-open")
         .arg(parsed.as_str())
@@ -138,7 +145,10 @@ mod tests {
     #[test]
     fn login_url_allows_microsoft_domains() {
         assert!(validate_login_url("https://microsoft.com/link").is_ok());
-        assert!(validate_login_url("https://login.microsoftonline.com/common/oauth2/deviceauth").is_ok());
+        assert!(
+            validate_login_url("https://login.microsoftonline.com/common/oauth2/deviceauth")
+                .is_ok()
+        );
         assert!(validate_login_url("https://account.live.com/").is_ok());
     }
 

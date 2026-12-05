@@ -113,8 +113,8 @@ pub async fn probe(client: &reqwest::Client, url: &str) -> Result<RemoteMeta, St
     })
 }
 
-/// 单连接流式下载到 `part` 文件。
-async fn download_stream(
+/// 单连接流式下载到 `part` 文件（一次尝试）。
+async fn download_stream_once(
     client: &reqwest::Client,
     url: &str,
     part: &Path,
@@ -137,6 +137,25 @@ async fn download_stream(
     file.flush().map_err(|e| e.to_string())
 }
 
+/// 单连接流式下载。CDN / 代理偶尔会在传输中途断开，这里整体重试 3 次，
+/// 每次重新创建 `.part`，避免把半截文件当成完整文件。
+async fn download_stream(client: &reqwest::Client, url: &str, part: &Path) -> Result<(), String> {
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        match download_stream_once(client, url, part).await {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = e;
+                let _ = fs::remove_file(part);
+                if attempt < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(500 * (attempt + 1))).await;
+                }
+            }
+        }
+    }
+    Err(format!("下载失败（已重试 3 次）：{last_err}"))
+}
+
 /// 下载一个字节区间到指定分片文件，失败重试若干次。
 async fn download_segment(
     client: &reqwest::Client,
@@ -151,18 +170,14 @@ async fn download_segment(
         let result = async {
             let resp = client
                 .get(url)
-                .header(
-                    reqwest::header::RANGE,
-                    format!("bytes={start}-{end}"),
-                )
+                .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
                 .send()
                 .await
                 .map_err(|e| format!("分片请求失败：{e}"))?;
             if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
                 return Err(format!("分片状态异常：HTTP {}", resp.status()));
             }
-            let mut file =
-                fs::File::create(&part).map_err(|e| format!("创建分片失败：{e}"))?;
+            let mut file = fs::File::create(&part).map_err(|e| format!("创建分片失败：{e}"))?;
             let mut written = 0u64;
             let mut stream = resp.bytes_stream();
             while let Some(chunk) = stream.next().await {
@@ -213,10 +228,7 @@ fn finalize(tmp: &Path, dest: &Path, sha1: &str, size: u64) -> Result<(), String
     let meta = fs::metadata(tmp).map_err(|e| format!("读取临时文件失败：{e}"))?;
     if size > 0 && meta.len() != size {
         let _ = fs::remove_file(tmp);
-        return Err(format!(
-            "大小不符：期望 {size} 实际 {}",
-            meta.len()
-        ));
+        return Err(format!("大小不符：期望 {size} 实际 {}", meta.len()));
     }
     if !sha1.is_empty() {
         let got = file_sha1(tmp).ok_or_else(|| "校验读取失败".to_string())?;
@@ -318,7 +330,11 @@ mod tests {
         assert_eq!(segments_for(100, 256), 1, "小文件不分片");
         assert_eq!(segments_for(1024 * 1024, 256), 4, "1MB 按 256KB 分片");
         assert_eq!(segments_for(100 * 1024 * 1024, 8), 8, "大文件按线程数分片");
-        assert_eq!(segments_for(100 * 1024 * 1024, 9999), 256, "线程数硬上限 256");
+        assert_eq!(
+            segments_for(100 * 1024 * 1024, 9999),
+            256,
+            "线程数硬上限 256"
+        );
         assert_eq!(segments_for(100 * 1024 * 1024, 0), 1, "0 线程退化为单线程");
     }
 
