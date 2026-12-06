@@ -2,6 +2,33 @@
 
 基于 **Tauri 2 + Rust 后端 + 原生 Web 前端** 的 Minecraft 第三方启动器。界面按手绘草图实现，按本地时段与天气切换动态背景。
 
+## 0.2.2 更新
+
+- 模组版本列表对齐 HMCL：每个版本标注「正式版 / 测试版 / 预览版」，并显示前置、可选、内置依赖（不兼容依赖会标红）；点击依赖名称可直接查看该前置自己的版本列表，方便先把前置下下来。
+- 依赖名称与图标由 Modrinth / CurseForge 批量补全；接口失败时保留项目 ID，不影响版本列表和下载。
+- 启动器自更新：每次打开静默检查 GitHub Releases 最新版，只有发现新版本才弹窗，显示当前/最新版本、更新说明和更新包大小；确认后下载并替换重启，没有新版不提示。
+- Linux AppImage / 裸二进制直接替换原文件并重启；deb 安装版退出后调用 `pkexec dpkg -i`；Windows 运行 setup.exe / MSI；macOS 打开 dmg。设置页新增「检查更新」，可手动触发。
+- GitHub API 匿名限流时自动回退解析 `releases/latest` 与资产列表 HTML，不把 API 当唯一入口。
+
+## 0.2.1 更新
+
+- 模组、光影、资源包、世界、整合包新增「下载到本地」：不要求先选实例，文件直接保存到本地下载目录，也可安装到实例；整合包保留原始 `.mrpack/.zip`，世界保留原始压缩包。
+- 设置页新增「外部资源下载目录」，留空默认使用系统下载目录下的 `MC Weather Launcher`，支持 `~/Downloads/MC`、相对路径和「打开目录」。
+- 本地下载同样进入右下角任务栏，显示百分比、当前文件、已下载/总量和速度；同名文件自动追加 `(1)`、`(2)`，不覆盖旧文件。
+- AI 助手支持「下载模组 钠到本地」这类指令。
+
+## 0.2.0 更新
+
+- 游戏、整合包、模组、光影、资源包、世界、加载器、Java 的下载全部进入统一任务队列：右下角常驻任务栏显示进度、速度、已下载/总量和当前文件，下载时不强制跳离当前页面；完成后留在原页面刷新状态，任务页可查看历史并清空已完成。
+- 加载器安装改为下拉选择游戏版本，不再手填 MC 版本；只下载加载器自身必要文件，不重复下载完整原版。
+- 正式接入 Fabric / Quilt / Forge / NeoForge / LiteLoader，安装器进度按阶段推进。
+- 启动游戏显示启动进度条，资源下载阶段显示资源逻辑名而不是 SHA-1。
+- 实例管理支持管理该实例的模组、光影、资源包、存档，可启用/禁用/删除。
+- 版本隔离强制开启：每个实例使用独立的 `versions/<id>` 游戏目录，互不共享 mods 与存档。
+- 下载页左侧分类固定，右侧列表独立滚动。
+- 背景每分钟刷新一次；天气按设备定位 > 设置城市 > 公网 IP 的顺序读取，降水为 0 时不会误判成雨天。
+- AI 助手可直接执行安装加载器、下载模组、启动游戏、列出实例等启动器操作。
+
 ## 下载安装
 
 在 [Releases](https://github.com/TaijiSectLeader/rustmc-launcher/releases) 页面按平台下载：
@@ -27,11 +54,11 @@
   - **主界面账号管理**：账号列下方点「账号管理」可切换当前账号、续期微软令牌、强制刷新头像、删除账号（两步确认）；页面脚本只能拿到 `AccountView`，拿不到 accessToken / refreshToken。
 - **玩家头像**：优先读取微软 `/minecraft/profile` 或外置登录 `sessionserver` 返回的官方皮肤纹理，本地裁出 8×8 脸层与帽子层，按 UUID 缓存 7 天；拿不到官方纹理时才回落到 MCHeads。离线账号使用内置 Steve/Alex，不发网络请求。
 - **设置 → 微软登录**：微软登录 Client ID 可选。留空使用内置的 HMCL 兼容公共 Client ID；如果微软限制或你想用自己的 Azure 应用，填入「公共客户端 + 本机回调」类型的 Client ID 即可覆盖。
-- **内容检索与下载**：Modrinth 与 CurseForge（MCIM 免 key 镜像）双来源，模组 / 整合包 / 光影 / 资源包 / 世界分类；条目带图标，直连失败时由后端代取并缓存。点条目「下载」会先选版本并按当前实例标记兼容性，文件安装到该实例的 `mods` / `shaderpacks` / `resourcepacks` / `modpacks` / `saves`；世界压缩包自动解压到 `saves`，下载带 SHA-1 校验与断线重试。
+- **内容检索与下载**：Modrinth 与 CurseForge（MCIM 免 key 镜像）双来源，模组 / 整合包 / 光影 / 资源包 / 世界分类；条目带图标，直连失败时由后端代取并缓存。点条目「下载」会先选版本并按当前实例标记兼容性；有实例时可安装到该实例的 `mods` / `shaderpacks` / `resourcepacks` / `saves`，世界压缩包自动解压到 `saves`；也可不选实例，直接「下载到本地」保存原始文件。下载带 SHA-1 校验与断线重试。
 - **读取其他启动器的游戏**：实例管理打开后自动扫描一次，也可手动添加目录。扫描会从候选根目录**向下最多 4 层**查找 `versions`，因此可以直接填 `.minecraft`、HMCL/PCL2 的便携文件夹（如 `HMCL-3.17.3`，内部再套 `.minecraft`）、Prism/MultiMC 的单个实例目录或 `instances` 总目录，甚至直接粘 `.../versions`；带引号路径和 `~/` 也会自动展开。扫描会跳过 `libraries`、`assets`、`mods`、`saves` 等大目录，并返回诊断信息：检查了哪些根目录、每个根目录有几个版本目录。缺客户端 jar 的版本也会列出并标「缺少 jar」，但禁用登记/导入，避免导入后才在启动时报错。支持两种接入方式：**原地登记**直接读对方目录（存档、mods、依赖、资源都不复制），**复制导入**把版本目录复制进本启动器（依赖在首次启动时按版本 JSON 补齐）；父版本继承链（Fabric / Quilt / Forge）会自动识别。
 - **实例设置**：每个实例可单独选游戏语言（16 种），并可跳过首次启动的旁白 / 无障碍选项页；设置直接写入 `options.txt`（`lang`、`onboardAccessibility`、`tutorialStep`、`skipMultiplayerWarning`），启动前自动兜底，玩家在游戏内改过的语言不会被强行覆盖。
 - **下载加速（双线程分开设置）**：单文件分片线程控制一个文件内部按 HTTP `Range` 切多少片（≥1MB 才切，片下限 256KB，服务器不支持时自动退回单连接）；多文件并发线程控制依赖库／资源文件同时下多少个。两者独立可调（1–256，默认 4），设置页会实时估算峰值连接数（文件数 × 分片数）。从旧版升级时只有一个 `download_threads`，会按最多 8 分别作为两个初始值，避免旧配置里的 256 变成 256×256 个连接。全程流式落盘不占内存，SHA-1 校验后原子改名。
-- **掏挖联机（P2P 联机）**：内置开源 **Terracotta | 陶瓦联机** v0.4.2 内核（基于 EasyTier），入口在顶部导航「掏挖联机」。房主先进入存档并对局域网开放，点「创建房间」生成邀请码；房客粘贴邀请码加入，成功后游戏多人列表会自动出现房间，也可用页面给出的 `127.0.0.1:端口` 直连。游戏流量走 P2P，不经过中转服务器；公共节点只协助握手和 NAT 穿透。内核以未修改的独立进程运行，只通过本机回环 HTTP API 通信；首次使用自动下载并做 SHA-256 校验，下载失败时可从「内核目录」手动放置。详见 `THIRD_PARTY_NOTICES.md`。
+- **联机（P2P 联机）**：内置开源 **Terracotta | 陶瓦联机** v0.4.2 内核（基于 EasyTier），入口在顶部导航「联机」。房主先进入存档并对局域网开放，点「创建房间」生成邀请码；房客粘贴邀请码加入，成功后游戏多人列表会自动出现房间，也可用页面给出的 `127.0.0.1:端口` 直连。游戏流量走 P2P，不经过中转服务器；公共节点只协助握手和 NAT 穿透。内核以未修改的独立进程运行，只通过本机回环 HTTP API 通信；首次使用自动下载并做 SHA-256 校验，下载失败时可从「内核目录」手动放置。详见 `THIRD_PARTY_NOTICES.md`。
 - **设置**：单文件分片线程、多文件并发线程、内存、JVM 参数、背景天气、微软登录 Client ID、额外扫描的其他启动器游戏目录（每行一个）。
 - **现实天气背景**：天气可选晴 / 雨 / 自动。自动模式按公网 IP 定位，用 Open-Meteo 取实时天气（雨、雪、雷、冰雹 → 雨天图，其余 → 晴天图），结果缓存 10 分钟；定位或接口失败会回落为晴天，不影响使用。
 - **AI 助手**：可配置 OpenAI 兼容接口。
@@ -70,7 +97,7 @@ rustmc-launcher-v2/
 │   │   ├── java.rs            # Java 检测与便携 JRE 下载
 │   │   ├── loaders.rs         # 加载器版本查询与 Fabric/Quilt 安装
 │   │   ├── content.rs         # Modrinth / CurseForge 检索、版本选择与内容下载安装
-│   │   ├── lan.rs             # 掏挖联机：内核下载/启动、本机 HTTP API 封装
+│   │   ├── lan.rs             # 联机：内核下载/启动、本机 HTTP API 封装
 │   │   └── ai.rs              # AI 对话
 │   └── tauri.conf.json        # 含 tauri.{windows,linux,macos}.conf.json 平台覆盖
 └── .github/workflows/release.yml  # 三平台矩阵构建与 Release 发布
@@ -108,7 +135,7 @@ base64 -w0 codesign.pfx > codesign.pfx.b64
 
 ## 数据目录
 
-`~/.config/mcweather-launcher/`（Windows 为 `%APPDATA%\mcweather-launcher`，macOS 为 `~/Library/Application Support/mcweather-launcher`）：`versions/`、`libraries/`、`assets/`、`jre/`、`logs/`、`skins/`、`lan/core/`、`launcher.json`、`accounts.json`。`lan/core/` 存放掏挖联机内核，`lan/core.log` 是内核启动日志。
+`~/.config/mcweather-launcher/`（Windows 为 `%APPDATA%\mcweather-launcher`，macOS 为 `~/Library/Application Support/mcweather-launcher`）：`versions/`、`libraries/`、`assets/`、`jre/`、`logs/`、`skins/`、`lan/core/`、`launcher.json`、`accounts.json`。`lan/core/` 存放联机内核，`lan/core.log` 是内核启动日志。
 
 ## 尚未接入
 

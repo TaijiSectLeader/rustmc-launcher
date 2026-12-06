@@ -56,7 +56,10 @@ fn cache_paths(account: &Account) -> (PathBuf, PathBuf) {
         safe_name(&account.uuid)
     };
     let dir = paths::skins_dir();
-    (dir.join(format!("{key}.png")), dir.join(format!("{key}.url")))
+    (
+        dir.join(format!("{key}.png")),
+        dir.join(format!("{key}.url")),
+    )
 }
 
 fn cache_is_fresh(path: &PathBuf) -> bool {
@@ -73,10 +76,7 @@ fn read_data_url(path: &PathBuf) -> Result<String, String> {
     if bytes.is_empty() {
         return Err("头像缓存为空".into());
     }
-    Ok(format!(
-        "data:image/png;base64,{}",
-        STANDARD.encode(bytes)
-    ))
+    Ok(format!("data:image/png;base64,{}", STANDARD.encode(bytes)))
 }
 
 /// 下载并校验 PNG 皮肤；只接受 PNG 魔数，避免把错误页当图片。
@@ -167,7 +167,10 @@ async fn fetch_profile_skin(client: &reqwest::Client, token: &str) -> Result<Str
         .and_then(|s| s.get("url"))
         .and_then(|v| v.as_str())
         .unwrap_or("")
-        .replace("http://textures.minecraft.net", "https://textures.minecraft.net"))
+        .replace(
+            "http://textures.minecraft.net",
+            "https://textures.minecraft.net",
+        ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -220,7 +223,10 @@ async fn third_party_skin_url(account: &Account) -> Result<String, String> {
         .and_then(|s| s.get("url"))
         .and_then(|u| u.as_str())
         .unwrap_or("")
-        .replace("http://textures.minecraft.net", "https://textures.minecraft.net");
+        .replace(
+            "http://textures.minecraft.net",
+            "https://textures.minecraft.net",
+        );
     if !url.is_empty() {
         accounts::set_skin_url(&account.id, &url);
     }
@@ -231,10 +237,7 @@ async fn third_party_skin_url(account: &Account) -> Result<String, String> {
 ///
 /// `force = true` 时忽略本地缓存（账号管理页的「刷新头像」）。
 #[tauri::command]
-pub async fn get_account_avatar(
-    account_id: String,
-    force: Option<bool>,
-) -> Result<String, String> {
+pub async fn get_account_avatar(account_id: String, force: Option<bool>) -> Result<String, String> {
     let account = accounts::find_account(&account_id).ok_or("账号不存在")?;
     if account.kind == "offline" {
         // 离线账号没有官方皮肤，前端使用内置 Steve/Alex，避免无谓的网络请求。
@@ -293,7 +296,10 @@ mod tests {
     #[test]
     fn cache_key_rejects_path_characters() {
         assert_eq!(safe_name("../../etc/passwd"), "______etc_passwd");
-        assert_eq!(safe_name("069a79f4-44e9-4726-a5be-fca90e38aaf5"), "069a79f4-44e9-4726-a5be-fca90e38aaf5");
+        assert_eq!(
+            safe_name("069a79f4-44e9-4726-a5be-fca90e38aaf5"),
+            "069a79f4-44e9-4726-a5be-fca90e38aaf5"
+        );
         assert_eq!(safe_name(""), "account");
     }
 }

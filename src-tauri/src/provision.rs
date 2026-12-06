@@ -51,6 +51,16 @@ pub struct VersionDetail {
     /// 继承的原版版本 id（Fabric / Quilt 等加载器 profile 使用）。
     #[serde(default)]
     pub inherits_from: String,
+    /// LiteLoader 等 launchwrapper profile 的 tweakClass。
+    #[serde(default)]
+    pub launchwrapper: Option<LaunchWrapper>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchWrapper {
+    #[serde(default)]
+    pub tweak_class: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -189,7 +199,11 @@ pub fn os_arch() -> &'static str {
 
 /// classpath 分隔符。
 pub fn classpath_separator() -> &'static str {
-    if cfg!(target_os = "windows") { ";" } else { ":" }
+    if cfg!(target_os = "windows") {
+        ";"
+    } else {
+        ":"
+    }
 }
 
 /// 按官方规则判断一组 rule 在当前环境下是否放行。
@@ -247,14 +261,13 @@ struct Job {
     dest: PathBuf,
     sha1: String,
     size: u64,
+    /// 给用户看的文件名。资源对象在磁盘上叫 sha1，进度里显示 `sounds/...ogg`
+    /// 这类真实资源名，比一串哈希更容易判断下载到哪一步。
+    label: Option<String>,
 }
 
 /// 下载单个任务（已存在且校验通过则跳过）。
-async fn run_job(
-    client: &reqwest::Client,
-    job: Job,
-    file_threads: usize,
-) -> Result<(), String> {
+async fn run_job(client: &reqwest::Client, job: Job, file_threads: usize) -> Result<(), String> {
     // 单个文件内部按 Range 分片，使用独立的「单文件分片线程数」。
     crate::download::fetch_to_file(
         client,
@@ -282,31 +295,63 @@ async fn run_jobs(
     if total == 0 {
         return Ok(());
     }
+    // 任务栏除了文件数，还要显示“已下载 / 总量”和速度，方便和 HMCL 一样
+    // 判断当前网络是否还在动。没有提供大小的库按 0 计入，只影响显示。
+    let total_bytes: u64 = jobs.iter().map(|job| job.size).sum();
     // 两个维度彼此独立：task_threads 控制同时下几个文件，
     // file_threads 控制每个文件内部切几片。
     let task_threads = crate::download::clamp_threads(task_threads);
     let file_threads = crate::download::clamp_threads(file_threads);
-    let mut stream = futures::stream::iter(jobs.into_iter().map(|job| {
+    // 把目标文件名带进结果，任务列表才能显示“正在下载哪一个文件”。
+    // 资源对象优先用逻辑名（sounds/...），库文件用文件名。
+    let jobs: Vec<(Job, String)> = jobs
+        .into_iter()
+        .map(|job| {
+            let label = job
+                .label
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    job.dest
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                })
+                .unwrap_or_else(|| job.url.rsplit('/').next().unwrap_or("文件").to_string());
+            (job, label)
+        })
+        .collect();
+    let mut stream = futures::stream::iter(jobs.into_iter().map(|(job, label)| {
         let client = client.clone();
-        async move { run_job(&client, job, file_threads).await }
+        let size = job.size;
+        async move {
+            run_job(&client, job, file_threads)
+                .await
+                .map(|_| (label, size))
+        }
     }))
     .buffer_unordered(task_threads);
 
     let mut done = 0usize;
+    let mut done_bytes = 0u64;
     while let Some(result) = stream.next().await {
-        result?;
+        let (label, size) = result?;
         done += 1;
-        if (done.is_multiple_of(5) || done == total)
-            && let Some(app) = app {
-                let _ = app.emit(
-                    "provision-progress",
-                    serde_json::json!({
-                        "stage": stage,
-                        "done": done,
-                        "total": total,
-                    }),
-                );
-            }
+        done_bytes = done_bytes.saturating_add(size);
+        if (done.is_multiple_of(3) || done == total)
+            && let Some(app) = app
+        {
+            let _ = app.emit(
+                "provision-progress",
+                serde_json::json!({
+                    "stage": stage,
+                    "detail": label,
+                    "done": done,
+                    "total": total,
+                    "bytes_done": done_bytes,
+                    "bytes_total": total_bytes,
+                }),
+            );
+        }
     }
     Ok(())
 }
@@ -377,6 +422,9 @@ fn merge_detail(parent: VersionDetail, child: VersionDetail) -> VersionDetail {
     if child.java_version.is_some() {
         merged.java_version = child.java_version.clone();
     }
+    if child.launchwrapper.is_some() {
+        merged.launchwrapper = child.launchwrapper.clone();
+    }
     if child.asset_index.is_some() {
         merged.asset_index = child.asset_index.clone();
     }
@@ -426,9 +474,8 @@ fn resolve_inheritance_at(
             return Err("版本继承链过深，请检查版本 JSON".into());
         }
         let parent_id = detail.inherits_from.clone();
-        let parent = load_version_json_at(root, &parent_id).ok_or_else(|| {
-            format!("缺少父版本 {parent_id}，请先下载该原版版本")
-        })?;
+        let parent = load_version_json_at(root, &parent_id)
+            .ok_or_else(|| format!("缺少父版本 {parent_id}，请先下载该原版版本"))?;
         detail = merge_detail(parent, detail);
         depth += 1;
     }
@@ -464,10 +511,7 @@ impl Placeholders {
             "assets_root".to_string(),
             assets_dir.to_string_lossy().into_owned(),
         );
-        values.insert(
-            "assets_index_name".to_string(),
-            asset_index.to_string(),
-        );
+        values.insert("assets_index_name".to_string(), asset_index.to_string());
         values.insert("auth_uuid".to_string(), session.uuid.replace('-', ""));
         values.insert(
             "auth_access_token".to_string(),
@@ -636,8 +680,8 @@ pub async fn provision_with_session(
 ) -> Result<Provisioned, String> {
     let meta = crate::versions::load_instance(version_id)
         .ok_or_else(|| "实例不存在，请先下载该版本".to_string())?;
-    let mut detail = load_detail_for(&meta)
-        .ok_or_else(|| "实例缺少版本元数据，请重新下载该版本".to_string())?;
+    let mut detail =
+        load_detail_for(&meta).ok_or_else(|| "实例缺少版本元数据，请重新下载该版本".to_string())?;
     detail = resolve_inheritance_at(detail, &meta.base_root())?;
 
     let client = reqwest::Client::builder()
@@ -671,6 +715,7 @@ pub async fn provision_with_session(
                     dest: dest.clone(),
                     sha1: String::new(),
                     size: 0,
+                    label: None,
                 });
                 classpath_entries.push(dest);
             }
@@ -678,9 +723,34 @@ pub async fn provision_with_session(
         };
 
         if let Some(artifact) = &downloads.artifact
-            && !artifact.url.is_empty() {
+            && !artifact.url.is_empty()
+        {
+            let rel = if artifact.path.is_empty() {
+                maven_path(&lib.name).unwrap_or_default()
+            } else {
+                artifact.path.clone()
+            };
+            if !rel.is_empty() {
+                let dest = lib_root.join(&rel);
+                jobs.push(Job {
+                    url: artifact.url.clone(),
+                    dest: dest.clone(),
+                    sha1: artifact.sha1.clone(),
+                    size: artifact.size,
+                    label: None,
+                });
+                classpath_entries.push(dest);
+            }
+        }
+
+        // 原生库：取当前平台对应的 classifier。
+        if let Some(classifier_raw) = lib.natives.get(os_name()) {
+            let classifier = classifier_raw.replace("${arch}", os_arch());
+            if let Some(artifact) = downloads.classifiers.get(&classifier)
+                && !artifact.url.is_empty()
+            {
                 let rel = if artifact.path.is_empty() {
-                    maven_path(&lib.name).unwrap_or_default()
+                    maven_path(&format!("{}:{}", lib.name, classifier)).unwrap_or_default()
                 } else {
                     artifact.path.clone()
                 };
@@ -691,51 +761,40 @@ pub async fn provision_with_session(
                         dest: dest.clone(),
                         sha1: artifact.sha1.clone(),
                         size: artifact.size,
+                        label: None,
                     });
-                    classpath_entries.push(dest);
+                    let exclude = lib
+                        .extract
+                        .as_ref()
+                        .map(|e| e.exclude.clone())
+                        .unwrap_or_default();
+                    native_jars.push((dest, exclude));
                 }
             }
-
-        // 原生库：取当前平台对应的 classifier。
-        if let Some(classifier_raw) = lib.natives.get(os_name()) {
-            let classifier = classifier_raw.replace("${arch}", os_arch());
-            if let Some(artifact) = downloads.classifiers.get(&classifier)
-                && !artifact.url.is_empty() {
-                    let rel = if artifact.path.is_empty() {
-                        maven_path(&format!("{}:{}", lib.name, classifier)).unwrap_or_default()
-                    } else {
-                        artifact.path.clone()
-                    };
-                    if !rel.is_empty() {
-                        let dest = lib_root.join(&rel);
-                        jobs.push(Job {
-                            url: artifact.url.clone(),
-                            dest: dest.clone(),
-                            sha1: artifact.sha1.clone(),
-                            size: artifact.size,
-                        });
-                        let exclude = lib
-                            .extract
-                            .as_ref()
-                            .map(|e| e.exclude.clone())
-                            .unwrap_or_default();
-                        native_jars.push((dest, exclude));
-                    }
-                }
         }
     }
 
     let cfg = crate::config::load();
     let task_threads = cfg.task_threads();
     let file_threads = cfg.file_threads();
-    run_jobs(&client, jobs, "正在下载依赖库", app, task_threads, file_threads).await?;
+    run_jobs(
+        &client,
+        jobs,
+        "正在下载依赖库",
+        app,
+        task_threads,
+        file_threads,
+    )
+    .await?;
 
     // 2. 资源索引与资源对象。
     let mut asset_index_id = String::new();
     if let Some(index) = &detail.asset_index {
         asset_index_id = index.id.clone();
         if !index.url.is_empty() {
-            let index_path = assets_root.join("indexes").join(format!("{}.json", index.id));
+            let index_path = assets_root
+                .join("indexes")
+                .join(format!("{}.json", index.id));
             run_jobs(
                 &client,
                 vec![Job {
@@ -743,6 +802,7 @@ pub async fn provision_with_session(
                     dest: index_path.clone(),
                     sha1: index.sha1.clone(),
                     size: index.size,
+                    label: Some(format!("{}.json", index.id)),
                 }],
                 "正在下载资源索引",
                 app,
@@ -756,7 +816,8 @@ pub async fn provision_with_session(
                 serde_json::from_str(&text).map_err(|e| format!("资源索引解析失败：{e}"))?;
 
             let mut jobs = Vec::with_capacity(index_file.objects.len());
-            for object in index_file.objects.values() {
+            // 用资源逻辑名（sounds/...、textures/...）作为进度标签，而不是 sha1。
+            for (asset_name, object) in &index_file.objects {
                 if object.hash.len() < 2 {
                     continue;
                 }
@@ -769,6 +830,7 @@ pub async fn provision_with_session(
                     dest,
                     sha1: object.hash.clone(),
                     size: object.size,
+                    label: Some(asset_name.clone()),
                 });
             }
             run_jobs(
@@ -878,7 +940,10 @@ pub async fn provision_with_session(
     }
     if jvm_args.is_empty() {
         // 旧版本没有 arguments 字段，使用等价默认值。
-        jvm_args.push(format!("-Djava.library.path={}", natives_dir.to_string_lossy()));
+        jvm_args.push(format!(
+            "-Djava.library.path={}",
+            natives_dir.to_string_lossy()
+        ));
         jvm_args.push("-cp".into());
         jvm_args.push(prov.classpath.clone());
     }
@@ -894,6 +959,13 @@ pub async fn provision_with_session(
             .into_iter()
             .map(|s| ph.expand(&s))
             .collect();
+    }
+    // LiteLoader / LaunchWrapper：启动器原本负责把 tweakClass 传给主类。
+    if let Some(lw) = &detail.launchwrapper
+        && !lw.tweak_class.is_empty()
+    {
+        game_args.push("--tweakClass".into());
+        game_args.push(lw.tweak_class.clone());
     }
     prov.game_args = game_args;
 
@@ -924,7 +996,11 @@ mod tests {
     #[test]
     fn rules_os_filter() {
         // 只允许「不是当前系统」的规则应被拒绝，反之放行。
-        let other = if os_name() == "windows" { "linux" } else { "windows" };
+        let other = if os_name() == "windows" {
+            "linux"
+        } else {
+            "windows"
+        };
         let allow_other = vec![Rule {
             action: "allow".into(),
             os: Some(OsRule {
@@ -987,7 +1063,10 @@ mod tests {
                 auth_server: String::new(),
             },
         );
-        assert_eq!(ph.expand("--username ${auth_player_name}"), "--username Steve");
+        assert_eq!(
+            ph.expand("--username ${auth_player_name}"),
+            "--username Steve"
+        );
         assert_eq!(ph.expand("--version ${version_name}"), "--version 1.20.4");
         assert_eq!(ph.expand("${unknown_key}"), "${unknown_key}");
         assert_eq!(
@@ -1001,7 +1080,13 @@ mod tests {
         let args = split_legacy_args("--username ${auth_player_name} --demo --width 800");
         assert_eq!(
             args,
-            vec!["--username", "${auth_player_name}", "--demo", "--width", "800"]
+            vec![
+                "--username",
+                "${auth_player_name}",
+                "--demo",
+                "--width",
+                "800"
+            ]
         );
     }
 
@@ -1058,7 +1143,11 @@ mod tests {
             );
             assert!(prov.game_args.iter().any(|a| a == "--username"));
             assert!(prov.game_args.iter().any(|a| a == "Steve"));
-            assert!(prov.jvm_args.iter().any(|a| a.contains("java.library.path")));
+            assert!(
+                prov.jvm_args
+                    .iter()
+                    .any(|a| a.contains("java.library.path"))
+            );
             println!("classpath 条目数：{}", entries.len());
             println!("资源目录：{}", prov.assets_dir.display());
         });
@@ -1072,7 +1161,9 @@ mod tests {
     fn e2e_launch_vanilla() {
         use std::process::Stdio;
 
-        let display_ok = std::env::var("DISPLAY").map(|v| !v.is_empty()).unwrap_or(false);
+        let display_ok = std::env::var("DISPLAY")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
         if !display_ok {
             eprintln!("跳过：未设置 DISPLAY");
             return;
@@ -1081,7 +1172,9 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let version = "1.20.4";
-            let java = crate::java::download_jre_inner(17).await.expect("JRE 17 下载失败");
+            let java = crate::java::download_jre_inner(17)
+                .await
+                .expect("JRE 17 下载失败");
             println!("Java: {java}");
 
             let uuid = crate::accounts::offline_uuid("Steve");
@@ -1108,7 +1201,10 @@ mod tests {
                 println!("[log] {line}");
             }
 
-            assert!(!log.contains("UnsupportedClassVersionError"), "Java 版本不匹配");
+            assert!(
+                !log.contains("UnsupportedClassVersionError"),
+                "Java 版本不匹配"
+            );
             assert!(!log.contains("ClassNotFoundException"), "classpath 不完整");
             assert!(
                 log.contains("Setting user") || log.contains("Backend library") || running,

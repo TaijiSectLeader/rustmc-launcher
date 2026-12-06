@@ -1,4 +1,4 @@
-//! 掏挖联机：内置 P2P 联机工具的内核管理与本地 HTTP API 封装。
+//! 联机：内置 P2P 联机工具的内核管理与本地 HTTP API 封装。
 //!
 //! 联机内核使用开源项目 Terracotta | 陶瓦联机（基于 EasyTier），以**未修改的
 //! 独立进程**方式运行，不静态/动态链接到本启动器。启动器只通过它公开的
@@ -18,7 +18,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager, State};
 
@@ -129,7 +129,7 @@ fn http_client() -> Result<reqwest::Client, String> {
         .get_or_init(|| {
             reqwest::Client::builder()
                 .no_proxy()
-                .user_agent("MCWeatherLauncher/0.1.9")
+                .user_agent("MCWeatherLauncher/0.2.0")
                 .timeout(Duration::from_secs(8))
                 .build()
                 .map_err(|e| format!("初始化联机内核 HTTP 客户端失败：{e}"))
@@ -140,7 +140,7 @@ fn http_client() -> Result<reqwest::Client, String> {
 fn download_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .no_proxy()
-        .user_agent("MCWeatherLauncher/0.1.9")
+        .user_agent("MCWeatherLauncher/0.2.0")
         .timeout(Duration::from_secs(180))
         .build()
         .map_err(|e| format!("初始化下载客户端失败：{e}"))
@@ -151,11 +151,7 @@ fn base_url(port: u16) -> String {
 }
 
 /// 访问内核 HTTP API。所有请求都限定在 127.0.0.1，不能由前端传入任意地址。
-async fn api_get(
-    port: u16,
-    path: &str,
-    query: &[(&str, String)],
-) -> Result<Value, String> {
+async fn api_get(port: u16, path: &str, query: &[(&str, String)]) -> Result<Value, String> {
     let client = http_client()?;
     let mut req = client.get(format!("{}{}", base_url(port), path));
     if !query.is_empty() {
@@ -164,12 +160,12 @@ async fn api_get(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("连接掏挖联机内核失败：{e}"))?;
+        .map_err(|e| format!("连接联机内核失败：{e}"))?;
     let status = resp.status();
     let text = resp
         .text()
         .await
-        .map_err(|e| format!("读取掏挖联机内核响应失败：{e}"))?;
+        .map_err(|e| format!("读取联机内核响应失败：{e}"))?;
     if !status.is_success() {
         let detail = text.trim();
         let detail = if detail.is_empty() {
@@ -177,12 +173,12 @@ async fn api_get(
         } else {
             format!("：{}", detail.chars().take(240).collect::<String>())
         };
-        return Err(format!("掏挖联机内核返回 HTTP {status}{detail}"));
+        return Err(format!("联机内核返回 HTTP {status}{detail}"));
     }
     if text.trim().is_empty() {
         return Ok(json!({}));
     }
-    serde_json::from_str(&text).map_err(|e| format!("解析掏挖联机状态失败：{e}"))
+    serde_json::from_str(&text).map_err(|e| format!("解析联机状态失败：{e}"))
 }
 
 async fn read_meta(port: u16) -> Result<Value, String> {
@@ -210,17 +206,48 @@ async fn runtime_for(port: u16, core: Option<&Path>) -> Result<LanRuntime, Strin
     })
 }
 
-/// 读取 Terracotta 的锁文件端口，兼容已经由 HMCL 等程序启动的内核。
+/// 本启动器专用的 Terracotta 临时目录。
+///
+/// 不能和 HMCL 共用系统临时目录：否则 HMCL 的 terracotta.lock 会被我们当成
+/// “可复用的内核”，导致把它的房间显示成自己的房间，甚至结束它的会话。
+fn lan_tmp_dir() -> PathBuf {
+    paths::lan_dir().join("tmp")
+}
+
+/// 读取本启动器专用临时目录里的锁文件端口。
+///
+/// 只认自己的 TMPDIR，不再读取系统 `/tmp/terracotta/terracotta.lock`，
+/// 从根源上避免接管 HMCL 等外部启动器的内核。
 fn lock_port() -> Option<u16> {
-    let file = std::env::temp_dir()
-        .join("terracotta")
-        .join("terracotta.lock");
+    let file = lan_tmp_dir().join("terracotta").join("terracotta.lock");
     let bytes = fs::read(file).ok()?;
     if bytes.len() < 2 {
         return None;
     }
     let port = u16::from_be_bytes([bytes[0], bytes[1]]);
     (port > 0).then_some(port)
+}
+
+/// 读取本次启动器上次运行时留下的端口文件。
+///
+/// 该文件只由本启动器拉起的内核写入，HMCL 使用自己的临时路径。启动器异常
+/// 退出后可以用它重新接管遗留内核，而不是把它误判成“外部内核”。
+fn port_file_port() -> Option<u16> {
+    let file = paths::lan_dir().join("port.json");
+    let text = fs::read_to_string(file).ok()?;
+    let parsed: PortFile = serde_json::from_str(&text).ok()?;
+    (parsed.port > 0).then_some(parsed.port)
+}
+
+/// 等待内核端口真正关闭，避免“停止/重启”刚发完 /panic 就复用旧端口。
+async fn wait_port_closed(port: u16, timeout: Duration) {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if read_meta(port).await.is_err() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// 内核二进制可能的存放位置：环境变量 → 打包资源 → 用户数据目录。
@@ -233,13 +260,11 @@ fn core_candidates(app: &AppHandle) -> Vec<PathBuf> {
         }
     }
 
-    let binary = core_asset()
-        .map(|a| a.binary)
-        .unwrap_or(if cfg!(windows) {
-            "terracotta.exe"
-        } else {
-            "terracotta"
-        });
+    let binary = core_asset().map(|a| a.binary).unwrap_or(if cfg!(windows) {
+        "terracotta.exe"
+    } else {
+        "terracotta"
+    });
     let resource = app.path().resource_dir().ok();
     if let Some(resource) = &resource {
         for dir in [
@@ -320,7 +345,7 @@ async fn download_core(asset: &CoreAsset) -> Result<PathBuf, String> {
     }
 
     Err(format!(
-        "掏挖联机内核下载失败。可以手动下载 Terracotta v{CORE_VERSION}，把可执行文件放到 {} 后重试。\n{}",
+        "联机内核下载失败。可以手动下载 Terracotta v{CORE_VERSION}，把可执行文件放到 {} 后重试。\n{}",
         dir.to_string_lossy(),
         errors.join("\n")
     ))
@@ -343,8 +368,7 @@ fn extract_core(bytes: &[u8], dir: &Path, binary: &str) -> Result<PathBuf, Strin
         }
     }
 
-    let path = find_file(dir, binary, 3)
-        .ok_or_else(|| format!("安装包里没有找到 {binary}"))?;
+    let path = find_file(dir, binary, 3).ok_or_else(|| format!("安装包里没有找到 {binary}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -352,8 +376,7 @@ fn extract_core(bytes: &[u8], dir: &Path, binary: &str) -> Result<PathBuf, Strin
             .map_err(|e| format!("读取内核权限失败：{e}"))?
             .permissions();
         perms.set_mode(0o755);
-        fs::set_permissions(&path, perms)
-            .map_err(|e| format!("设置内核执行权限失败：{e}"))?;
+        fs::set_permissions(&path, perms).map_err(|e| format!("设置内核执行权限失败：{e}"))?;
     }
     let _ = fs::write(dir.join("version.txt"), CORE_VERSION);
     Ok(path)
@@ -386,7 +409,7 @@ async fn resolve_core(app: &AppHandle) -> Result<PathBuf, String> {
     }
     let asset = core_asset().ok_or_else(|| {
         format!(
-            "当前平台暂不支持自动下载掏挖联机内核。请手动下载 Terracotta v{CORE_VERSION}，把可执行文件放到 {}。",
+            "当前平台暂不支持自动下载联机内核。请手动下载 Terracotta v{CORE_VERSION}，把可执行文件放到 {}。",
             paths::lan_dir().join("core").to_string_lossy()
         )
     })?;
@@ -411,15 +434,12 @@ fn wait_for_port(child: &mut Child, port_file: &Path) -> Result<u16, String> {
             {
                 return Ok(parsed.port);
             }
-            return Err(format!(
-                "掏挖联机内核提前退出（{status}）。{}",
-                log_tail()
-            ));
+            return Err(format!("联机内核提前退出（{status}）。{}", log_tail()));
         }
 
         if start.elapsed() > PORT_WAIT {
             return Err(format!(
-                "掏挖联机内核启动超时，没有拿到本地端口。{}",
+                "联机内核启动超时，没有拿到本地端口。{}",
                 log_tail()
             ));
         }
@@ -436,7 +456,14 @@ fn log_tail() -> String {
     if text.is_empty() {
         return String::new();
     }
-    let tail: String = text.chars().rev().take(1600).collect::<String>().chars().rev().collect();
+    let tail: String = text
+        .chars()
+        .rev()
+        .take(1600)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
     format!("\n内核日志：\n{tail}")
 }
 
@@ -451,9 +478,16 @@ fn spawn_core(core: &Path, port_file: &Path) -> Result<Child, String> {
         .try_clone()
         .map_err(|e| format!("复制日志句柄失败：{e}"))?;
 
+    // 给内核一个本启动器专用的 TMPDIR，避免和 HMCL 共用 terracotta.lock。
+    let tmp = lan_tmp_dir();
+    let _ = fs::create_dir_all(&tmp);
+
     let mut cmd = Command::new(core);
     cmd.arg("--hmcl")
         .arg(port_file)
+        .env("TMPDIR", &tmp)
+        .env("TMP", &tmp)
+        .env("TEMP", &tmp)
         .current_dir(core.parent().unwrap_or_else(|| Path::new(".")))
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
@@ -466,8 +500,12 @@ fn spawn_core(core: &Path, port_file: &Path) -> Result<Child, String> {
         cmd.creation_flags(0x0800_0000);
     }
 
-    cmd.spawn()
-        .map_err(|e| format!("启动掏挖联机内核失败：{e}\n内核路径：{}", core.to_string_lossy()))
+    cmd.spawn().map_err(|e| {
+        format!(
+            "启动联机内核失败：{e}\n内核路径：{}",
+            core.to_string_lossy()
+        )
+    })
 }
 
 /// 确保内核已运行，并返回版本 / 端口信息。
@@ -489,18 +527,30 @@ pub async fn lan_ensure_started(
         return Ok(runtime);
     }
 
-    // 2. 再尝试复用一个已经在运行的内核（例如 HMCL 或上次启动器遗留）。
+    // 2. 复用本启动器上次异常退出时留下的内核。
+    //    port.json 只由我们拉起的内核写入；HMCL 使用自己的临时路径，不会命中。
+    if let Some(port) = port_file_port()
+        && let Ok(runtime) = runtime_for(port, None).await
+    {
+        if let Ok(mut inner) = state.inner.lock() {
+            inner.port = Some(port);
+            inner.owned = true;
+        }
+        return Ok(runtime);
+    }
+
+    // 3. 再检查本启动器专用 TMPDIR 里的锁文件（port.json 可能尚未落盘）。
     if let Some(port) = lock_port()
         && let Ok(runtime) = runtime_for(port, None).await
     {
         if let Ok(mut inner) = state.inner.lock() {
             inner.port = Some(port);
-            inner.owned = false;
+            inner.owned = true;
         }
         return Ok(runtime);
     }
 
-    // 3. 准备内核并拉起。
+    // 4. 准备内核并拉起。
     let core = resolve_core(&app).await?;
     let port_file = paths::lan_dir().join("port.json");
     let _ = fs::remove_file(&port_file);
@@ -565,7 +615,7 @@ pub async fn lan_state(state: State<'_, LanState>) -> Result<Value, String> {
         let inner = state.inner.lock().map_err(|e| e.to_string())?;
         inner.port
     }
-    .ok_or_else(|| "掏挖联机内核还没启动".to_string())?;
+    .ok_or_else(|| "联机内核还没启动".to_string())?;
     api_get(port, "/state", &[]).await
 }
 
@@ -621,7 +671,7 @@ pub async fn lan_create_room(
         let inner = state.inner.lock().map_err(|e| e.to_string())?;
         inner.port
     }
-    .ok_or_else(|| "掏挖联机内核还没启动".to_string())?;
+    .ok_or_else(|| "联机内核还没启动".to_string())?;
 
     let current = api_get(port, "/state", &[]).await?;
     if current.get("state").and_then(Value::as_str) != Some("waiting") {
@@ -647,7 +697,7 @@ pub async fn lan_join_room(
         let inner = state.inner.lock().map_err(|e| e.to_string())?;
         inner.port
     }
-    .ok_or_else(|| "掏挖联机内核还没启动".to_string())?;
+    .ok_or_else(|| "联机内核还没启动".to_string())?;
 
     let room = normalize_room_code(&room)?;
     let current = api_get(port, "/state", &[]).await?;
@@ -666,11 +716,14 @@ pub async fn lan_join_room(
 /// 返回大厅（待机），不退出内核。
 #[tauri::command]
 pub async fn lan_reset(state: State<'_, LanState>) -> Result<(), String> {
-    let port = {
+    let (port, owned) = {
         let inner = state.inner.lock().map_err(|e| e.to_string())?;
-        inner.port
+        (inner.port, inner.owned)
+    };
+    let port = port.ok_or_else(|| "联机内核还没启动".to_string())?;
+    if !owned {
+        return Err("当前联机内核不是本启动器拉起的，不能结束外部房间".into());
     }
-    .ok_or_else(|| "掏挖联机内核还没启动".to_string())?;
     api_get(port, "/state/ide", &[]).await?;
     Ok(())
 }
@@ -690,11 +743,14 @@ pub async fn lan_stop(state: State<'_, LanState>) -> Result<(), String> {
 
     if owned && let Some(port) = port {
         let _ = api_get(port, "/panic?peaceful=true", &[]).await;
+        // 等端口真正关闭。否则紧接着的“重启内核”可能又复用旧内核。
+        wait_port_closed(port, Duration::from_secs(3)).await;
     }
     if let Some(child) = child.as_mut() {
         let _ = child.kill();
         let _ = child.wait();
     }
+    let _ = fs::remove_file(paths::lan_dir().join("port.json"));
     Ok(())
 }
 
@@ -767,6 +823,8 @@ pub fn shutdown(state: &LanState) {
         let _ = child.kill();
         let _ = child.wait();
     }
+    // 清理端口文件，避免下次启动把已经退出的内核当成可接管实例。
+    let _ = fs::remove_file(paths::lan_dir().join("port.json"));
 }
 
 #[cfg(test)]

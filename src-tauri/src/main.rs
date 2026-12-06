@@ -11,7 +11,8 @@
 //! - `loaders`：模组加载器
 //! - `content`：模组 / 光影 / 资源包 / 世界 / 整合包
 //! - `ai`：AI 助手对话
-//! - `lan`：掏挖联机（P2P 联机内核管理）
+//! - `lan`：联机（P2P 联机内核管理）
+//! - `update`：启动器自更新（GitHub Releases）
 
 mod accounts;
 mod ai;
@@ -26,9 +27,11 @@ mod lan;
 mod launch;
 mod loaders;
 mod model;
+mod modpack;
 mod options;
 mod paths;
 mod provision;
+mod update;
 mod versions;
 mod weather;
 
@@ -41,8 +44,14 @@ pub fn run() {
             // 配置
             config::get_config,
             config::save_config,
+            // 启动器自更新
+            update::launcher_version,
+            update::check_launcher_update,
+            update::download_launcher_update,
+            update::install_launcher_update,
             // 现实天气（背景自动切换）
             weather::current_weather,
+            weather::current_weather_at,
             // 账号
             accounts::list_accounts,
             accounts::add_offline_account,
@@ -81,14 +90,22 @@ pub fn run() {
             content::fetch_icon,
             content::content_versions,
             content::download_content,
+            content::download_content_export,
+            content::content_download_dir,
+            content::open_content_download_dir,
+            modpack::install_modpack,
             content::project_versions,
             content::list_installed,
             content::delete_installed,
+            content::list_instance_content,
+            content::set_instance_content_enabled,
+            content::delete_instance_content,
+            content::open_instance_content_dir,
             content::import_local,
             // AI
             ai::ai_chat,
             ai::ai_config_status,
-            // 掏挖联机
+            // 联机
             lan::lan_ensure_started,
             lan::lan_runtime,
             lan::lan_state,

@@ -1,6 +1,10 @@
 //! 模组加载器：Fabric / Quilt / Forge / NeoForge / LiteLoader 版本查询与安装登记。
 
 use serde::Deserialize;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::model::{LoaderVersion, LocalVersion};
 use crate::versions::{self, InstanceMeta};
@@ -11,6 +15,31 @@ const FORGE_META: &str =
 const NEOFORGE_META: &str =
     "https://neoforged.forgecdn.net/releases/net/neoforged/neoforge/maven-metadata.xml";
 const LITELOADER_JSON: &str = "https://dl.liteloader.com/versions/versions.json";
+
+/// 加载器安装会同时写 libraries / versions，双击或并行安装必须串行，
+/// 否则两个 installer 会互相覆盖同一个实例目录。
+static INSTALL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// 加载器安装阶段进度：前端后台任务列表据此显示“正在做什么 / 哪个文件”。
+///
+/// 安装过程没有逐字节进度，但阶段是固定的；用自增阶段号让进度条真正往前走，
+/// 而不是从头到尾停在 6%。`install_loader_named` 每次安装前会重置计数。
+static LOADER_STEP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn reset_loader_progress() {
+    LOADER_STEP.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn emit_loader(app: Option<&tauri::AppHandle>, stage: &str, detail: &str) {
+    if let Some(app) = app {
+        use tauri::Emitter;
+        let done = LOADER_STEP.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let _ = app.emit(
+            "loader-progress",
+            serde_json::json!({"stage": stage, "detail": detail, "done": done, "total": 8}),
+        );
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -52,10 +81,7 @@ fn is_prerelease(v: &str) -> bool {
 
 /// 查询某加载器在指定 MC 版本下的可用版本。
 #[tauri::command]
-pub async fn list_loader(
-    loader: String,
-    mc_version: String,
-) -> Result<Vec<LoaderVersion>, String> {
+pub async fn list_loader(loader: String, mc_version: String) -> Result<Vec<LoaderVersion>, String> {
     let client = reqwest::Client::new();
     match loader.to_lowercase().as_str() {
         "fabric" => {
@@ -119,24 +145,36 @@ pub async fn list_loader(
             Ok(versions)
         }
         "neoforge" => {
+            // 1.20.1 的 NeoForge 仍发布在 net.neoforged:forge 下，
+            // 其它版本在 net.neoforged:neoforge，版本号编码了 MC 版本（21.1.x）。
+            let (url, prefix) = if mc_version == "1.20.1" {
+                (
+                    "https://neoforged.forgecdn.net/releases/net/neoforged/forge/maven-metadata.xml",
+                    "1.20.1-".to_string(),
+                )
+            } else {
+                let short = mc_version.trim_start_matches("1.");
+                (NEOFORGE_META, format!("{short}."))
+            };
             let xml = client
-                .get(NEOFORGE_META)
+                .get(url)
                 .send()
                 .await
                 .map_err(|e| format!("NeoForge meta 请求失败：{e}"))?
                 .text()
                 .await
                 .map_err(|e| format!("NeoForge meta 读取失败：{e}"))?;
-            // NeoForge maven 元数据不含 MC 版本号，这里列出稳定版（排除预发布）。
-            let versions = maven_versions(&xml)
+            let mut versions: Vec<LoaderVersion> = maven_versions(&xml)
                 .into_iter()
+                .filter(|v| v.starts_with(&prefix))
                 .filter(|v| !is_prerelease(v))
                 .map(|v| LoaderVersion {
-                    version: v,
+                    version: v.trim_start_matches(&prefix).to_string(),
                     mc_version: mc_version.clone(),
                     stable: true,
                 })
                 .collect();
+            versions.sort_by(|a, b| b.version.cmp(&a.version));
             Ok(versions)
         }
         "liteloader" => {
@@ -183,11 +221,7 @@ pub async fn list_loader(
     }
 }
 
-/// 安装加载器实例。
-///
-/// Fabric / Quilt 走官方 profile JSON（`inheritsFrom` 继承原版），本轮已打通：
-/// 拉 profile → 登记实例 → 复用原版客户端 jar → 下载加载器库。
-/// Forge / NeoForge / LiteLoader 依赖安装器的处理器链，暂未接入。
+/// 安装加载器实例（默认实例 ID / 显示名）。
 #[tauri::command]
 pub async fn install_loader(
     app: tauri::AppHandle,
@@ -205,7 +239,40 @@ pub async fn install_loader_inner(
     loader_version: &str,
     app: Option<&tauri::AppHandle>,
 ) -> Result<LocalVersion, String> {
+    install_loader_named(loader, mc_version, loader_version, None, None, app).await
+}
+
+/// 把加载器安装到指定实例 ID 与显示名。
+///
+/// 整合包安装需要自己创建实例（名字来自整合包），不能沿用默认的
+/// `MC-加载器-版本` 命名，因此单独暴露这一层。传 None 时行为与旧版一致。
+pub async fn install_loader_named(
+    loader: &str,
+    mc_version: &str,
+    loader_version: &str,
+    instance_id: Option<&str>,
+    display_name: Option<&str>,
+    app: Option<&tauri::AppHandle>,
+) -> Result<LocalVersion, String> {
+    let _install_guard = INSTALL_LOCK.lock().await;
+    reset_loader_progress();
     let loader_key = loader.to_lowercase();
+    if matches!(loader_key.as_str(), "forge" | "neoforge") {
+        return install_forge_family(
+            &loader_key,
+            mc_version,
+            loader_version,
+            instance_id,
+            display_name,
+            app,
+        )
+        .await;
+    }
+    if loader_key == "liteloader" {
+        return install_liteloader(mc_version, loader_version, instance_id, display_name, app)
+            .await;
+    }
+
     let profile_url = match loader_key.as_str() {
         "fabric" => format!(
             "https://meta.fabricmc.net/v2/versions/loader/{mc_version}/{loader_version}/profile/json"
@@ -213,22 +280,23 @@ pub async fn install_loader_inner(
         "quilt" => format!(
             "https://meta.quiltmc.org/v3/versions/loader/{mc_version}/{loader_version}/profile/json"
         ),
-        _ => {
-            return Err(format!(
-                "{loader} 的安装器链路尚未接入，当前版本支持 Fabric / Quilt；原版可直接下载启动"
-            ))
-        }
+        _ => return Err(format!("暂不支持加载器：{loader}")),
     };
 
-    // 1. 先确保原版版本已安装（加载器实例复用原版客户端 jar）。
-    let vanilla = crate::versions::download_version_inner(mc_version, app).await?;
-    let vanilla_dir = versions::instance_dir(&vanilla.id);
-    let vanilla_jar = vanilla_dir.join(format!("{}.jar", vanilla.id));
+    // 1. 只确保原版元数据 + 客户端 jar 存在；资源 / 依赖留给首次启动补齐。
+    let vanilla = crate::versions::ensure_vanilla_base(mc_version, app).await?;
+    let vanilla_dir = versions::instance_dir(&vanilla.local.id);
+    let vanilla_jar = vanilla_dir.join(&vanilla.jar);
     if !vanilla_jar.exists() {
         return Err(format!("原版 {mc_version} 客户端 jar 缺失，请重新下载"));
     }
 
     // 2. 拉加载器 profile JSON。
+    emit_loader(
+        app,
+        "正在读取加载器元数据",
+        &format!("{loader} {loader_version}"),
+    );
     let client = reqwest::Client::builder()
         .user_agent("MCWeatherLauncher/0.1")
         .build()
@@ -251,19 +319,24 @@ pub async fn install_loader_inner(
     }
 
     // 3. 登记实例并写入 profile 作为版本元数据。
-    let instance_id = format!("{mc_version}-{loader_key}-{loader_version}");
+    let instance_id = instance_id
+        .map(|id| safe_instance_id(id, "loader"))
+        .unwrap_or_else(|| format!("{mc_version}-{loader_key}-{loader_version}"));
+    let display_name = display_name
+        .map(|name| name.to_string())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| format!("{mc_version} {loader} {loader_version}"));
     let dir = versions::instance_dir(&instance_id);
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join("version.json"), &profile_text).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    fs::write(dir.join("version.json"), &profile_text).map_err(|e| e.to_string())?;
 
     let jar_name = format!("{instance_id}.jar");
-    std::fs::copy(&vanilla_jar, dir.join(&jar_name))
-        .map_err(|e| format!("复制原版客户端失败：{e}"))?;
+    fs::copy(&vanilla_jar, dir.join(&jar_name)).map_err(|e| format!("复制原版客户端失败：{e}"))?;
 
     let meta = InstanceMeta {
         local: LocalVersion {
             id: instance_id.clone(),
-            name: format!("{mc_version} {loader} {loader_version}"),
+            name: display_name.clone(),
             version_type: "release".into(),
             mc_version: mc_version.to_string(),
             loader: loader.to_string(),
@@ -275,18 +348,487 @@ pub async fn install_loader_inner(
         version_url: profile_url,
         jar: jar_name,
         main_class,
+        shared: !crate::config::load().version_isolation,
         ..Default::default()
     };
     versions::save_instance(&meta)?;
-
-    // 4. 下载加载器依赖库（复用通用供给链路）。
-    let uuid = crate::accounts::offline_uuid("Player");
-    crate::provision::provision(&instance_id, "Player", &uuid, app)
-        .await
-        .map_err(|e| format!("实例已登记，但加载器依赖未下载完整：{e}"))?;
-    let _ = std::fs::write(dir.join(".provisioned"), b"ok");
+    emit_loader(app, "加载器安装完成", &display_name);
 
     Ok(meta.local)
+}
+
+/// 生成可安全用作实例目录名的字符串。
+pub(crate) fn safe_instance_id(raw: &str, fallback: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_alphanumeric() || matches!(ch, '-' | '_') {
+            out.push(ch);
+        } else if (ch.is_whitespace()
+            || matches!(
+                ch,
+                '.' | '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+            ))
+            && !out.ends_with('-')
+        {
+            out.push('-');
+        }
+    }
+    let out = out.trim_matches('-').to_string();
+    let mut result = if out.is_empty() {
+        fallback.to_string()
+    } else {
+        out
+    };
+    if result.chars().count() > 88 {
+        result = result.chars().take(88).collect::<String>();
+        result = result.trim_matches('-').to_string();
+    }
+    if result.is_empty() {
+        fallback.to_string()
+    } else {
+        result
+    }
+}
+
+/// Forge / NeoForge 的安装器链路。
+///
+/// 方案与 HMCL 类似：下载官方 installer，在隔离的临时 `.minecraft` 根目录里
+/// 跑 `--installClient`，再把生成的版本 profile 与 libraries 合并回本启动器。
+/// 这样不需要自己实现 Forge 的二进制补丁 / 处理器链，也能保证 profile 正确。
+async fn install_forge_family(
+    loader: &str,
+    mc_version: &str,
+    loader_version: &str,
+    instance_id: Option<&str>,
+    display_name: Option<&str>,
+    app: Option<&tauri::AppHandle>,
+) -> Result<LocalVersion, String> {
+    let staging = crate::paths::root_dir()
+        .join("cache")
+        .join(format!("{loader}-install-{}", unique_suffix()));
+    let result = install_forge_into_staging(
+        loader,
+        mc_version,
+        loader_version,
+        instance_id,
+        display_name,
+        app,
+        &staging,
+    )
+    .await;
+    let _ = fs::remove_dir_all(&staging);
+    result
+}
+
+async fn install_forge_into_staging(
+    loader: &str,
+    mc_version: &str,
+    loader_version: &str,
+    instance_id: Option<&str>,
+    display_name: Option<&str>,
+    app: Option<&tauri::AppHandle>,
+    staging: &Path,
+) -> Result<LocalVersion, String> {
+    let required = crate::java::required_major(mc_version).unwrap_or(17);
+    emit_loader(app, "正在准备 Java", &format!("Java {required}"));
+    let java = ensure_java(required).await?;
+
+    // 安装器需要一个包含原版版本 JSON / jar 的 `.minecraft` 根目录。
+    // 只下载最小原版文件，不在这里下载资源与依赖库。
+    emit_loader(
+        app,
+        "正在准备原版客户端",
+        &format!("Minecraft {mc_version}"),
+    );
+    let vanilla = crate::versions::ensure_vanilla_base(mc_version, app).await?;
+    let vanilla_dir = versions::instance_dir(&vanilla.local.id);
+    let vanilla_jar = vanilla_dir.join(format!("{}.jar", vanilla.local.id));
+    let vanilla_json = vanilla_dir.join("version.json");
+    if !vanilla_jar.exists() || !vanilla_json.exists() {
+        return Err(format!("原版 {mc_version} 文件不完整，请重新下载"));
+    }
+    let stage_version = staging.join("versions").join(mc_version);
+    fs::create_dir_all(&stage_version).map_err(|e| format!("创建安装临时目录失败：{e}"))?;
+    fs::copy(
+        &vanilla_json,
+        stage_version.join(format!("{mc_version}.json")),
+    )
+    .map_err(|e| format!("复制原版版本 JSON 失败：{e}"))?;
+    fs::copy(
+        &vanilla_jar,
+        stage_version.join(format!("{mc_version}.jar")),
+    )
+    .map_err(|e| format!("复制原版客户端失败：{e}"))?;
+    fs::write(
+        staging.join("launcher_profiles.json"),
+        br#"{"profiles":{},"settings":{},"version":3}"#,
+    )
+    .map_err(|e| format!("写入 launcher_profiles.json 失败：{e}"))?;
+
+    // 下载官方 installer。
+    let installer_url = forge_installer_url(loader, mc_version, loader_version);
+    let installer_path = staging.join("installer.jar");
+    emit_loader(
+        app,
+        "正在下载加载器安装器",
+        installer_url.rsplit('/').next().unwrap_or("installer.jar"),
+    );
+    let client = crate::content::content_client()?;
+    crate::download::fetch_to_file(
+        &client,
+        &installer_url,
+        &installer_path,
+        "",
+        0,
+        crate::config::load().file_threads(),
+    )
+    .await
+    .map_err(|e| format!("{loader} 安装器下载失败：{e}"))?;
+
+    // 运行 `--installClient`，输出写入日志，超时 15 分钟。
+    emit_loader(
+        app,
+        "正在运行加载器安装器",
+        &format!("{loader} {loader_version}"),
+    );
+    let log_path = staging.join("installer.log");
+    let log_file = fs::File::create(&log_path).map_err(|e| format!("创建安装日志失败：{e}"))?;
+    let mut child = Command::new(&java)
+        .arg("-jar")
+        .arg(&installer_path)
+        .arg("--installClient")
+        .arg(staging)
+        .current_dir(staging)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(
+            log_file
+                .try_clone()
+                .map_err(|e| format!("创建安装日志失败：{e}"))?,
+        ))
+        .stderr(Stdio::from(log_file))
+        .spawn()
+        .map_err(|e| format!("启动 {loader} 安装器失败：{e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(15 * 60);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("{loader} 安装器超时（15 分钟），请检查网络"));
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            Err(e) => return Err(format!("等待 {loader} 安装器失败：{e}")),
+        }
+    };
+    if !status.success() {
+        let tail = read_tail(&log_path, 1800);
+        return Err(format!("{loader} 安装器执行失败：\n{tail}"));
+    }
+
+    // 找到安装器生成的版本目录（跳过原版目录）。
+    let generated = find_generated_version(staging, mc_version).ok_or_else(|| {
+        format!(
+            "{loader} 安装器没有生成版本文件，日志：\n{}",
+            read_tail(&log_path, 1200)
+        )
+    })?;
+    let generated_json = generated.join(format!(
+        "{}.json",
+        generated
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    ));
+    let profile_text = fs::read_to_string(&generated_json)
+        .map_err(|e| format!("读取 {loader} 版本 profile 失败：{e}"))?;
+    let profile: serde_json::Value = serde_json::from_str(&profile_text)
+        .map_err(|e| format!("解析 {loader} 版本 profile 失败：{e}"))?;
+    let main_class = profile["mainClass"].as_str().unwrap_or("").to_string();
+    if main_class.is_empty() {
+        return Err(format!("{loader} 版本 profile 缺少 mainClass"));
+    }
+
+    // 合并安装器下载的 libraries（profile 里引用的 Forge 补丁库都在这里）。
+    copy_dir_merge(
+        &staging.join("libraries"),
+        &crate::paths::root_dir().join("libraries"),
+    )?;
+
+    // 登记自定义实例：profile 存为 version.json，客户端 jar 复用原版。
+    let instance_id = instance_id
+        .map(|id| safe_instance_id(id, "modpack"))
+        .unwrap_or_else(|| format!("{mc_version}-{loader}-{loader_version}"));
+    let display_name = display_name
+        .map(|name| name.to_string())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| format!("{mc_version} {loader} {loader_version}"));
+    let dir = versions::instance_dir(&instance_id);
+    fs::create_dir_all(&dir).map_err(|e| format!("创建实例目录失败：{e}"))?;
+    fs::write(dir.join("version.json"), profile_text).map_err(|e| e.to_string())?;
+    // Forge / NeoForge 的 profile 用 ${version_name}.jar 作为 ignoreList 里的
+    // 客户端 jar 名。实例 jar 必须和安装器生成的版本目录同名，否则原版 jar
+    // 不会被忽略，Forge 启动时会因类冲突在初始化阶段直接退出。
+    let generated_name = generated
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| format!("{mc_version}-{loader}-{loader_version}"));
+    let jar_name = format!("{generated_name}.jar");
+    fs::copy(&vanilla_jar, dir.join(&jar_name)).map_err(|e| format!("复制原版客户端失败：{e}"))?;
+
+    let meta = InstanceMeta {
+        local: LocalVersion {
+            id: instance_id.clone(),
+            name: display_name.clone(),
+            version_type: "release".into(),
+            mc_version: mc_version.to_string(),
+            loader: if loader == "neoforge" {
+                "NeoForge"
+            } else {
+                "Forge"
+            }
+            .into(),
+            loader_version: loader_version.to_string(),
+            java: String::new(),
+            installed_at: crate::versions::chrono_like_now_reexport(),
+            ..Default::default()
+        },
+        version_url: installer_url,
+        jar: jar_name,
+        main_class,
+        shared: !crate::config::load().version_isolation,
+        ..Default::default()
+    };
+    versions::save_instance(&meta)?;
+    emit_loader(app, "加载器安装完成", &display_name);
+
+    Ok(meta.local)
+}
+
+/// LiteLoader：官方 meta 只提供 profile 片段，没有 Forge 那样的安装器。
+/// 这里按 HMCL 的做法组装 launchwrapper profile，并直接下载 liteloader jar。
+async fn install_liteloader(
+    mc_version: &str,
+    loader_version: &str,
+    instance_id: Option<&str>,
+    display_name: Option<&str>,
+    app: Option<&tauri::AppHandle>,
+) -> Result<LocalVersion, String> {
+    emit_loader(app, "正在读取 LiteLoader 元数据", mc_version);
+    let client = reqwest::Client::builder()
+        .user_agent("MCWeatherLauncher/0.2.0")
+        .build()
+        .map_err(|e| e.to_string())?;
+    let json: serde_json::Value = client
+        .get(LITELOADER_JSON)
+        .send()
+        .await
+        .map_err(|e| format!("LiteLoader 元数据请求失败：{e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("LiteLoader 元数据解析失败：{e}"))?;
+    let versions = json["versions"]
+        .as_object()
+        .ok_or_else(|| "LiteLoader 元数据缺少 versions".to_string())?;
+    let key = versions
+        .keys()
+        .find(|k| *k == mc_version)
+        .or_else(|| {
+            versions
+                .keys()
+                .find(|k| k.starts_with(&format!("{mc_version}.")))
+        })
+        .cloned()
+        .ok_or_else(|| format!("LiteLoader 不支持 Minecraft {mc_version}"))?;
+    let snaps = versions[&key]["snapshots"]["com.mumfrey:liteloader"]
+        .as_object()
+        .ok_or_else(|| "LiteLoader 元数据缺少 liteloader 快照".to_string())?;
+    let chosen = snaps
+        .values()
+        .find(|v| v["version"].as_str() == Some(loader_version))
+        .or_else(|| snaps.get("latest"))
+        .ok_or_else(|| "LiteLoader 元数据缺少可用版本".to_string())?;
+    let version = chosen["version"]
+        .as_str()
+        .unwrap_or(loader_version)
+        .to_string();
+    let file = chosen["file"]
+        .as_str()
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("liteloader-{version}.jar"));
+    let tweak = chosen["tweakClass"]
+        .as_str()
+        .unwrap_or("com.mumfrey.liteloader.launch.LiteLoaderTweaker")
+        .to_string();
+    let jar_url =
+        format!("https://dl.liteloader.com/versions/com/mumfrey/liteloader/{version}/{file}");
+
+    emit_loader(
+        app,
+        "正在准备原版客户端",
+        &format!("Minecraft {mc_version}"),
+    );
+    let vanilla = crate::versions::ensure_vanilla_base(mc_version, app).await?;
+    let vanilla_dir = versions::instance_dir(&vanilla.local.id);
+    let vanilla_jar = vanilla_dir.join(format!("{}.jar", vanilla.local.id));
+    if !vanilla_jar.exists() {
+        return Err(format!("原版 {mc_version} 客户端 jar 缺失，请重新下载"));
+    }
+
+    let instance_id = instance_id
+        .map(|id| safe_instance_id(id, "liteloader"))
+        .unwrap_or_else(|| format!("{mc_version}-liteloader-{version}"));
+    let display_name = display_name
+        .map(|s| s.to_string())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("{mc_version} LiteLoader {version}"));
+    let dir = versions::instance_dir(&instance_id);
+    fs::create_dir_all(&dir).map_err(|e| format!("创建实例目录失败：{e}"))?;
+
+    let path = format!("com/mumfrey/liteloader/{version}/{file}");
+    let profile = serde_json::json!({
+        "id": instance_id,
+        "inheritsFrom": mc_version,
+        "mainClass": "net.minecraft.launchwrapper.Launch",
+        "launchwrapper": { "tweakClass": tweak },
+        "libraries": [
+            {
+                "name": format!("com.mumfrey:liteloader:{version}"),
+                "downloads": {"artifact": {"path": path, "url": jar_url, "sha1": "", "size": 0}}
+            },
+            {
+                "name": "net.minecraft:launchwrapper:1.12",
+                "downloads": {"artifact": {"path": "net/minecraft/launchwrapper/1.12/launchwrapper-1.12.jar", "url": "https://libraries.minecraft.net/net/minecraft/launchwrapper/1.12/launchwrapper-1.12.jar", "sha1": "", "size": 0}}
+            },
+            {
+                "name": "org.ow2.asm:asm-all:5.2",
+                "downloads": {"artifact": {"path": "org/ow2/asm/asm-all/5.2/asm-all-5.2.jar", "url": "https://repo1.maven.org/maven2/org/ow2/asm/asm-all/5.2/asm-all-5.2.jar", "sha1": "", "size": 0}}
+            }
+        ]
+    });
+    let profile_text = serde_json::to_string_pretty(&profile).map_err(|e| e.to_string())?;
+    fs::write(dir.join("version.json"), &profile_text).map_err(|e| e.to_string())?;
+    let jar_name = format!("{instance_id}.jar");
+    fs::copy(&vanilla_jar, dir.join(&jar_name)).map_err(|e| format!("复制原版客户端失败：{e}"))?;
+
+    let meta = InstanceMeta {
+        local: LocalVersion {
+            id: instance_id.clone(),
+            name: display_name.clone(),
+            version_type: "release".into(),
+            mc_version: mc_version.to_string(),
+            loader: "LiteLoader".into(),
+            loader_version: version.clone(),
+            java: String::new(),
+            installed_at: crate::versions::chrono_like_now_reexport(),
+            ..Default::default()
+        },
+        version_url: LITELOADER_JSON.into(),
+        jar: jar_name,
+        main_class: "net.minecraft.launchwrapper.Launch".into(),
+        shared: !crate::config::load().version_isolation,
+        ..Default::default()
+    };
+    versions::save_instance(&meta)?;
+    emit_loader(app, "加载器安装完成", &display_name);
+    Ok(meta.local)
+}
+
+/// 官方 Forge / NeoForge installer 地址。
+fn forge_installer_url(loader: &str, mc_version: &str, loader_version: &str) -> String {
+    if loader == "neoforge" {
+        if mc_version == "1.20.1" {
+            format!(
+                "https://neoforged.forgecdn.net/releases/net/neoforged/forge/{mc_version}-{loader_version}/forge-{mc_version}-{loader_version}-installer.jar"
+            )
+        } else {
+            format!(
+                "https://neoforged.forgecdn.net/releases/net/neoforged/neoforge/{loader_version}/neoforge-{loader_version}-installer.jar"
+            )
+        }
+    } else {
+        format!(
+            "https://maven.minecraftforge.net/net/minecraftforge/forge/{mc_version}-{loader_version}/forge-{mc_version}-{loader_version}-installer.jar"
+        )
+    }
+}
+
+/// 选择安装器所需 Java；缺少时自动下载便携 JRE（与 HMCL 的自动 Java 行为一致）。
+pub(crate) async fn ensure_java(major: u32) -> Result<String, String> {
+    let detected = crate::java::detect_java();
+    if let Some(java) = detected.iter().find(|j| j.major == major) {
+        return Ok(java.path.clone());
+    }
+    if major > 8
+        && let Some(java) = detected
+            .iter()
+            .filter(|j| j.major >= major)
+            .min_by_key(|j| j.major)
+    {
+        return Ok(java.path.clone());
+    }
+    crate::java::download_jre_inner(major).await
+}
+
+/// 在安装器临时目录中查找它生成的版本目录。
+fn find_generated_version(staging: &Path, mc_version: &str) -> Option<PathBuf> {
+    let versions_dir = staging.join("versions");
+    let entries = fs::read_dir(versions_dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == mc_version {
+            continue;
+        }
+        if path.join(format!("{name}.json")).is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// 递归合并目录：同名文件覆盖，保留双方独有文件。
+fn copy_dir_merge(src: &Path, dest: &Path) -> Result<(), String> {
+    if !src.exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(dest).map_err(|e| format!("创建目录失败：{e}"))?;
+    for entry in fs::read_dir(src).map_err(|e| format!("读取安装器目录失败：{e}"))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let from = entry.path();
+        let to = dest.join(entry.file_name());
+        if from.is_dir() {
+            copy_dir_merge(&from, &to)?;
+        } else if from.is_file() {
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            fs::copy(&from, &to).map_err(|e| format!("复制安装器文件失败：{e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// 读取日志末尾，错误提示只带关键部分，避免刷屏。
+fn read_tail(path: &Path, max: usize) -> String {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    let mut tail = text.chars().rev().take(max).collect::<String>();
+    tail = tail.chars().rev().collect();
+    tail
+}
+
+/// 安装临时目录后缀：时间戳 + 进程号，避免并发安装互相覆盖。
+fn unique_suffix() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{}", std::process::id(), nanos)
 }
 
 #[cfg(test)]
@@ -366,7 +908,9 @@ mod launch_tests {
                 .expect("没有 Fabric 实例，请先运行 e2e_install_fabric");
             println!("目标实例：{} ({})", target.name, target.id);
 
-            let java = crate::java::download_jre_inner(17).await.expect("JRE 17 下载失败");
+            let java = crate::java::download_jre_inner(17)
+                .await
+                .expect("JRE 17 下载失败");
             let uuid = crate::accounts::offline_uuid("Steve");
             let prov = crate::provision::provision(&target.id, "Steve", &uuid, None)
                 .await
@@ -389,7 +933,10 @@ mod launch_tests {
             for line in log.lines().take(20) {
                 println!("[log] {line}");
             }
-            assert!(!log.contains("ClassNotFoundException"), "Fabric classpath 不完整");
+            assert!(
+                !log.contains("ClassNotFoundException"),
+                "Fabric classpath 不完整"
+            );
             assert!(
                 log.contains("Fabric Loader") || log.contains("fabric"),
                 "日志里没有 Fabric Loader，加载器未接管"

@@ -7,8 +7,7 @@ use std::path::PathBuf;
 use crate::model::{LocalVersion, VersionEntry};
 use crate::paths;
 
-const MANIFEST_URL: &str =
-    "https://launchermeta.mojang.com/mc/game/version_manifest_v2.json";
+const MANIFEST_URL: &str = "https://launchermeta.mojang.com/mc/game/version_manifest_v2.json";
 
 /// 本地实例元数据（落盘到实例目录的 `instance.json`）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -31,6 +30,10 @@ pub struct InstanceMeta {
     /// 外部客户端 jar 的绝对路径（原地登记时使用）。
     #[serde(default)]
     pub external_jar: String,
+    /// 是否与其它版本共享游戏目录（false = 版本隔离，每个实例独立）。
+    /// 缺省 false，保证老实例升级后仍然各自独立。
+    #[serde(default)]
+    pub shared: bool,
 }
 
 impl InstanceMeta {
@@ -49,6 +52,12 @@ impl InstanceMeta {
     }
 
     /// 启动时的工作目录（存档、mods、options.txt 都在这里）。
+    ///
+    /// 强制版本隔离：每个本启动器实例都用自己的目录，mods、资源包、光影、
+    /// 存档和配置互不影响。外部实例仍原地读取对方目录，不复制、不改动。
+    ///
+    /// 旧版本允许通过 `shared` + 全局开关关闭隔离；这里不再读取这两个值，
+    /// 避免历史配置把两个游戏重新混到同一个根目录。
     pub fn run_dir(&self) -> PathBuf {
         if self.is_external() {
             PathBuf::from(&self.game_root)
@@ -152,9 +161,10 @@ pub fn list_local_versions() -> Vec<LocalVersion> {
         }
         let meta_path = dir.join("instance.json");
         if let Ok(text) = fs::read_to_string(meta_path)
-            && let Ok(meta) = serde_json::from_str::<InstanceMeta>(&text) {
-                out.push(meta.local);
-            }
+            && let Ok(meta) = serde_json::from_str::<InstanceMeta>(&text)
+        {
+            out.push(meta.local);
+        }
     }
     out.sort_by(|a, b| b.installed_at.cmp(&a.installed_at));
     out
@@ -207,6 +217,140 @@ pub async fn download_version(
     download_version_inner(&version_id, Some(&app)).await
 }
 
+/// 只准备加载器安装所需的最小原版文件：版本 JSON + 客户端 jar。
+///
+/// 与 `download_version_inner` 的区别是**不下载任何资源、依赖库和原生库**，
+/// 这些交给首次启动时的 `provision` 按进度补齐。这样在下载页安装加载器时
+/// 不会因为“先下一整份原版游戏”而等待几十分钟，行为与 HMCL 的加载器安装一致。
+pub async fn ensure_vanilla_base(
+    mc_version: &str,
+    app: Option<&tauri::AppHandle>,
+) -> Result<InstanceMeta, String> {
+    let dir = instance_dir(mc_version);
+    let jar_name = format!("{mc_version}.jar");
+    let jar_path = dir.join(&jar_name);
+    let json_path = dir.join("version.json");
+    // 已经下载过原版（完整安装或只下过最小基础）都直接复用，
+    // 不重复登记成实例；加载器实例会单独出现在实例列表里。
+    if jar_path.exists()
+        && json_path.exists()
+        && let Ok(text) = fs::read_to_string(&json_path)
+        && let Ok(vjson) = serde_json::from_str::<VersionJson>(&text)
+    {
+        let local = load_instance(mc_version)
+            .map(|m| m.local)
+            .unwrap_or_else(|| LocalVersion {
+                id: mc_version.to_string(),
+                name: mc_version.to_string(),
+                version_type: "release".into(),
+                mc_version: mc_version.to_string(),
+                loader: "Vanilla".into(),
+                java: String::new(),
+                installed_at: chrono_like_now(),
+                ..Default::default()
+            });
+        return Ok(InstanceMeta {
+            local,
+            version_url: String::new(),
+            jar: jar_name,
+            main_class: vjson.main_class,
+            ..Default::default()
+        });
+    }
+
+    fs::create_dir_all(&dir).map_err(|e| format!("创建原版目录失败：{e}"))?;
+    emit_loader(
+        app,
+        "正在准备原版元数据",
+        &format!("Minecraft {mc_version}"),
+    );
+    let client = reqwest::Client::new();
+    let manifest = client
+        .get(MANIFEST_URL)
+        .send()
+        .await
+        .map_err(|e| format!("清单请求失败：{e}"))?
+        .json::<ManifestResponse>()
+        .await
+        .map_err(|e| format!("清单解析失败：{e}"))?;
+    let item = manifest
+        .versions
+        .into_iter()
+        .find(|v| v.id == mc_version)
+        .ok_or_else(|| format!("清单中未找到 Minecraft {mc_version}"))?;
+
+    let body_text = client
+        .get(&item.url)
+        .send()
+        .await
+        .map_err(|e| format!("版本 JSON 请求失败：{e}"))?
+        .error_for_status()
+        .map_err(|e| format!("版本 JSON 请求失败：{e}"))?
+        .text()
+        .await
+        .map_err(|e| format!("版本 JSON 读取失败：{e}"))?;
+    let vjson: VersionJson =
+        serde_json::from_str(&body_text).map_err(|e| format!("版本 JSON 解析失败：{e}"))?;
+    let client_jar = vjson
+        .downloads
+        .get("client")
+        .ok_or_else(|| "版本 JSON 中缺少 client 下载项".to_string())?;
+
+    if !json_path.exists() {
+        fs::write(&json_path, &body_text).map_err(|e| format!("写入版本 JSON 失败：{e}"))?;
+    }
+    if !jar_path.exists() {
+        emit_loader(
+            app,
+            "正在下载原版客户端",
+            &format!("{mc_version}.jar（仅 jar，不下载资源）"),
+        );
+        crate::download::fetch_to_file(
+            &client,
+            &client_jar.url,
+            &jar_path,
+            &client_jar.sha1,
+            client_jar.size,
+            crate::config::load().file_threads(),
+        )
+        .await
+        .map_err(|e| format!("下载原版客户端失败：{e}"))?;
+    }
+
+    let meta = InstanceMeta {
+        local: LocalVersion {
+            id: mc_version.to_string(),
+            name: mc_version.to_string(),
+            version_type: item.item_type,
+            mc_version: mc_version.to_string(),
+            loader: "Vanilla".into(),
+            loader_version: String::new(),
+            java: String::new(),
+            installed_at: chrono_like_now(),
+            ..Default::default()
+        },
+        version_url: item.url,
+        jar: jar_name,
+        main_class: vjson.main_class,
+        shared: !crate::config::load().version_isolation,
+        ..Default::default()
+    };
+    // 最小基础版本不写 instance.json：它只是加载器的依赖缓存，
+    // 不应该作为一个“可启动实例”出现在实例列表里。
+    Ok(meta)
+}
+
+/// 加载器安装进度事件（前端任务列表消费）。
+fn emit_loader(app: Option<&tauri::AppHandle>, stage: &str, detail: &str) {
+    if let Some(app) = app {
+        use tauri::Emitter;
+        let _ = app.emit(
+            "loader-progress",
+            serde_json::json!({"stage": stage, "detail": detail, "done": 0, "total": 1}),
+        );
+    }
+}
+
 /// 下载实现本体（脱离 AppHandle，便于测试与复用）。
 pub async fn download_version_inner(
     version_id: &str,
@@ -254,8 +398,8 @@ pub async fn download_version_inner(
         .text()
         .await
         .map_err(|e| format!("版本 JSON 读取失败：{e}"))?;
-    let vjson: VersionJson = serde_json::from_str(&body_text)
-        .map_err(|e| format!("版本 JSON 解析失败：{e}"))?;
+    let vjson: VersionJson =
+        serde_json::from_str(&body_text).map_err(|e| format!("版本 JSON 解析失败：{e}"))?;
 
     let client_jar = vjson
         .downloads
@@ -266,6 +410,18 @@ pub async fn download_version_inner(
     let dir = instance_dir(&version_id);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let jar_name = format!("{version_id}.jar");
+    if let Some(app) = app {
+        use tauri::Emitter;
+        let _ = app.emit(
+            "provision-progress",
+            serde_json::json!({
+                "stage": "正在下载客户端 jar",
+                "detail": jar_name,
+                "done": 0,
+                "total": 1,
+            }),
+        );
+    }
     // 客户端 jar 体积较大，走多线程分片下载（线程数取自设置）。
     let threads = crate::config::load().file_threads();
     crate::download::fetch_to_file(
@@ -296,6 +452,7 @@ pub async fn download_version_inner(
         version_url: item.url,
         jar: jar_name,
         main_class: vjson.main_class.clone(),
+        shared: !crate::config::load().version_isolation,
         ..Default::default()
     };
     save_instance(&meta)?;
@@ -351,10 +508,34 @@ mod tests {
             ..Default::default()
         };
         let text = serde_json::to_string(&meta).expect("序列化");
-        assert_eq!(text.matches("\"source\"").count(), 1, "source 字段重复：{text}");
+        assert_eq!(
+            text.matches("\"source\"").count(),
+            1,
+            "source 字段重复：{text}"
+        );
         let back: InstanceMeta = serde_json::from_str(&text).expect("反序列化");
         assert!(back.local.external);
         assert_eq!(back.game_root, "/tmp/.minecraft");
         assert_eq!(back.local.source, "官方 / HMCL / PCL2");
+    }
+
+    /// 版本隔离必须强制生效：即使旧实例里残留 shared=true，也不能回落到
+    /// 启动器根目录，否则两个整合包的 mods / 存档会互相串。
+    #[test]
+    fn every_instance_gets_its_own_run_dir() {
+        let meta = InstanceMeta {
+            local: LocalVersion {
+                id: "__isolation_test__".into(),
+                name: "隔离测试".into(),
+                mc_version: "1.20.1".into(),
+                loader: "Vanilla".into(),
+                ..Default::default()
+            },
+            shared: true,
+            ..Default::default()
+        };
+        let run = meta.run_dir();
+        assert_eq!(run, instance_dir("__isolation_test__"));
+        assert_ne!(run, paths::root_dir());
     }
 }

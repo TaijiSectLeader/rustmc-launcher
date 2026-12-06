@@ -30,10 +30,16 @@ pub struct AppConfig {
     pub content_sources: Vec<String>,
     /// 背景天气：sunny（晴）/ rainy（雨）/ auto（按现实天气）。时段由本地时间自动判定。
     pub weather: String,
+    /// 自动天气使用的城市（留空按公网 IP 定位）。中文或英文均可。
+    pub weather_city: String,
+    /// 版本隔离：开启时每个实例使用独立游戏目录（mods/存档/配置互不影响）。
+    pub version_isolation: bool,
     /// 微软登录使用的 Azure 应用客户端 ID（公共客户端，设备码流）。
     pub microsoft_client_id: String,
     /// 额外扫描的其他启动器游戏根目录（.minecraft / Prism 实例的 minecraft 目录）。
     pub extra_game_dirs: Vec<String>,
+    /// 模组 / 光影 / 整合包等“下载到本地”的保存目录；留空用系统下载目录。
+    pub content_download_dir: String,
 }
 
 impl Default for AppConfig {
@@ -52,8 +58,11 @@ impl Default for AppConfig {
             ai_model: String::new(),
             content_sources: vec!["modrinth".into()],
             weather: "sunny".into(),
+            weather_city: String::new(),
+            version_isolation: true,
             microsoft_client_id: String::new(),
             extra_game_dirs: Vec::new(),
+            content_download_dir: String::new(),
         }
     }
 }

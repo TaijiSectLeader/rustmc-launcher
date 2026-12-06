@@ -111,6 +111,23 @@ pub struct ContentEntry {
     pub loader: String,
 }
 
+/// 模组 / 整合包版本声明的依赖项。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ContentDependency {
+    /// 平台项目 ID（Modrinth project_id / CurseForge modId）。
+    pub project_id: String,
+    /// 平台版本 ID；有些依赖只声明 project，不锁版本。
+    #[serde(default)]
+    pub version_id: String,
+    /// 依赖项目名称；查询失败时回退为项目 ID。
+    pub name: String,
+    /// 依赖项目图标。
+    #[serde(default)]
+    pub icon_url: String,
+    /// required / optional / embedded / incompatible。
+    pub kind: String,
+}
+
 /// 某个内容项目的可选版本。
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ContentVersion {
@@ -132,6 +149,12 @@ pub struct ContentVersion {
     /// 文件大小；0 表示未知。
     #[serde(default)]
     pub size: u64,
+    /// release / beta / alpha；未知时为空。
+    #[serde(default)]
+    pub release_type: String,
+    /// 前置 / 可选 / 内置 / 不兼容依赖。
+    #[serde(default)]
+    pub dependencies: Vec<ContentDependency>,
     /// 是否与当前实例的 MC 版本 / 加载器匹配。
     #[serde(default)]
     pub compatible: bool,

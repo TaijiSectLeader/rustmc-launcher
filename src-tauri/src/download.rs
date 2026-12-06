@@ -246,6 +246,33 @@ fn finalize(tmp: &Path, dest: &Path, sha1: &str, size: u64) -> Result<(), String
 /// 下载一个文件到目标路径（已存在且校验通过时跳过）。
 ///
 /// `threads` 为允许使用的最大并发分片数，调用方通常传入设置里的线程数。
+/// 统计单个目标文件尚未合并的分片/临时文件字节数。
+///
+/// `fetch_to_file` 落盘时使用 `<stem>.part` 或 `<stem>.part.N`，
+/// 任务栏轮询这个值就能显示实时速度，而不必改动下载器内部实现。
+pub fn partial_bytes(dest: &Path) -> u64 {
+    let Some(parent) = dest.parent() else {
+        return 0;
+    };
+    let stem = dest
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let Ok(entries) = fs::read_dir(parent) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            !stem.is_empty() && name.starts_with(&stem) && name.contains(".part")
+        })
+        .filter_map(|e| e.metadata().ok())
+        .map(|m| m.len())
+        .sum()
+}
+
 pub async fn fetch_to_file(
     client: &reqwest::Client,
     url: &str,

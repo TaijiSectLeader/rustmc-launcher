@@ -19,7 +19,10 @@ fn parse_major(version_line: &str) -> u32 {
     let num = first.trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
     let mut parts = num.split('.');
     match parts.next().and_then(|s| s.parse::<u32>().ok()) {
-        Some(1) => parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(1),
+        Some(1) => parts
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(1),
         Some(major) => major,
         None => 0,
     }
@@ -119,11 +122,12 @@ pub fn probe_path(java_path: &Path) -> Option<JavaEntry> {
         out.push_str(&String::from_utf8_lossy(&buf));
     }
     if out.trim().is_empty()
-        && let Some(mut stdout) = child.stdout.take() {
-            let mut buf = Vec::new();
-            let _ = stdout.read_to_end(&mut buf);
-            out.push_str(&String::from_utf8_lossy(&buf));
-        }
+        && let Some(mut stdout) = child.stdout.take()
+    {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        out.push_str(&String::from_utf8_lossy(&buf));
+    }
 
     let line = out.lines().next()?.trim().to_string();
     let major = parse_major(&line);
@@ -207,7 +211,9 @@ fn scan_macos_java_home(out: &mut Vec<PathBuf>) {
         for line in text.lines() {
             if let Some(start) = line.find("/Library/Java/") {
                 let path = line[start..].trim();
-                let candidate = Path::new(path).join("Contents/Home/bin").join(java_bin_name());
+                let candidate = Path::new(path)
+                    .join("Contents/Home/bin")
+                    .join(java_bin_name());
                 if is_executable(&candidate) {
                     out.push(candidate);
                 }
@@ -246,13 +252,7 @@ fn candidate_paths() -> Vec<PathBuf> {
 
     #[cfg(target_os = "linux")]
     {
-        for dir in [
-            "/usr/lib/jvm",
-            "/usr/java",
-            "/opt/java",
-            "/opt/jdk",
-            "/opt",
-        ] {
+        for dir in ["/usr/lib/jvm", "/usr/java", "/opt/java", "/opt/jdk", "/opt"] {
             scan_one_level(Path::new(dir), &mut out);
         }
         if let Some(home) = dirs::home_dir() {
@@ -293,25 +293,16 @@ fn candidate_paths() -> Vec<PathBuf> {
     {
         scan_one_level(Path::new("/Library/Java/JavaVirtualMachines"), &mut out);
         if let Some(home) = dirs::home_dir() {
-            scan_one_level(
-                &home.join("Library/Java/JavaVirtualMachines"),
-                &mut out,
-            );
+            scan_one_level(&home.join("Library/Java/JavaVirtualMachines"), &mut out);
             scan_one_level(&home.join(".sdkman/candidates/java"), &mut out);
         }
-        for dir in [
-            "/opt/homebrew/opt",
-            "/usr/local/opt",
-        ] {
+        for dir in ["/opt/homebrew/opt", "/usr/local/opt"] {
             let base = Path::new(dir);
             if let Ok(entries) = fs::read_dir(base) {
                 for entry in entries.flatten() {
                     let name = entry.file_name().to_string_lossy().to_string();
                     if name.contains("openjdk") || name.contains("jdk") {
-                        let candidate = entry
-                            .path()
-                            .join("bin")
-                            .join(java_bin_name());
+                        let candidate = entry.path().join("bin").join(java_bin_name());
                         if is_executable(&candidate) {
                             out.push(candidate);
                         }
@@ -340,10 +331,7 @@ fn candidate_paths() -> Vec<PathBuf> {
         ] {
             if let Ok(entries) = fs::read_dir(&base) {
                 for entry in entries.flatten() {
-                    let candidate = entry
-                        .path()
-                        .join("Contents/Home/bin")
-                        .join(java_bin_name());
+                    let candidate = entry.path().join("Contents/Home/bin").join(java_bin_name());
                     if is_executable(&candidate) {
                         out.push(candidate);
                     }
@@ -405,9 +393,10 @@ fn find_java_home(root: &Path, depth: usize) -> Option<PathBuf> {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir()
-            && let Some(found) = find_java_home(&path, depth - 1) {
-                return Some(found);
-            }
+            && let Some(found) = find_java_home(&path, depth - 1)
+        {
+            return Some(found);
+        }
     }
     None
 }
@@ -443,12 +432,71 @@ fn extract_tar_gz(bytes: &[u8], dest: &Path) -> Result<(), String> {
 
 /// 下载并解压便携 JRE（Adoptium Temurin），返回 java 可执行文件路径。
 #[tauri::command]
-pub async fn download_jre(major: u32) -> Result<String, String> {
-    download_jre_inner(major).await
+pub async fn download_jre(major: u32, app: tauri::AppHandle) -> Result<String, String> {
+    // Java 包体较大，下载/解压分成几个阶段回报，任务栏不会一直停在 8%。
+    download_jre_emit(major, Some(&app)).await
 }
 
 /// JRE 下载实现本体（便于测试与复用）。
 pub async fn download_jre_inner(major: u32) -> Result<String, String> {
+    download_jre_emit(major, None).await
+}
+
+/// 统计分片临时文件已落盘的字节数；非分片下载则是单个 .part 文件。
+fn part_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".part"))
+        .filter_map(|e| e.metadata().ok())
+        .map(|m| m.len())
+        .sum()
+}
+
+fn emit_java_bytes(
+    app: Option<&tauri::AppHandle>,
+    stage: &str,
+    progress: u8,
+    detail: &str,
+    done: u64,
+    total: u64,
+) {
+    use tauri::Emitter;
+    if let Some(app) = app {
+        let _ = app.emit(
+            "java-progress",
+            serde_json::json!({
+                "stage": stage,
+                "detail": detail,
+                "progress": progress,
+                "done": 0,
+                "total": 0,
+                "bytes_done": done,
+                "bytes_total": total,
+            }),
+        );
+    }
+}
+
+fn emit_java(app: Option<&tauri::AppHandle>, stage: &str, progress: u8, detail: &str) {
+    use tauri::Emitter;
+    if let Some(app) = app {
+        let _ = app.emit(
+            "java-progress",
+            serde_json::json!({
+                "stage": stage,
+                "detail": detail,
+                "progress": progress,
+                "done": 0,
+                "total": 0,
+            }),
+        );
+    }
+}
+
+async fn download_jre_emit(major: u32, app: Option<&tauri::AppHandle>) -> Result<String, String> {
     if !matches!(major, 8 | 11 | 16 | 17 | 21 | 25) {
         return Err(format!("暂不支持下载 Java {major}"));
     }
@@ -457,9 +505,15 @@ pub async fn download_jre_inner(major: u32) -> Result<String, String> {
 
     // 已存在可用运行时直接复用。
     if let Some(home) = find_java_home(&target, 4) {
-        return Ok(home.join("bin").join(java_bin_name()).to_string_lossy().into_owned());
+        emit_java(app, "Java 运行时已存在", 100, "");
+        return Ok(home
+            .join("bin")
+            .join(java_bin_name())
+            .to_string_lossy()
+            .into_owned());
     }
 
+    emit_java(app, "正在连接 Adoptium", 8, &format!("Java {major}"));
     let url = format!(
         "https://api.adoptium.net/v3/binary/latest/{major}/ga/{}/{}/jre/hotspot/normal/eclipse",
         adoptium_os(),
@@ -470,20 +524,71 @@ pub async fn download_jre_inner(major: u32) -> Result<String, String> {
         .build()
         .map_err(|e| e.to_string())?;
     // JRE 包约 40–50MB，走多线程分片下载并落盘到临时文件。
-    let archive = target.join(if cfg!(target_os = "windows") { "jre.zip" } else { "jre.tar.gz" });
-    crate::download::fetch_to_file(
+    let archive = target.join(if cfg!(target_os = "windows") {
+        "jre.zip"
+    } else {
+        "jre.tar.gz"
+    });
+    // 先探测总大小，下载期间轮询分片临时文件，任务栏能显示字节和速度。
+    let total_bytes = crate::download::probe(&client, &url)
+        .await
+        .map(|m| m.size)
+        .unwrap_or(0);
+    emit_java_bytes(
+        app,
+        "正在下载 Java 运行时",
+        25,
+        &format!("Java {major} 大文件，请稍候"),
+        0,
+        total_bytes,
+    );
+    let app_for_poll = app.cloned();
+    let poll_dir = target.clone();
+    let fetch = crate::download::fetch_to_file(
         &client,
         &url,
         &archive,
         "",
         0,
         crate::config::load().file_threads(),
-    )
-    .await
-    .map_err(|e| format!("JRE 下载失败：{e}"))?;
+    );
+    tokio::pin!(fetch);
+    let download_result = loop {
+        tokio::select! {
+            res = &mut fetch => break res,
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                if total_bytes > 0 {
+                    let done = part_bytes(&poll_dir).min(total_bytes);
+                    let pct = 25 + ((done.saturating_mul(45)) / total_bytes) as u8;
+                    emit_java_bytes(
+                        app_for_poll.as_ref(),
+                        "正在下载 Java 运行时",
+                        pct,
+                        &format!("Java {major} · {:.1} MB", done as f64 / 1024.0 / 1024.0),
+                        done,
+                        total_bytes,
+                    );
+                }
+            }
+        }
+    };
+    download_result.map_err(|e| format!("JRE 下载失败：{e}"))?;
+    if total_bytes > 0 {
+        emit_java_bytes(
+            app,
+            "正在读取 Java 安装包",
+            75,
+            "",
+            total_bytes,
+            total_bytes,
+        );
+    } else {
+        emit_java(app, "正在读取 Java 安装包", 75, "");
+    }
     let bytes = fs::read(&archive).map_err(|e| format!("JRE 读取失败：{e}"))?;
     let _ = fs::remove_file(&archive);
 
+    emit_java(app, "正在解压 Java 运行时", 85, "");
     if cfg!(target_os = "windows") {
         extract_zip(&bytes, &target)?;
     } else {
@@ -502,6 +607,7 @@ pub async fn download_jre_inner(major: u32) -> Result<String, String> {
             let _ = fs::set_permissions(&java, perms);
         }
     }
+    emit_java(app, "Java 运行时安装完成", 100, "");
     Ok(java.to_string_lossy().into_owned())
 }
 

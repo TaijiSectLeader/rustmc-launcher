@@ -1,0 +1,669 @@
+//! 启动器自更新：从 GitHub Releases 检查最新版、下载当前平台安装包并替换重启。
+//!
+//! GitHub API 在部分网络/共享 IP 下会触发匿名限流（403），因此检查逻辑同时保留
+//! `releases/latest` HTML + `expanded_assets` 的兜底解析，不把 API 当成唯一入口。
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter};
+
+const REPO: &str = "TaijiSectLeader/rustmc-launcher";
+const API_LATEST: &str = "https://api.github.com/repos/TaijiSectLeader/rustmc-launcher/releases/latest";
+const HTML_LATEST: &str = "https://github.com/TaijiSectLeader/rustmc-launcher/releases/latest";
+const UA: &str = "MC-Weather-Launcher-Updater";
+
+/// 前端展示的更新信息。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LauncherUpdate {
+    pub current_version: String,
+    pub latest_version: String,
+    pub has_update: bool,
+    pub release_url: String,
+    pub notes: String,
+    pub published_at: String,
+    pub asset_name: String,
+    pub asset_url: String,
+    pub asset_size: u64,
+    /// appimage / binary / deb / setup / msi / dmg；空表示没有找到当前平台资产。
+    pub asset_kind: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct GhAsset {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    browser_download_url: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct GhRelease {
+    #[serde(default)]
+    tag_name: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    published_at: String,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    assets: Vec<GhAsset>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct UpdateProgress {
+    stage: String,
+    message: String,
+    bytes: u64,
+    total: u64,
+}
+
+fn client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .user_agent(UA)
+        .timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+/// 当前版本。测试时可用 `MC_WEATHER_CURRENT_VERSION` 临时伪装旧版本，验证更新提示。
+fn current_version() -> String {
+    std::env::var("MC_WEATHER_CURRENT_VERSION")
+        .ok()
+        .map(|v| v.trim().trim_start_matches('v').to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
+}
+
+fn clean_version(v: &str) -> String {
+    v.trim().trim_start_matches('v').to_string()
+}
+
+/// 数字段版本比较；0.2.10 > 0.2.9，缺失段按 0 处理。
+fn version_parts(v: &str) -> Vec<u64> {
+    clean_version(v)
+        .split(['.', '-', '+'])
+        .map(|s| {
+            s.chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse::<u64>()
+                .unwrap_or(0)
+        })
+        .collect()
+}
+
+fn is_newer(latest: &str, current: &str) -> bool {
+    let a = version_parts(latest);
+    let b = version_parts(current);
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let x = *a.get(i).unwrap_or(&0);
+        let y = *b.get(i).unwrap_or(&0);
+        if x != y {
+            return x > y;
+        }
+    }
+    false
+}
+
+/// 从 GitHub 匿名 API 获取 latest release。
+async fn fetch_release_api(client: &reqwest::Client) -> Result<GhRelease, String> {
+    let resp = client
+        .get(API_LATEST)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("GitHub API 请求失败：{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("GitHub API 返回 {}", resp.status()));
+    }
+    resp.json::<GhRelease>()
+        .await
+        .map_err(|e| format!("GitHub Release 解析失败：{e}"))
+}
+
+/// 从 release 页面 HTML 兜底解析 tag 与资产下载链接。
+async fn fetch_release_html(client: &reqwest::Client) -> Result<GhRelease, String> {
+    let resp = client
+        .get(HTML_LATEST)
+        .header(reqwest::header::ACCEPT, "text/html")
+        .send()
+        .await
+        .map_err(|e| format!("GitHub Release 页面请求失败：{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("GitHub Release 页面返回 {}", resp.status()));
+    }
+    let final_url = resp.url().to_string();
+    let tag = final_url
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_string();
+    if !tag.starts_with('v') || tag == "latest" {
+        return Err("没有找到可用的 GitHub Release".into());
+    }
+    let assets_url = format!(
+        "https://github.com/{REPO}/releases/expanded_assets/{tag}"
+    );
+    let assets_html = client
+        .get(&assets_url)
+        .header(reqwest::header::ACCEPT, "text/html")
+        .send()
+        .await
+        .map_err(|e| format!("Release 资产列表请求失败：{e}"))?
+        .error_for_status()
+        .map_err(|e| format!("Release 资产列表返回错误：{e}"))?
+        .text()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut assets: Vec<GhAsset> = Vec::new();
+    for part in assets_html.split("href=\"").skip(1) {
+        let href = part.split('"').next().unwrap_or("");
+        if !href.contains("/releases/download/") {
+            continue;
+        }
+        let name = href.rsplit('/').next().unwrap_or("").to_string();
+        if name.is_empty() {
+            continue;
+        }
+        if assets.iter().any(|a| a.name == name) {
+            continue;
+        }
+        assets.push(GhAsset {
+            name,
+            size: 0,
+            browser_download_url: format!("https://github.com{href}"),
+        });
+    }
+    if assets.is_empty() {
+        return Err("Release 中没有找到下载资产".into());
+    }
+    Ok(GhRelease {
+        tag_name: tag,
+        body: String::new(),
+        published_at: String::new(),
+        html_url: final_url,
+        assets,
+    })
+}
+
+async fn fetch_release(client: &reqwest::Client) -> Result<GhRelease, String> {
+    match fetch_release_api(client).await {
+        Ok(r) if !r.tag_name.is_empty() => Ok(r),
+        Ok(_) => fetch_release_html(client).await,
+        Err(api_err) => fetch_release_html(client)
+            .await
+            .map_err(|html_err| format!("{api_err}；{html_err}")),
+    }
+}
+
+fn name_has(name: &str, needles: &[&str]) -> bool {
+    let lower = name.to_ascii_lowercase();
+    needles.iter().all(|n| lower.contains(n))
+}
+
+fn arch_tokens() -> &'static [&'static str] {
+    match std::env::consts::ARCH {
+        "x86_64" => &["x86_64", "amd64", "x64"],
+        "aarch64" => &["aarch64", "arm64"],
+        _ => &[],
+    }
+}
+
+fn pick_asset(assets: &[GhAsset]) -> Option<(GhAsset, String)> {
+    let arch = arch_tokens();
+    let matching_arch = |name: &str| {
+        if arch.is_empty() {
+            true
+        } else {
+            arch.iter().any(|a| name.to_ascii_lowercase().contains(a))
+        }
+    };
+
+    #[cfg(target_os = "linux")]
+    {
+        let appimage = assets.iter().find(|a| {
+            name_has(&a.name, &["appimage"]) && matching_arch(&a.name)
+        });
+        let deb = assets.iter().find(|a| {
+            name_has(&a.name, &[".deb"]) && matching_arch(&a.name)
+        });
+        let raw = assets.iter().find(|a| {
+            !a.name.contains('.')
+                && matching_arch(&a.name)
+                && a.name.to_ascii_lowercase().contains("linux")
+        });
+
+        // AppImage 能安全自替换；deb 安装到 /usr/bin 时交给 pkexec；裸二进制则原地替换。
+        let is_appimage = std::env::var("APPIMAGE")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .is_some();
+        let exe = std::env::current_exe().unwrap_or_default();
+        let installed = exe.starts_with("/usr/bin") || exe.starts_with("/opt");
+        if is_appimage
+            && let Some(a) = appimage
+        {
+            return Some((a.clone(), "appimage".into()));
+        }
+        if installed
+            && let Some(a) = deb
+        {
+            return Some((a.clone(), "deb".into()));
+        }
+        if let Some(a) = raw {
+            return Some((a.clone(), "binary".into()));
+        }
+        if let Some(a) = appimage {
+            return Some((a.clone(), "appimage".into()));
+        }
+        if let Some(a) = deb {
+            return Some((a.clone(), "deb".into()));
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(a) = assets.iter().find(|a| {
+            name_has(&a.name, &["setup.exe"]) && matching_arch(&a.name)
+        }) {
+            return Some((a.clone(), "setup".into()));
+        }
+        if let Some(a) = assets.iter().find(|a| {
+            name_has(&a.name, &[".msi"]) && matching_arch(&a.name)
+        }) {
+            return Some((a.clone(), "msi".into()));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(a) = assets.iter().find(|a| {
+            name_has(&a.name, &[".dmg"]) && matching_arch(&a.name)
+        }) {
+            return Some((a.clone(), "dmg".into()));
+        }
+    }
+
+    None
+}
+
+/// 当前启动器版本（设置页展示 / 更新弹窗兜底）。
+#[tauri::command]
+pub fn launcher_version() -> String {
+    current_version()
+}
+
+/// 启动时 / 设置页手动检查更新。网络失败返回 Err，前端静默忽略启动检查。
+#[tauri::command]
+pub async fn check_launcher_update() -> Result<LauncherUpdate, String> {
+    let c = client()?;
+    let release = fetch_release(&c).await?;
+    let latest = clean_version(&release.tag_name);
+    if latest.is_empty() {
+        return Err("GitHub Release 版本号为空".into());
+    }
+    let current = current_version();
+    let has_update = is_newer(&latest, &current);
+    let picked = if has_update { pick_asset(&release.assets) } else { None };
+    let (asset_name, asset_url, asset_size, asset_kind) = match picked {
+        Some((a, kind)) => (a.name, a.browser_download_url, a.size, kind),
+        None => (String::new(), String::new(), 0, String::new()),
+    };
+    Ok(LauncherUpdate {
+        current_version: current,
+        latest_version: latest,
+        has_update,
+        release_url: if release.html_url.is_empty() {
+            format!("https://github.com/{REPO}/releases")
+        } else {
+            release.html_url
+        },
+        notes: release.body,
+        published_at: release.published_at,
+        asset_name,
+        asset_url,
+        asset_size,
+        asset_kind,
+    })
+}
+
+fn safe_asset_name(raw: &str) -> String {
+    let base = raw.rsplit('/').next().unwrap_or("launcher-update");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.').to_string();
+    if cleaned.is_empty() {
+        "launcher-update".into()
+    } else {
+        cleaned
+    }
+}
+
+fn updates_dir() -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("mcweather-launcher")
+        .join("updates")
+}
+
+fn validate_asset_url(url: &str) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| "更新下载地址无效".to_string())?;
+    if parsed.scheme() != "https" {
+        return Err("更新下载地址必须使用 HTTPS".into());
+    }
+    match parsed.host_str() {
+        Some("github.com") | Some("objects.githubusercontent.com")
+        | Some("release-assets.githubusercontent.com") => Ok(()),
+        _ => Err("更新下载地址不是 GitHub 官方域名".into()),
+    }
+}
+
+/// 下载更新资产到缓存目录；通过 `update-progress` 事件回报进度。
+#[tauri::command]
+pub async fn download_launcher_update(
+    app: AppHandle,
+    asset_url: String,
+    asset_name: String,
+    asset_size: u64,
+) -> Result<String, String> {
+    validate_asset_url(&asset_url)?;
+    let name = safe_asset_name(&asset_name);
+    let dir = updates_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("创建更新目录失败：{e}"))?;
+    let dest = dir.join(name);
+    // 清掉上次可能残留的坏文件，避免 GitHub 资产无 hash 时被误判为已完成。
+    if dest.exists() {
+        let ok = asset_size == 0 || fs::metadata(&dest).map(|m| m.len() == asset_size).unwrap_or(false);
+        if !ok {
+            let _ = fs::remove_file(&dest);
+        }
+    }
+    let _ = app.emit(
+        "update-progress",
+        UpdateProgress {
+            stage: "download".into(),
+            message: "正在下载启动器更新…".into(),
+            bytes: 0,
+            total: asset_size,
+        },
+    );
+
+    let c = client()?;
+    let dest_for_poll = dest.clone();
+    let app_for_poll = app.clone();
+    let poll = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let bytes = crate::download::partial_bytes(&dest_for_poll);
+            let _ = app_for_poll.emit(
+                "update-progress",
+                UpdateProgress {
+                    stage: "download".into(),
+                    message: "正在下载启动器更新…".into(),
+                    bytes,
+                    total: asset_size,
+                },
+            );
+        }
+    });
+
+    let result = crate::download::fetch_to_file(
+        &c,
+        &asset_url,
+        &dest,
+        "",
+        asset_size,
+        8,
+    )
+    .await;
+    poll.abort();
+    result?;
+
+    let size = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+    if size == 0 || (asset_size > 0 && size != asset_size) {
+        return Err(format!(
+            "更新包大小校验失败：期望 {asset_size} 字节，实际 {size} 字节"
+        ));
+    }
+    let _ = app.emit(
+        "update-progress",
+        UpdateProgress {
+            stage: "downloaded".into(),
+            message: "更新包下载完成，准备安装…".into(),
+            bytes: size,
+            total: if asset_size > 0 { asset_size } else { size },
+        },
+    );
+    Ok(dest.to_string_lossy().to_string())
+}
+
+fn write_helper(script: &str) -> Result<PathBuf, String> {
+    let dir = updates_dir();
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join("apply-update.sh");
+    fs::write(&path, script).map_err(|e| format!("写入更新脚本失败：{e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("设置更新脚本权限失败：{e}"))?;
+    }
+    Ok(path)
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_linux_helper(target: &Path, new_file: &Path, kind: &str) -> Result<(), String> {
+    // 先等启动器退出，再替换；替换完成后重新打开。脚本只接受位置参数，避免拼接注入。
+    let script = r#"#!/bin/sh
+pid="$1"
+target="$2"
+new="$3"
+kind="$4"
+while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done
+case "$kind" in
+  appimage|binary)
+    tmp="${target}.new.$$"
+    if cp "$new" "$tmp" 2>/dev/null; then
+      chmod +x "$tmp" && mv -f "$tmp" "$target" && "$target" >/dev/null 2>&1 &
+    elif command -v pkexec >/dev/null 2>&1; then
+      pkexec sh -c 'cp "$1" "$2" && chmod +x "$2" && "$2"' sh "$new" "$target" >/dev/null 2>&1 &
+    fi
+    ;;
+  deb)
+    if command -v pkexec >/dev/null 2>&1; then
+      pkexec dpkg -i "$new"
+      command -v "$target" >/dev/null 2>&1 && "$target" >/dev/null 2>&1 &
+    else
+      xdg-open "$new" >/dev/null 2>&1 &
+    fi
+    ;;
+esac
+"#;
+    let helper = write_helper(script)?;
+    Command::new("/bin/sh")
+        .arg(&helper)
+        .arg(std::process::id().to_string())
+        .arg(target)
+        .arg(new_file)
+        .arg(kind)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("启动更新脚本失败：{e}"))?;
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_windows_helper(new_file: &Path, kind: &str) -> Result<(), String> {
+    // 批处理等待本进程退出后静默安装，再尝试启动安装后的程序。
+    let script = r#"@echo off
+set "pid=%~1"
+set "new=%~2"
+set "kind=%~3"
+:wait
+tasklist /FI "PID eq %pid%" 2>nul | find "%pid%" >nul
+if not errorlevel 1 (
+  timeout /t 1 /nobreak >nul
+  goto wait
+)
+if /I "%kind%"=="setup" (
+  start "" "%new%" /S
+) else (
+  msiexec /i "%new%" /passive /norestart
+)
+"#;
+    let path = updates_dir().join("apply-update.bat");
+    fs::create_dir_all(updates_dir()).map_err(|e| e.to_string())?;
+    fs::write(&path, script).map_err(|e| format!("写入更新脚本失败：{e}"))?;
+    Command::new("cmd")
+        .arg("/C")
+        .arg(&path)
+        .arg(std::process::id().to_string())
+        .arg(new_file)
+        .arg(kind)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("启动更新脚本失败：{e}"))?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_macos_helper(new_file: &Path) -> Result<(), String> {
+    Command::new("open")
+        .arg(new_file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("打开 dmg 失败：{e}"))?;
+    Ok(())
+}
+
+fn validate_update_path(path: &str) -> Result<PathBuf, String> {
+    let raw = PathBuf::from(path);
+    let canonical = raw
+        .canonicalize()
+        .map_err(|e| format!("更新包不存在或不可读：{e}"))?;
+    let dir = updates_dir()
+        .canonicalize()
+        .map_err(|e| format!("更新目录不可用：{e}"))?;
+    if !canonical.starts_with(&dir) {
+        return Err("更新包路径不在启动器更新目录内".into());
+    }
+    if !canonical.is_file() {
+        return Err("更新包不是文件".into());
+    }
+    Ok(canonical)
+}
+
+/// 退出当前进程并由后台脚本替换 / 安装更新包，安装完成后重新启动。
+#[tauri::command]
+pub fn install_launcher_update(
+    app: AppHandle,
+    path: String,
+    asset_kind: String,
+) -> Result<(), String> {
+    let new_file = validate_update_path(&path)?;
+
+    #[cfg(target_os = "linux")]
+    {
+        let target = std::env::var("APPIMAGE")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .map(|p| p.canonicalize().unwrap_or(p))
+            .or_else(|| std::env::current_exe().ok())
+            .ok_or_else(|| "无法定位当前启动器可执行文件".to_string())?;
+        spawn_linux_helper(&target, &new_file, &asset_kind)?;
+        app.exit(0);
+        return Ok(());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        spawn_windows_helper(&new_file, &asset_kind)?;
+        app.exit(0);
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        spawn_macos_helper(&new_file)?;
+        app.exit(0);
+        return Ok(());
+    }
+
+    #[allow(unreachable_code)]
+    Err("当前平台不支持自动更新，请到 GitHub Release 手动下载".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compares_semver_numerically() {
+        assert!(is_newer("0.2.10", "0.2.9"));
+        assert!(is_newer("0.3.0", "0.2.99"));
+        assert!(!is_newer("0.2.2", "0.2.2"));
+        assert!(!is_newer("0.2.2", "0.2.3"));
+        assert!(is_newer("v0.2.2", "0.2.1"));
+    }
+
+    #[test]
+    fn parses_assets_from_html() {
+        let html = r#"
+        <a href="/TaijiSectLeader/rustmc-launcher/releases/download/v0.2.2/MC.Weather.Launcher_0.2.2_amd64.AppImage">x</a>
+        <a href="/TaijiSectLeader/rustmc-launcher/releases/download/v0.2.2/MC.Weather.Launcher_0.2.2_amd64.deb">y</a>
+        "#;
+        let mut assets = Vec::new();
+        for part in html.split("href=\"").skip(1) {
+            let href = part.split('"').next().unwrap_or("");
+            if href.contains("/releases/download/") {
+                assets.push(GhAsset {
+                    name: href.rsplit('/').next().unwrap().to_string(),
+                    size: 0,
+                    browser_download_url: format!("https://github.com{href}"),
+                });
+            }
+        }
+        assert_eq!(assets.len(), 2);
+        assert_eq!(assets[0].name, "MC.Weather.Launcher_0.2.2_amd64.AppImage");
+    }
+
+    #[test]
+    fn sanitizes_asset_names() {
+        assert_eq!(safe_asset_name("../../etc/passwd"), "passwd");
+        assert_eq!(safe_asset_name("a b.AppImage"), "a b.AppImage");
+        assert_eq!(safe_asset_name(""), "launcher-update");
+    }
+
+    #[test]
+    fn rejects_non_github_update_urls() {
+        assert!(validate_asset_url("https://github.com/a/b").is_ok());
+        assert!(validate_asset_url("https://objects.githubusercontent.com/a").is_ok());
+        assert!(validate_asset_url("http://github.com/a").is_err());
+        assert!(validate_asset_url("https://evil.example/a").is_err());
+    }
+}

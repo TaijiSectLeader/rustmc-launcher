@@ -644,6 +644,8 @@ pub fn import_external_game(
         local,
         jar: jar_name,
         main_class,
+        // 复制导入的实例必须独立，不能和原启动器共用游戏目录。
+        shared: false,
         ..Default::default()
     };
     versions::save_instance(&meta)?;

@@ -35,12 +35,10 @@ pub async fn ai_chat(message: String) -> Result<String, String> {
         format!("{}/chat/completions", cfg.ai_endpoint.trim_end_matches('/'))
     };
 
-    let mut req = client
-        .post(&url)
-        .json(&json!({
-            "model": cfg.ai_model,
-            "messages": [{"role": "user", "content": message}]
-        }));
+    let mut req = client.post(&url).json(&json!({
+        "model": cfg.ai_model,
+        "messages": [{"role": "user", "content": message}]
+    }));
     if !cfg.ai_key.is_empty() {
         req = req.bearer_auth(&cfg.ai_key);
     }

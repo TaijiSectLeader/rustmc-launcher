@@ -26,7 +26,10 @@ fn pick_java(custom: &str, required: Option<u32>) -> Result<crate::model::JavaEn
 
     if !custom.is_empty() {
         let path = std::path::PathBuf::from(custom);
-        if let Some(found) = entries.iter().find(|e| std::path::Path::new(&e.path) == path) {
+        if let Some(found) = entries
+            .iter()
+            .find(|e| std::path::Path::new(&e.path) == path)
+        {
             return Ok(found.clone());
         }
         // 自定义路径可能不在检测列表里，直接探测一次。
@@ -122,7 +125,11 @@ pub async fn launch_version(
         None
     } else {
         let jar = crate::authlib::ensure_jar().await?;
-        Some(format!("-javaagent:{}={}", jar.display(), session.auth_server))
+        Some(format!(
+            "-javaagent:{}={}",
+            jar.display(),
+            session.auth_server
+        ))
     };
 
     let mut cmd = build_command(&java.path, &prov, min, max, &jvm_args, agent_arg.as_deref());
@@ -201,7 +208,10 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().to_string())
             .collect();
-        let agent = args.iter().position(|a| a.starts_with("-javaagent:")).unwrap();
+        let agent = args
+            .iter()
+            .position(|a| a.starts_with("-javaagent:"))
+            .unwrap();
         let main = args
             .iter()
             .position(|a| a == "net.minecraft.client.main.Main")

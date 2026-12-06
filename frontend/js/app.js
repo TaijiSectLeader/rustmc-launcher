@@ -10,6 +10,7 @@ const state = {
   localVersions: [],
   selectedInstance: null,
   config: null,
+  contentDownloadDir: '',
   tasks: [],
   // 下载页
   dlCategory: 'game',
@@ -18,7 +19,17 @@ const state = {
   loading: false,
   loader: { mcVersion: '', versions: [], selected: '' },
   activeTask: null,
-  // 掏挖联机
+  taskChannels: {},
+  dockOpen: true,
+  launchProgress: { active: false, pct: 0, text: '' },
+  launcherVersion: '',
+  updateChecking: false,
+  aiLog: [],
+  // 启动防抖：避免连续点击拉起多个游戏实例
+  launching: false,
+  lastLaunchId: '',
+  lastLaunchAt: 0,
+  // 联机
   lan: {
     runtime: null,
     snap: null,
@@ -109,18 +120,44 @@ function slotOfHour(hour) {
   return 'night';
 }
 
-// 自动天气的本地缓存：10 分钟内不重复请求。
+// 自动天气缓存：每分钟重新取一次，天气变化能及时反映到背景。
+// 设备坐标缓存 30 分钟，避免每分钟都触发浏览器定位授权。
 let lastAutoWeather = { kind: 'sunny', label: '', place: '', at: 0 };
+let geoCache = { lat: null, lon: null, at: 0 };
 
-// 解析要用的背景天气：手动直接用配置值，auto 则取现实天气。
-async function resolveWeatherKind() {
+function deviceCoords() {
+  if (geoCache.lat !== null && Date.now() - geoCache.at < 30 * 60_000) {
+    return Promise.resolve({ latitude: geoCache.lat, longitude: geoCache.lon });
+  }
+  if (!navigator.geolocation) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        geoCache = {
+          lat: pos.coords.latitude,
+          lon: pos.coords.longitude,
+          at: Date.now(),
+        };
+        resolve({ latitude: geoCache.lat, longitude: geoCache.lon });
+      },
+      () => resolve(null),
+      { timeout: 6000, maximumAge: 30 * 60_000 },
+    );
+  });
+}
+
+// 解析要用的背景天气：手动直接用配置值，auto 则按设备定位 > 配置城市 > 公网 IP。
+async function resolveWeatherKind(force = false) {
   const configured = (state.config && state.config.weather) || 'sunny';
   if (configured !== 'auto') return configured;
-  if (lastAutoWeather.at && Date.now() - lastAutoWeather.at < 10 * 60_000) {
+  if (!force && lastAutoWeather.at && Date.now() - lastAutoWeather.at < 55_000) {
     return lastAutoWeather.kind;
   }
   try {
-    const w = await invoke('current_weather');
+    const coords = await deviceCoords();
+    const w = coords
+      ? await invoke('current_weather_at', { latitude: coords.latitude, longitude: coords.longitude })
+      : await invoke('current_weather');
     lastAutoWeather = {
       kind: w.kind === 'rainy' ? 'rainy' : 'sunny',
       label: w.label || '',
@@ -128,13 +165,15 @@ async function resolveWeatherKind() {
       at: Date.now(),
     };
   } catch (_) {
-    // 定位或接口失败时先按晴天显示，不打断界面。
-    if (!lastAutoWeather.at) lastAutoWeather = { kind: 'sunny', label: '', place: '', at: Date.now() };
+    // 接口失败时保留上次结果；第一次失败才回落晴天，避免闪成错误天气。
+    if (!lastAutoWeather.at) {
+      lastAutoWeather = { kind: 'sunny', label: '', place: '', at: Date.now() };
+    }
   }
   return lastAutoWeather.kind;
 }
 
-// 依据当前时段 + 天气设置整窗背景（auto 时按现实天气）。
+// 依据当前时段 + 天气设置整窗背景（auto 时每分钟重新检测）。
 async function applyBackground() {
   const slot = slotOfHour(new Date().getHours());
   const configured = (state.config && state.config.weather) || 'sunny';
@@ -143,24 +182,206 @@ async function applyBackground() {
     document.body.style.backgroundImage =
       `url("assets/bg/${lastAutoWeather.kind}_${slot}.png")`;
   }
-  const weather = await resolveWeatherKind();
+  const weather = await resolveWeatherKind(true);
   document.body.style.backgroundImage = `url("assets/bg/${weather}_${slot}.png")`;
+  // 设置页开着时同步刷新“当前天气”文案。
+  if (state.view === 'settings' && document.getElementById('weather-now')) {
+    document.getElementById('weather-now').textContent = lastAutoWeather.label
+      ? `${lastAutoWeather.place ? lastAutoWeather.place + ' · ' : ''}${lastAutoWeather.label}`
+      : '暂未取到天气';
+  }
 }
 
 /* ---------------- 任务队列（前端内存） ---------------- */
-function addTask(name) {
+function formatBytes(n) {
+  const v = Number(n) || 0;
+  if (v < 1024) return `${v} B`;
+  if (v < 1024 * 1024) return `${(v / 1024).toFixed(1)} KB`;
+  if (v < 1024 * 1024 * 1024) return `${(v / 1024 / 1024).toFixed(1)} MB`;
+  return `${(v / 1024 / 1024 / 1024).toFixed(2)} GB`;
+}
+
+function formatDuration(ms) {
+  const sec = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+  if (sec < 60) return `${sec} 秒`;
+  return `${Math.floor(sec / 60)} 分 ${sec % 60} 秒`;
+}
+
+// 原版下载的依赖库、资源索引、资源文件是三次独立 run_jobs。
+// 按阶段映射到 6%→95%，任务栏百分比只前进不回退。
+function provisionPercent(stage, done, total) {
+  if (!total) return 6;
+  const ratio = Math.max(0, Math.min(1, done / total));
+  let base = 6;
+  let span = 36;
+  if (stage.includes('资源索引')) { base = 42; span = 3; }
+  else if (stage.includes('资源文件')) { base = 45; span = 50; }
+  return Math.min(95, base + Math.round(ratio * span));
+}
+
+// 后端按文件完成上报字节数；前端按两次上报的差值估算速度。
+// 文件很小、上报很密时先累积，间隔超过 0.4 秒再采样，避免速度乱跳。
+function applyTaskBytes(t, done, total) {
+  const d = Math.max(0, Number(done) || 0);
+  const phaseTotal = Math.max(0, Number(total) || 0);
+  const now = Date.now();
+  // 原版游戏下载分“依赖库 → 资源索引 → 资源文件”多个批次，
+  // 每批都从 0 重新计数。检测到换批时把上一批的总量累计到 bytesBase，
+  // 任务栏显示的“已下载/总量”就不会突然缩水。
+  const newPhase = phaseTotal > 0 && t.bytesTotal > 0
+    && ((t.bytesPhaseTotal > 0 && phaseTotal < t.bytesPhaseTotal * 0.8) || d < (t.bytesDone || 0));
+  if (newPhase) {
+    t.bytesBase = (t.bytesBase || 0) + t.bytesTotal;
+    t.bytesDone = d;
+    t.bytesPhaseTotal = phaseTotal;
+    t.bytesTotal = t.bytesBase + phaseTotal;
+    t.bytesAt = now;
+    t.speed = 0;
+    return;
+  }
+  if (phaseTotal > 0) {
+    t.bytesPhaseTotal = phaseTotal;
+    t.bytesTotal = (t.bytesBase || 0) + phaseTotal;
+  }
+  if (d < (t.bytesDone || 0)) {
+    t.bytesDone = d;
+    t.bytesAt = now;
+    t.speed = 0;
+    return;
+  }
+  if (d > (t.bytesDone || 0)) {
+    if (t.bytesAt && now - t.bytesAt >= 400) {
+      const sample = (d - t.bytesDone) * 1000 / (now - t.bytesAt);
+      t.speed = t.speed > 0 ? t.speed * 0.55 + sample * 0.45 : sample;
+      t.bytesAt = now;
+    } else if (!t.bytesAt) {
+      t.bytesAt = now;
+    }
+    t.bytesDone = d;
+  }
+}
+
+function addTask(name, channel = '') {
   const id = `task-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-  state.tasks.unshift({ id, name, status: 'running', progress: 0, detail: '排队中' });
+  state.tasks.unshift({
+    id, name, channel, status: 'running', progress: 0, detail: '排队中',
+    createdAt: Date.now(), finishedAt: 0, speed: 0, bytesDone: 0, bytesTotal: 0, bytesBase: 0, bytesPhaseTotal: 0, bytesAt: 0,
+  });
+  state.dockOpen = true;
   renderTasks();
+  renderTaskDock();
   return id;
 }
-function updateTask(id, progress, detail, status) {
+
+function updateTask(id, progress, detail, status, bytes = null) {
   const t = state.tasks.find((x) => x.id === id);
   if (!t) return;
-  t.progress = progress;
+  // 同一任务分多个阶段时只允许前进，避免后端换批把 95% 打回 30%。
+  t.progress = Math.max(t.progress || 0, Math.max(0, Math.min(100, Math.round(progress || 0))));
   t.detail = detail;
   if (status) t.status = status;
+  if (bytes) applyTaskBytes(t, bytes.done, bytes.total);
+  if (status === 'done' || status === 'failed') {
+    t.finishedAt = Date.now();
+    t.speed = 0;
+  }
   renderTasks();
+  renderTaskDock();
+}
+
+// 后台任务：统一下载入口。任务在右下角任务栏持续显示，
+// 和 HMCL / PCL2 / Prism 一样不强制跳离当前页面，用户可以继续浏览。
+function startTask(name, channel, detail = '正在排队…') {
+  const id = addTask(name, channel);
+  state.taskChannels[channel] = id;
+  state.activeTask = id;
+  updateTask(id, 1, detail, 'running');
+  toast(`已开始：${name}（右下角任务栏可查看进度）`, 4200);
+  return id;
+}
+
+function finishTask(channel, progress, detail, status = 'done', notify = '') {
+  const id = state.taskChannels[channel];
+  if (id) updateTask(id, progress, detail, status);
+  if (state.taskChannels[channel]) delete state.taskChannels[channel];
+  if (state.activeTask === id) state.activeTask = null;
+  if (notify) toast(notify, 5000);
+}
+
+function updateChannelTask(channel, pct, detail, status = 'running') {
+  const id = state.taskChannels[channel];
+  if (!id) return;
+  updateTask(id, pct, detail, status);
+}
+
+/* ---------------- 右下角任务栏（HMCL 风格） ---------------- */
+function taskStatusText(t) {
+  if (t.status === 'done') return '已完成';
+  if (t.status === 'failed') return '失败';
+  return `${t.progress}%`;
+}
+
+function taskByteLine(t) {
+  if (!t.bytesTotal) return '';
+  const done = (t.bytesBase || 0) + (t.bytesDone || 0);
+  const parts = [`${formatBytes(done)} / ${formatBytes(t.bytesTotal)}`];
+  if (t.status === 'running' && t.speed > 0) parts.push(`${formatBytes(t.speed)}/s`);
+  return parts.join(' · ');
+}
+
+function renderTaskDock() {
+  let root = document.getElementById('task-dock');
+  if (!root) {
+    root = document.createElement('div');
+    root.id = 'task-dock';
+    root.className = 'task-dock hidden';
+    document.body.appendChild(root);
+  }
+  // 启动任务在启动页已有独立进度条；任务页也不再重复显示浮层。
+  const tasks = state.tasks.filter((t) => t.channel !== 'launch');
+  const running = tasks.filter((t) => t.status === 'running');
+  const latestDone = tasks.find((t) => t.status !== 'running');
+  const recentlyDone = latestDone && Date.now() - latestDone.finishedAt < 8000;
+  const show = tasks.length > 0 && state.view !== 'tasks' && (running.length > 0 || recentlyDone);
+  root.classList.toggle('hidden', !show);
+  if (!show) return;
+
+  const rows = tasks.slice(0, 3).map((t) => `
+    <div class="dock-task ${t.status}" data-dock-task="${esc(t.id)}">
+      <div class="dock-task-head">
+        <span class="dock-task-name" title="${esc(t.name)}">${esc(t.name)}</span>
+        <span class="dock-task-state">${taskStatusText(t)}</span>
+      </div>
+      <div class="progress"><i style="width:${esc(t.progress)}%"></i></div>
+      <div class="dock-task-detail">${esc(t.detail || '')}</div>
+      ${taskByteLine(t) ? `<div class="dock-task-meta">${esc(taskByteLine(t))}</div>` : ''}
+    </div>`).join('');
+
+  root.innerHTML = `
+    <div class="dock-head" id="dock-toggle">
+      <span>下载任务${running.length ? `（${running.length} 个进行中）` : ''}</span>
+      <span class="dock-head-actions">
+        <button class="dock-link" id="dock-open">查看全部</button>
+        <button class="dock-link" id="dock-collapse">${state.dockOpen ? '收起' : '展开'}</button>
+      </span>
+    </div>
+    <div class="dock-body ${state.dockOpen ? '' : 'hidden'}">
+      ${rows}
+      ${tasks.length > 3 ? `<div class="dock-more">还有 ${tasks.length - 3} 个任务…</div>` : ''}
+    </div>`;
+  document.getElementById('dock-toggle').onclick = (e) => {
+    if (e.target.closest('button')) return;
+    state.dockOpen = !state.dockOpen;
+    renderTaskDock();
+  };
+  document.getElementById('dock-collapse').onclick = () => {
+    state.dockOpen = !state.dockOpen;
+    renderTaskDock();
+  };
+  document.getElementById('dock-open').onclick = () => switchView('tasks');
+  root.querySelectorAll('[data-dock-task]').forEach((el) => {
+    el.onclick = () => switchView('tasks');
+  });
 }
 
 /* ---------------- 路由 ---------------- */
@@ -175,6 +396,8 @@ function switchView(view) {
 
 function render() {
   const view = $('#view');
+  // 下载页固定整页高度，只让右侧条目列表滚动，左侧分类栏不跟着滚。
+  view.classList.toggle('view-fixed', state.view === 'download');
   switch (state.view) {
     case 'play': renderPlay(view); break;
     case 'download': renderDownload(view); break;
@@ -184,6 +407,7 @@ function render() {
     case 'ai': renderAi(view); break;
     case 'tasks': renderTasks(view); break;
   }
+  renderTaskDock();
 }
 
 /* ---------------- 启动页 ---------------- */
@@ -237,6 +461,11 @@ function renderPlay(view) {
         <button class="btn secondary" id="btn-instance-mgr">实例管理</button>
         <button class="btn secondary" id="btn-instance-set">实例设置</button>
         <button class="btn" id="btn-launch">▶ 启动游戏</button>
+        <div class="launch-progress ${state.launchProgress.active ? '' : 'hidden'}" id="launch-progress">
+          <div class="task-head"><span>启动进度</span><span id="launch-progress-pct">${esc(state.launchProgress.pct)}%</span></div>
+          <div class="progress"><i id="launch-progress-bar" style="width:${esc(state.launchProgress.pct)}%"></i></div>
+          <div class="task-detail" id="launch-progress-text">${esc(state.launchProgress.text || '准备启动…')}</div>
+        </div>
       </aside>
 
       <section class="canvas-col card">
@@ -251,6 +480,9 @@ function renderPlay(view) {
   view.querySelectorAll('.instance-item[data-id]').forEach((el) => {
     el.addEventListener('click', () => {
       state.selectedInstance = el.dataset.id;
+      // 切换实例时收起上一个实例的启动结果，避免把“未找到 Java”之类的
+      // 旧错误留在新实例下面，让用户误以为新实例也启动失败。
+      state.launchProgress = { active: false, pct: 0, text: '' };
       renderPlay(view);
     });
   });
@@ -279,6 +511,7 @@ function instanceDetailHtml() {
     <div>模组加载器：${esc(v.loader)}</div>
     <div>加载器版本：${esc(v.loader_version || '—')}</div>
     <div>游戏版本：MC ${esc(v.mc_version)}</div>
+    <div>版本隔离：${v.external ? '外部目录（原地读取）' : '独立游戏目录'}</div>
     <div>Java：${esc(v.java || '自动检测')}</div>`;
 }
 
@@ -294,9 +527,11 @@ async function openInstanceManager() {
     <div class="mgr-row">
       <div class="mgr-info">
         <div class="instance-name">${esc(v.name)}${v.external ? `<span class="badge-ext">外部 · ${esc(v.source || '其他启动器')}</span>` : ''}</div>
-        <div class="muted">${esc(v.mc_version)} · ${esc(v.loader)}${v.loader_version ? ' ' + esc(v.loader_version) : ''}</div>
+        <div class="muted">${esc(v.mc_version)} · ${esc(v.loader)}${v.loader_version ? ' ' + esc(v.loader_version) : ''} · ${v.external ? '外部目录' : '独立游戏目录'}</div>
       </div>
-      <div class="mgr-actions"><span class="dim">${v.external ? '原地读取，不占额外空间' : '已在本启动器内'}</span></div>
+      <div class="mgr-actions">
+        ${v.external ? '<span class="dim">原地读取，不占额外空间</span>' : '<button class="btn secondary btn-sm" data-manage="' + esc(v.id) + '">管理内容</button>'}
+      </div>
     </div>`).join('');
 
   const mask = document.createElement('div');
@@ -329,6 +564,9 @@ async function openInstanceManager() {
   const close = () => closeModal();
   mask.querySelector('#mgr-close').onclick = close;
   mask.addEventListener('click', (e) => { if (e.target === mask) close(); });
+  mask.querySelectorAll('[data-manage]').forEach((btn) => {
+    btn.onclick = () => openContentManager(btn.dataset.manage);
+  });
 
   const results = mask.querySelector('#scan-results');
   const customList = mask.querySelector('#mgr-custom-list');
@@ -439,6 +677,110 @@ async function openInstanceManager() {
 }
 
 
+/* ---------------- 实例内容管理（模组 / 资源包 / 光影 / 存档） ---------------- */
+async function openContentManager(instanceId) {
+  const inst = state.localVersions.find((v) => v.id === instanceId);
+  if (!inst) { toast('找不到实例'); return; }
+  let kind = 'mod';
+
+  const mask = document.createElement('div');
+  mask.id = 'modal-mask';
+  mask.className = 'modal-mask';
+  mask.innerHTML = `
+    <div class="modal-card" style="width:min(780px,94vw);max-height:88vh;overflow:hidden;display:flex;flex-direction:column;">
+      <div class="modal-title">管理内容 · ${esc(inst.name)}</div>
+      <div class="modal-body" style="flex:1;min-height:0;display:flex;flex-direction:column;">
+        <div class="row" style="margin-bottom:10px;flex-wrap:wrap;">
+          <button class="btn secondary btn-sm" data-kind="mod">模组</button>
+          <button class="btn secondary btn-sm" data-kind="resourcepack">资源包</button>
+          <button class="btn secondary btn-sm" data-kind="shader">光影</button>
+          <button class="btn secondary btn-sm" data-kind="world">存档</button>
+          <button class="btn secondary btn-sm" id="content-open-dir" style="margin-left:auto;">打开文件夹</button>
+        </div>
+        <div class="dim" id="content-summary" style="margin-bottom:8px;">正在读取…</div>
+        <div class="entry-list" id="content-list" style="overflow:auto;flex:1;min-height:120px;"></div>
+      </div>
+      <div class="modal-actions"><button class="btn secondary" id="content-mgr-close">关闭</button></div>
+    </div>`;
+  document.body.appendChild(mask);
+  const close = () => closeModal();
+  mask.querySelector('#content-mgr-close').onclick = close;
+  mask.addEventListener('click', (e) => { if (e.target === mask) close(); });
+
+  const list = mask.querySelector('#content-list');
+  const summary = mask.querySelector('#content-summary');
+  const paintTabs = () => {
+    mask.querySelectorAll('[data-kind]').forEach((b) => {
+      b.className = `btn ${b.dataset.kind === kind ? '' : 'secondary'} btn-sm`;
+    });
+    mask.querySelector('#content-open-dir').onclick = () => {
+      call('open_instance_content_dir', { instanceId, kind }).catch((err) => toast(String(err), 5000));
+    };
+  };
+
+  const load = async () => {
+    paintTabs();
+    list.innerHTML = '<div class="loading-text">正在读取实例内容…</div><div class="loading-bar"></div>';
+    try {
+      const items = await call('list_instance_content', { instanceId, kind });
+      const enabledCount = items.filter((x) => x.enabled).length;
+      summary.textContent = `${contentKindLabel(kind)}共 ${items.length} 个${kind === 'mod' ? `，已启用 ${enabledCount} 个` : ''}；禁用 / 删除会直接修改实例目录。`;
+      list.innerHTML = items.map((it) => {
+        const size = it.is_dir ? '文件夹' : `${(it.size / 1024 / 1024).toFixed(2)} MB`;
+        return `
+          <div class="mgr-row">
+            <div class="mgr-info" style="min-width:0;">
+              <div class="instance-name" style="font-size:13px;">${esc(it.name)}${it.enabled ? '' : '<span class="badge-ext">已禁用</span>'}</div>
+              <div class="muted">${size}</div>
+            </div>
+            <div class="mgr-actions">
+              ${kind === 'mod' ? `<button class="btn secondary btn-sm" data-toggle="${esc(it.name)}" data-to="${it.enabled ? '0' : '1'}">${it.enabled ? '禁用' : '启用'}</button>` : ''}
+              <button class="btn secondary btn-sm" data-del="${esc(it.name)}">删除</button>
+            </div>
+          </div>`;
+      }).join('') || `<div class="muted">这个实例还没有${contentKindLabel(kind)}。</div>`;
+
+      list.querySelectorAll('[data-toggle]').forEach((btn) => {
+        btn.onclick = async () => {
+          btn.disabled = true;
+          try {
+            await call('set_instance_content_enabled', {
+              instanceId, kind, name: btn.dataset.toggle, enabled: btn.dataset.to === '1',
+            });
+            toast(btn.dataset.to === '1' ? '已启用模组' : '已禁用模组');
+            await load();
+          } catch (err) {
+            btn.disabled = false;
+            toast(typeof err === 'string' ? err : (err && err.message) || '操作失败', 6000);
+          }
+        };
+      });
+      list.querySelectorAll('[data-del]').forEach((btn) => {
+        btn.onclick = async () => {
+          if (!window.confirm(`确定删除「${btn.dataset.del}」吗？此操作不可恢复。`)) return;
+          btn.disabled = true;
+          try {
+            await call('delete_instance_content', { instanceId, kind, name: btn.dataset.del });
+            toast('已删除');
+            await load();
+          } catch (err) {
+            btn.disabled = false;
+            toast(typeof err === 'string' ? err : (err && err.message) || '删除失败', 6000);
+          }
+        };
+      });
+    } catch (err) {
+      summary.textContent = '读取失败';
+      list.innerHTML = `<div class="muted">${esc(typeof err === 'string' ? err : (err && err.message) || '读取失败')}</div>`;
+    }
+  };
+
+  mask.querySelectorAll('[data-kind]').forEach((b) => {
+    b.onclick = () => { kind = b.dataset.kind; load(); };
+  });
+  load();
+}
+
 /* ---------------- 实例设置弹窗（语言 / 跳过开场） ---------------- */
 // 与 Minecraft 的 lang 代码一一对应，值直接写进 options.txt 的 lang 键。
 const GAME_LANGUAGES = [
@@ -527,6 +869,50 @@ async function openInstanceSettings() {
       toast('实例设置已保存，下次启动生效');
     } catch (_) { /* 错误已提示 */ }
   };
+}
+
+function contentKindLabel(kind) {
+  return { mod: '模组', modpack: '整合包', shader: '光影', resourcepack: '资源包', world: '存档' }[kind] || '内容';
+}
+
+const RELEASE_CHANNELS = {
+  release: { label: '正式版', cls: 'release' },
+  beta: { label: '测试版', cls: 'beta' },
+  alpha: { label: '预览版', cls: 'alpha' },
+};
+
+function releaseBadge(type) {
+  const ch = RELEASE_CHANNELS[type];
+  if (!ch) return '';
+  return `<span class="badge-channel ${ch.cls}">${ch.label}</span>`;
+}
+
+function dependencySummary(v, kind) {
+  // 只有模组 / 整合包会声明前置；光影、资源包、存档不显示这一行。
+  if (kind !== 'mod' && kind !== 'modpack') return '';
+  const deps = Array.isArray(v.dependencies) ? v.dependencies : [];
+  const of = (k) => deps.filter((d) => d && d.kind === k);
+  const req = of('required');
+  const opt = of('optional');
+  const emb = of('embedded');
+  const inc = of('incompatible');
+  if (!req.length && !opt.length && !emb.length && !inc.length) {
+    return '<div class="dep-line dim">前置：无</div>';
+  }
+  const depName = (d) => {
+    const name = d.name || d.project_id || '未知';
+    if (!d.project_id) return esc(name);
+    return `<button type="button" class="dep-link" data-dep-project="${esc(d.project_id)}" data-dep-name="${esc(name)}" aria-label="查看 ${esc(name)} 的可用版本">${esc(name)}</button>`;
+  };
+  const names = (arr) => arr.slice(0, 4).map(depName).join('、') +
+    (arr.length > 4 ? ` 等 ${arr.length} 个` : '');
+  const all = deps.map((d) => `${({ required: '前置', optional: '可选', embedded: '内置', incompatible: '不兼容' })[d.kind] || d.kind}：${d.name || d.project_id || '未知'}`).join('；');
+  const bits = [];
+  if (req.length) bits.push(`前置：${names(req)}`);
+  if (opt.length) bits.push(`可选 ${opt.length}`);
+  if (emb.length) bits.push(`内置 ${emb.length}`);
+  if (inc.length) bits.push(`<span class="dep-incompatible">不兼容：${names(inc)}</span>`);
+  return `<div class="dep-line" title="${esc(all)}">${bits.join('<span class="dim"> · </span>')}</div>`;
 }
 
 function kindLabel(kind) {
@@ -999,29 +1385,73 @@ async function startMsLogin(mask, submit) {
   msPollTimer = setInterval(tick, interval);
 }
 
+function setLaunchProgress(pct, text, active = true) {
+  state.launchProgress = { active, pct: Math.max(0, Math.min(100, Math.round(pct))), text };
+  const box = document.getElementById('launch-progress');
+  const bar = document.getElementById('launch-progress-bar');
+  const pctEl = document.getElementById('launch-progress-pct');
+  const textEl = document.getElementById('launch-progress-text');
+  if (box) box.classList.toggle('hidden', !active);
+  if (bar) bar.style.width = `${state.launchProgress.pct}%`;
+  if (pctEl) pctEl.textContent = `${state.launchProgress.pct}%`;
+  if (textEl) textEl.textContent = text;
+}
+
 async function launchSelected() {
   if (!state.selectedInstance) { toast('请先选择要启动的实例'); return; }
+  // 用户双击、或按钮响应慢时连续点击，都会在这里被拦下；否则会拉起多个游戏进程。
+  if (state.launching) { toast('游戏正在启动，请稍候'); return; }
+  if (state.lastLaunchId === state.selectedInstance && Date.now() - state.lastLaunchAt < 4000) {
+    toast('该实例刚刚启动，请稍候再试');
+    return;
+  }
+  state.launching = true;
+  const launchBtn = $('#btn-launch');
+  if (launchBtn) { launchBtn.disabled = true; launchBtn.textContent = '正在启动…'; }
   const acc = state.accounts.find((a) => a.selected) || state.accounts[0];
-  const taskId = addTask('启动 ' + state.selectedInstance);
+  const versionId = state.selectedInstance;
+  const inst = state.localVersions.find((v) => v.id === versionId);
+  const taskId = addTask('启动 ' + (inst ? inst.name : versionId));
+  state.taskChannels.launch = taskId;
   state.activeTask = taskId;
-  updateTask(taskId, 10, '正在校验依赖…', 'running');
+  updateTask(taskId, 5, '正在校验依赖…', 'running');
+  setLaunchProgress(5, '正在校验依赖，缺失文件会自动下载…', true);
+  toast('开始启动游戏；缺失依赖会显示在任务进度中', 4200);
   try {
     await call('launch_version', {
-      versionId: state.selectedInstance,
+      versionId,
       accountId: acc ? acc.id : '',
       options: {},
     });
+    state.lastLaunchId = versionId;
+    state.lastLaunchAt = Date.now();
     updateTask(taskId, 100, '游戏进程已拉起', 'done');
+    delete state.taskChannels.launch;
+    // 进程已经拉起，但游戏窗口还要几秒才出现；进度条先停在 100%，
+    // 让用户确认“确实启动成功了”，稍后再收起。
+    setLaunchProgress(100, '游戏进程已拉起，正在等待游戏窗口…', true);
+    setTimeout(() => {
+      if (!state.launching) setLaunchProgress(100, '游戏已启动', false);
+    }, 4000);
     toast('游戏已启动');
   } catch (err) {
     const msg = typeof err === 'string' ? err : (err && err.message) || '启动失败';
     updateTask(taskId, 0, msg, 'failed');
+    delete state.taskChannels.launch;
+    setLaunchProgress(0, msg, true);
+    toast(msg, 8000);
   } finally {
     state.activeTask = null;
+    // 保留一小段冷却，覆盖“启动请求返回后用户立刻又点一次”的情况。
+    setTimeout(() => {
+      state.launching = false;
+      const btn = $('#btn-launch');
+      if (btn) { btn.disabled = false; btn.textContent = '▶ 启动游戏'; }
+    }, 1500);
   }
 }
 
-/* ---------------- 掏挖联机 ---------------- */
+/* ---------------- 联机 ---------------- */
 // 页面内轮询房间状态；离开页面或停止内核时必须清理。
 let lanPollTimer = null;
 
@@ -1239,7 +1669,7 @@ function renderLan(view) {
       <section class="lan-hero card">
         <div>
           <div class="lan-title-row">
-            <h2>掏挖联机</h2>
+            <h2>联机</h2>
             <span class="lan-badge">P2P · 不走中转服务器</span>
           </div>
           <div class="lan-sub">
@@ -1300,7 +1730,7 @@ function renderLan(view) {
       </div>
 
       <div class="lan-footnote">
-        <span>掏挖联机内核：Terracotta | 陶瓦联机 v0.4.2（AGPL-3.0，未修改的独立进程） · EasyTier。</span>
+        <span>联机内核：Terracotta | 陶瓦联机 v0.4.2（AGPL-3.0，未修改的独立进程） · EasyTier。</span>
         <button data-lan-action="project">项目与开源许可</button>
         <span>P2P 稳定性取决于双方 NAT / 网络环境；公共节点不中转游戏流量。</span>
       </div>
@@ -1376,13 +1806,13 @@ async function refreshLanState() {
     state.lan.snap = snap;
     state.lan.failures = 0;
     // 连接恢复后清掉“内核没响应”，但保留开房/加入失败等操作提示。
-    if (!state.lan.starting && state.lan.error.startsWith('掏挖联机内核没有响应')) {
+    if (!state.lan.starting && state.lan.error.startsWith('联机内核没有响应')) {
       state.lan.error = '';
     }
   } catch (err) {
     state.lan.failures += 1;
     if (state.lan.failures >= 3) {
-      state.lan.error = `掏挖联机内核没有响应：${lanErrText(err)}`;
+      state.lan.error = `联机内核没有响应：${lanErrText(err)}`;
     }
   } finally {
     state.lan.polling = false;
@@ -1613,7 +2043,11 @@ function renderEntryList(list) {
       : '<div class="cube"></div>';
     let action = '';
     if (state.dlCategory === 'game') {
-      action = `<button class="btn secondary" style="width:auto;" data-dl="${esc(e.id)}">下载</button>`;
+      // 已安装的原版或它的加载器实例都算这个游戏已下载，按钮直接显示“已安装”。
+      const installed = state.localVersions.some((v) => v.id === e.id || v.mc_version === e.id);
+      action = installed
+        ? '<span class="entry-tag installed">已安装</span>'
+        : `<button class="btn secondary" style="width:auto;" data-dl="${esc(e.id)}">下载</button>`;
     } else if (contentKind && e.project_id) {
       action = `<button class="btn secondary" style="width:auto;" data-content="${esc(e.project_id)}">下载</button>`;
     }
@@ -1648,7 +2082,7 @@ function renderEntryList(list) {
   });
 
   list.querySelectorAll('[data-dl]').forEach((btn) => {
-    btn.onclick = () => downloadVersion(btn.dataset.dl);
+    btn.onclick = () => downloadVersion(btn.dataset.dl, btn);
   });
 
   list.querySelectorAll('[data-content]').forEach((btn) => {
@@ -1659,30 +2093,32 @@ function renderEntryList(list) {
   });
 }
 
-// 选择版本并下载到当前选中的实例。模组/整合包会额外标注加载器是否匹配。
+// 选择版本并安装。模组/资源包安装到当前选中实例；整合包不要求先选实例，
+// 由后端解析 MC 版本与加载器并自动创建新实例（参考 HMCL 的整合包安装流程）。
 async function openContentVersions(entry, trigger) {
-  const instanceId = state.selectedInstance;
-  if (!instanceId) {
-    toast('请先在启动页选择一个实例，内容会安装到该实例');
-    return;
-  }
-  const inst = state.localVersions.find((v) => v.id === instanceId);
-  if (!inst) {
-    toast('找不到当前实例，请重新选择');
-    return;
-  }
   const kind = entry.kind || state.dlCategory;
+  const isModpack = kind === 'modpack';
   const source = state.dlSource;
+  let inst = null;
+  if (!isModpack) {
+    const instanceId = state.selectedInstance;
+    // 没选实例也允许打开：此时只能“下载到本地”，不会强行安装到某个实例。
+    if (instanceId) {
+      inst = state.localVersions.find((v) => v.id === instanceId) || null;
+    }
+  }
+
   trigger.disabled = true;
   trigger.textContent = '读取版本…';
   let versions = [];
   try {
+    // 整合包不按当前实例过滤：每个整合包版本自己声明 MC 版本和加载器。
     versions = await call('content_versions', {
       projectId: entry.project_id,
       source,
       kind,
-      mcVersion: inst.mc_version || '',
-      loader: inst.loader || '',
+      mcVersion: isModpack || !inst ? '' : (inst.mc_version || ''),
+      loader: isModpack || !inst ? '' : (inst.loader || ''),
     });
   } catch (err) {
     trigger.disabled = false;
@@ -1699,40 +2135,60 @@ async function openContentVersions(entry, trigger) {
     return;
   }
   const compatible = versions.filter((v) => v.compatible).length;
-  const versionRows = versions.slice(0, 60).map((v) => {
+  // 整合包版本不截断，避免热门整合包较早的 MC 版本（如 1.20.1）被隐藏。
+  const visibleVersions = isModpack ? versions.slice(0, 200) : versions.slice(0, 60);
+  const versionRows = visibleVersions.map((v) => {
     const date = (v.date || '').slice(0, 10);
     const details = [v.mc_version, v.loader].filter(Boolean).map(esc).join(' · ');
+    const badge = isModpack
+      ? '<span class="badge-ext">自动安装</span>'
+      : !inst
+        ? '<span class="badge-ext">可下载到本地</span>'
+        : (v.compatible ? '<span class="badge-ext">匹配当前实例</span>' : '<span class="dim">可能不兼容</span>');
+    const installBtn = inst || isModpack
+      ? `<button class="btn ${isModpack || v.compatible ? '' : 'secondary'} btn-sm" data-dl-version="${esc(v.version_id)}">${isModpack ? '安装整合包' : '安装到实例'}</button>`
+      : '';
     return `
       <div class="mgr-row" style="align-items:flex-start;">
         <div class="mgr-info" style="min-width:0;">
-          <div class="instance-name" style="font-size:13px;">${esc(v.name || v.file_name)}</div>
+          <div class="instance-name" style="font-size:13px;">${esc(v.name || v.file_name)} ${releaseBadge(v.release_type)}</div>
           <div class="muted">${details || '版本信息未标注'}${date ? ` · ${esc(date)}` : ''}</div>
+          ${dependencySummary(v, kind)}
           <div class="dim path-line" title="${esc(v.file_name)}">${esc(v.file_name)}</div>
         </div>
         <div class="mgr-actions">
-          ${v.compatible ? '<span class="badge-ext">匹配当前实例</span>' : '<span class="dim">可能不兼容</span>'}
-          <button class="btn ${v.compatible ? '' : 'secondary'} btn-sm" data-dl-version="${esc(v.version_id)}">下载</button>
+          ${badge}
+          <button class="btn secondary btn-sm" data-dl-local="${esc(v.version_id)}">下载到本地</button>
+          ${installBtn}
         </div>
       </div>`;
   }).join('');
 
+  const targetText = isModpack
+    ? '目标：安装时自动创建新实例；也可以只把整合包文件下载到本地'
+    : inst
+      ? `目标实例：<b>${esc(inst.name)}</b>（MC ${esc(inst.mc_version)} · ${esc(inst.loader)}${inst.loader_version ? ' ' + esc(inst.loader_version) : ''}）；也可以只下载到本地`
+      : '未选择实例：将下载到本地目录，不会安装到任何实例';
   const mask = document.createElement('div');
   mask.id = 'modal-mask';
   mask.className = 'modal-mask';
   mask.innerHTML = `
     <div class="modal-card" style="width:min(760px,94vw);max-height:86vh;overflow:auto;">
-      <div class="modal-title">下载 ${esc(entry.title || entry.project_id)}</div>
+      <div class="modal-title">${isModpack ? '安装' : '下载'} ${esc(entry.title || entry.project_id)}</div>
       <div class="modal-body">
         <div class="dim" style="margin-bottom:8px;">
-          目标实例：<b>${esc(inst.name)}</b>（MC ${esc(inst.mc_version)} · ${esc(inst.loader)}${inst.loader_version ? ' ' + esc(inst.loader_version) : ''}）
-          · 来源：${source === 'curseforge' ? 'CurseForge' : 'Modrinth'}
+          ${targetText} · 来源：${source === 'curseforge' ? 'CurseForge' : 'Modrinth'}
         </div>
-        ${compatible
-          ? `<div class="dim" style="margin-bottom:8px;">有 ${compatible} 个版本与当前实例匹配，已排在前面。</div>`
-          : `<div class="dim" style="margin-bottom:8px;color:#f0a35e;">没有与当前实例完全匹配的版本；仍可手动选择，但游戏可能无法加载。</div>`}
-        ${kind === 'modpack' ? '<div class="dim" style="margin-bottom:8px;">整合包会下载到实例的 modpacks 目录，不会自动解压安装。</div>' : ''}
-        ${kind === 'world' ? '<div class="dim" style="margin-bottom:8px;">世界压缩包会解压到目标实例的 saves 目录，可直接在游戏里打开。</div>' : ''}
-        ${kind === 'mod' && inst.loader === 'Vanilla' ? '<div class="dim" style="margin-bottom:8px;color:#f0a35e;">当前是 Vanilla 实例，没有安装模组加载器；模组放进 mods 也不会生效。</div>' : ''}
+        ${isModpack
+          ? '<div class="dim" style="margin-bottom:8px;">启动器会读取整合包的 MC 版本与加载器，自动下载对应原版、安装加载器、下载全部模组和覆盖配置，完成后直接生成可启动的新实例；也可以只下载整合包文件。</div>'
+          : !inst
+            ? '<div class="dim" style="margin-bottom:8px;">未选择实例：可把文件直接下载到本地，之后手动放进对应的 mods / shaderpacks / resourcepacks / saves 目录。</div>'
+            : (compatible
+              ? `<div class="dim" style="margin-bottom:8px;">有 ${compatible} 个版本与当前实例匹配，已排在前面。</div>`
+              : '<div class="dim" style="margin-bottom:8px;color:#f0a35e;">没有与当前实例完全匹配的版本；仍可手动选择，但游戏可能无法加载。</div>')}
+        ${kind === 'world' ? '<div class="dim" style="margin-bottom:8px;">安装到实例时会解压到 saves；“下载到本地”保留原始压缩包。</div>' : ''}
+        ${kind === 'mod' && inst && inst.loader === 'Vanilla' ? '<div class="dim" style="margin-bottom:8px;color:#f0a35e;">当前是 Vanilla 实例，没有安装模组加载器；模组放进 mods 也不会生效。</div>' : ''}
+        <div class="dim" style="margin-bottom:8px;">“下载到本地”目录：<span class="path-line" title="${esc(state.contentDownloadDir || '系统下载目录/MC Weather Launcher')}">${esc(state.contentDownloadDir || '系统下载目录/MC Weather Launcher')}</span></div>
         <div class="mgr-list">${versionRows}</div>
       </div>
       <div class="modal-actions"><button class="btn secondary" id="content-close">关闭</button></div>
@@ -1741,58 +2197,172 @@ async function openContentVersions(entry, trigger) {
   const close = () => closeModal();
   mask.querySelector('#content-close').onclick = close;
   mask.addEventListener('click', (e) => { if (e.target === mask) close(); });
+  // 前置 / 可选依赖可点击，直接查看该依赖自己的版本列表（对齐 HMCL 依赖项的点击交互）。
+  // 用事件委托，避免版本行重建后按钮丢失监听。
+  mask.addEventListener('click', (e) => {
+    const dep = e.target.closest && e.target.closest('[data-dep-project]');
+    if (!dep) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const fakeTrigger = document.createElement('button');
+    mask.remove();
+    openContentVersions({
+      project_id: dep.dataset.depProject,
+      title: dep.dataset.depName || '前置模组',
+      kind: 'mod',
+    }, fakeTrigger);
+  });
+
+  mask.querySelectorAll('[data-dl-local]').forEach((btn) => {
+    btn.onclick = async () => {
+      if (state.taskChannels.content) {
+        toast('已有内容正在下载，请等它完成');
+        return;
+      }
+      if (isModpack && state.taskChannels.modpack) {
+        toast('已有整合包正在安装，请等它完成');
+        return;
+      }
+      const versionId = btn.dataset.dlLocal;
+      const kindText = contentKindLabel(kind);
+      btn.disabled = true;
+      btn.textContent = '下载中…';
+      const taskId = startTask(`下载${kindText}到本地 ${entry.title || entry.project_id}`, 'content', '正在解析下载地址…');
+      close();
+      try {
+        const path = await call('download_content_export', {
+          projectId: entry.project_id,
+          versionId,
+          kind,
+          source,
+        });
+        const name = String(path).split(/[\\/]/).pop();
+        updateTask(taskId, 100, `已保存到本地：${path}`, 'done');
+        delete state.taskChannels.content;
+        if (state.activeTask === taskId) state.activeTask = null;
+        toast(`${kindText}已保存到本地：${name}`, 6000);
+      } catch (err) {
+        const msg = typeof err === 'string' ? err : (err && err.message) || '下载失败';
+        updateTask(taskId, 0, msg, 'failed');
+        delete state.taskChannels.content;
+        if (state.activeTask === taskId) state.activeTask = null;
+        toast(msg, 8000);
+      }
+    };
+  });
 
   mask.querySelectorAll('[data-dl-version]').forEach((btn) => {
     btn.onclick = async () => {
       const versionId = btn.dataset.dlVersion;
+      if (isModpack && state.taskChannels.modpack) {
+        toast('已有整合包正在安装，请等它完成');
+        return;
+      }
+      if (!isModpack && state.taskChannels.content) {
+        toast('已有内容正在下载，请等它完成');
+        return;
+      }
       btn.disabled = true;
-      btn.textContent = '下载中…';
+      btn.textContent = isModpack ? '安装中…' : '下载中…';
+      if (isModpack) {
+        const taskId = startTask(`安装整合包 ${entry.title || entry.project_id}`, 'modpack', '正在下载并解析整合包…');
+        close();
+        try {
+          const local = await call('install_modpack', {
+            projectId: entry.project_id,
+            versionId,
+            source,
+          });
+          state.localVersions = await call('list_local_versions');
+          state.selectedInstance = local.id;
+          updateTask(taskId, 100, '整合包安装完成，已加入启动页实例列表', 'done');
+          delete state.taskChannels.modpack;
+          if (state.activeTask === taskId) state.activeTask = null;
+          toast(`整合包已安装：${local.name}（可到启动页选择）`, 5000);
+        } catch (err) {
+          const msg = typeof err === 'string' ? err : (err && err.message) || '安装失败';
+          updateTask(taskId, 0, msg, 'failed');
+          delete state.taskChannels.modpack;
+          if (state.activeTask === taskId) state.activeTask = null;
+          toast(msg, 8000);
+        }
+        return;
+      }
+      const kindText = contentKindLabel(kind);
+      const taskId = startTask(`下载${kindText} ${entry.title || entry.project_id}`, 'content', `正在解析 ${kindText} 文件…`);
+      close();
       try {
         const path = await call('download_content', {
           projectId: entry.project_id,
           versionId,
           kind,
           source,
-          instanceId,
+          instanceId: inst.id,
         });
         const name = String(path).split(/[\\/]/).pop();
-        toast(`已下载：${name}`);
-        close();
+        updateTask(taskId, 100, `已安装到实例：${name}`, 'done');
+        delete state.taskChannels.content;
+        if (state.activeTask === taskId) state.activeTask = null;
+        toast(`${kindText}下载完成：${name}`, 5000);
       } catch (err) {
-        btn.disabled = false;
-        btn.textContent = '下载';
         const msg = typeof err === 'string' ? err : (err && err.message) || '下载失败';
-        toast(msg, 6000);
+        updateTask(taskId, 0, msg, 'failed');
+        delete state.taskChannels.content;
+        toast(msg, 8000);
       }
     };
   });
 }
 
-async function downloadVersion(versionId) {
-  const taskId = addTask('下载 ' + versionId);
-  state.activeTask = taskId;
-  updateTask(taskId, 5, '正在拉取版本信息…', 'running');
+async function downloadVersion(versionId, trigger = null) {
+  if (state.taskChannels.game) {
+    toast('已有游戏版本正在下载，请等它完成');
+    return;
+  }
+  if (trigger) { trigger.disabled = true; trigger.textContent = '下载中…'; }
+  const taskId = startTask(`下载游戏 ${versionId}`, 'game', '正在拉取版本清单…');
   try {
     const local = await call('download_version', { versionId });
     state.localVersions = await call('list_local_versions');
     state.selectedInstance = local.id;
-    updateTask(taskId, 100, '下载完成', 'done');
-    toast(`版本 ${versionId} 下载完成`);
+    updateTask(taskId, 100, '游戏及依赖下载完成，可直接启动', 'done');
+    delete state.taskChannels.game;
+    if (state.activeTask === taskId) state.activeTask = null;
+    // 留在下载页，只把当前条目的按钮改成“已安装”，和 HMCL 一样不打断浏览。
+    const btn = document.querySelector(`[data-dl="${CSS.escape(versionId)}"]`);
+    if (btn) { btn.textContent = '已安装'; btn.disabled = true; }
+    else if (trigger) { trigger.textContent = '已安装'; trigger.disabled = true; }
+    toast(`版本 ${versionId} 下载完成，可到启动页选择`);
   } catch (err) {
     const msg = typeof err === 'string' ? err : (err && err.message) || '下载失败';
     updateTask(taskId, 0, msg, 'failed');
-  } finally {
-    state.activeTask = null;
+    delete state.taskChannels.game;
+    if (state.activeTask === taskId) state.activeTask = null;
+    if (trigger) { trigger.disabled = false; trigger.textContent = '下载'; }
+    toast(msg, 8000);
   }
 }
 
-/* 加载器面板 */
+/* 加载器面板：MC 版本从清单下拉选择，不再手填；选好后自动列出该版本可用的加载器。 */
 async function renderLoaderPanel(list) {
+  let manifest = [];
+  try {
+    manifest = await call('get_manifest');
+  } catch (_) { /* 离线时仍可用当前实例的 MC 版本 */ }
+  const releaseVersions = manifest.filter((v) => v.version_type === 'release').map((v) => v.id);
+  const allVersions = manifest.map((v) => v.id);
+  const current = state.localVersions.find((v) => v.id === state.selectedInstance);
+  const preferred = state.loader.mcVersion || (current && current.mc_version) || releaseVersions[0] || allVersions[0] || '';
+  const options = (allVersions.length ? allVersions : [preferred]).filter(Boolean).map((id) =>
+    `<option value="${esc(id)}" ${id === preferred ? 'selected' : ''}>${esc(id)}${releaseVersions.includes(id) ? '' : '（快照）'}</option>`
+  ).join('');
+
   list.innerHTML = `
     <div class="form-grid">
       <div class="field">
-        <label>MC 版本</label>
-        <input type="text" id="loader-mc" placeholder="例如 1.20.1" value="${state.loader.mcVersion}" />
+        <label>游戏版本（加载器会安装到这个版本，不会重复下载完整原版）</label>
+        <select id="loader-mc">${options || '<option value="">暂无可用版本</option>'}</select>
+        <div class="dim">从官方版本清单选择；首次启动时再补齐资源与依赖，安装加载器本身只下载必要文件。</div>
       </div>
       <div class="row">
         <select id="loader-type">
@@ -1802,47 +2372,80 @@ async function renderLoaderPanel(list) {
           <option value="neoforge">NeoForge</option>
           <option value="liteloader">LiteLoader</option>
         </select>
-        <button class="btn secondary" id="loader-list-btn" style="width:auto;">拉取版本</button>
+        <button class="btn secondary" id="loader-list-btn" style="width:auto;">刷新版本</button>
       </div>
       <div class="entry-list" id="loader-versions"></div>
     </div>`;
 
-  $('#loader-list-btn').onclick = async () => {
-    const mc = $('#loader-mc').value.trim();
+  const refreshVersions = async () => {
+    const mc = $('#loader-mc').value;
     const type = $('#loader-type').value;
-    if (!mc) { toast('请填写 MC 版本'); return; }
+    if (!mc) { toast('请选择游戏版本'); return; }
     state.loader.mcVersion = mc;
     const vlist = $('#loader-versions');
-    vlist.innerHTML = `<div class="loading-text">正在拉取…</div><div class="loading-bar"></div>`;
+    vlist.innerHTML = `<div class="loading-text">正在拉取 ${esc(type)} 版本…</div><div class="loading-bar"></div>`;
     try {
       state.loader.versions = await call('list_loader', { loader: type, mcVersion: mc });
-      vlist.innerHTML = state.loader.versions.map((v) => `
+      vlist.innerHTML = state.loader.versions.map((v) => {
+        const installed = state.localVersions.some((x) =>
+          x.mc_version === mc
+          && String(x.loader || '').toLowerCase() === type
+          && String(x.loader_version || '') === String(v.version)
+        );
+        return `
         <div class="entry">
           <div class="entry-main">
             <div class="entry-title">${esc(v.version)}</div>
             <div class="entry-sub">${esc(v.mc_version)}${v.stable ? ' · 稳定' : ''}</div>
           </div>
-          <button class="btn secondary" style="width:auto;" data-loader="${esc(v.version)}">安装</button>
-        </div>`).join('') || '<div class="muted">无可用版本</div>';
+          ${installed
+            ? '<span class="entry-tag installed">已安装</span>'
+            : `<button class="btn secondary" style="width:auto;" data-loader="${esc(v.version)}">安装</button>`}
+        </div>`;
+      }).join('') || '<div class="muted">该游戏版本没有可用的加载器版本。</div>';
       vlist.querySelectorAll('[data-loader]').forEach((b) => {
-        b.onclick = () => installLoader(type, mc, b.dataset.loader);
+        b.onclick = () => installLoader(type, mc, b.dataset.loader, b);
       });
-    } catch (_) {
-      vlist.innerHTML = `<div class="muted">拉取失败</div>`;
+    } catch (err) {
+      const msg = typeof err === 'string' ? err : (err && err.message) || '拉取失败';
+      vlist.innerHTML = `<div class="muted">${esc(msg)}</div>`;
     }
   };
+  $('#loader-list-btn').onclick = refreshVersions;
+  $('#loader-type').onchange = refreshVersions;
+  $('#loader-mc').onchange = refreshVersions;
+  refreshVersions();
 }
 
-async function installLoader(type, mc, loaderVersion) {
-  const taskId = addTask(`安装 ${type} ${loaderVersion}`);
-  updateTask(taskId, 20, '正在登记加载器实例…', 'running');
+async function installLoader(type, mc, loaderVersion, trigger) {
+  if (state.taskChannels.loader) {
+    toast('已有加载器正在安装，请等它完成');
+    return;
+  }
+  if (trigger) {
+    trigger.disabled = true;
+    trigger.textContent = '安装中…';
+  }
+  const taskId = startTask(`安装 ${type} ${loaderVersion}`, 'loader', '正在准备加载器安装…');
   try {
-    await call('install_loader', { loader: type, mcVersion: mc, loaderVersion });
+    const local = await call('install_loader', { loader: type, mcVersion: mc, loaderVersion });
     state.localVersions = await call('list_local_versions');
-    updateTask(taskId, 100, '安装完成', 'done');
-    toast('加载器安装完成');
-  } catch (_) {
-    updateTask(taskId, 0, '安装失败', 'failed');
+    state.selectedInstance = local.id;
+    updateTask(taskId, 100, '加载器安装完成，已加入启动页实例列表', 'done');
+    delete state.taskChannels.loader;
+    if (state.activeTask === taskId) state.activeTask = null;
+    if (trigger) { trigger.disabled = true; trigger.textContent = '已安装'; }
+    toast(`加载器安装完成：${local.name}（可到启动页选择）`, 5000);
+  } catch (err) {
+    const msg = typeof err === 'string' ? err : (err && err.message) || '安装失败';
+    updateTask(taskId, 0, msg, 'failed');
+    delete state.taskChannels.loader;
+    if (state.activeTask === taskId) state.activeTask = null;
+    toast(msg, 8000);
+    if (trigger) {
+      trigger.disabled = false;
+      trigger.textContent = '安装';
+    }
   }
 }
 
@@ -1854,6 +2457,13 @@ function renderSettings(view) {
   view.innerHTML = `
     <div class="card form-grid">
       <h3>启动器设置</h3>
+      <div class="field">
+        <label>启动器更新</label>
+        <div class="row" style="align-items:center;">
+          <div class="dim" style="flex:1;">当前版本 <b style="color:var(--text);">v${esc(state.launcherVersion || '—')}</b>。每次打开启动器会自动检查 GitHub Releases，有新版才提示；也可以在这里手动检查。</div>
+          <button class="btn secondary" id="cfg-check-update" style="width:auto;">检查更新</button>
+        </div>
+      </div>
       <div class="row">
         <div class="field" style="flex:1;">
           <label>单文件分片线程数（1–256）</label>
@@ -1878,6 +2488,14 @@ function renderSettings(view) {
         </div>
       </div>
       <div class="field">
+        <label>版本隔离</label>
+        <div class="dim">
+          <b style="color:#7fe0c3;">已开启（强制）</b>：每个游戏实例都有独立的游戏目录，
+          模组、资源包、光影、存档和配置互不影响。这是 HMCL“版本隔离”的默认行为，
+          本启动器固定开启，避免不同整合包互相串模组。外部实例仍原地读取对方目录。
+        </div>
+      </div>
+      <div class="field">
         <label>附加 JVM 参数</label>
         <textarea id="cfg-jvm" placeholder="-XX:+G1GC …">${esc(c.jvm_args || '')}</textarea>
       </div>
@@ -1889,11 +2507,19 @@ function renderSettings(view) {
           <option value="auto" ${c.weather === 'auto' ? 'selected' : ''}>自动（按现实天气）</option>
         </select>
         <div class="dim">
-          自动模式按公网 IP 定位，再用 Open-Meteo 取实时天气：雨、雪、雷、冰雹用雨天图，其余用晴天图；每 10 分钟更新一次，取不到时回落为晴天。
-          ${c.weather === 'auto' && lastAutoWeather.label
-            ? `<br>当前：${esc(lastAutoWeather.place ? lastAutoWeather.place + ' · ' : '')}${esc(lastAutoWeather.label)}（${lastAutoWeather.kind === 'rainy' ? '用雨天背景' : '用晴天背景'}）`
-            : ''}
+          自动模式优先使用设备定位，其次使用下面填写的城市，最后才用公网 IP 兜底；每分钟重新检测一次。
+          雨、雪、雷、冰雹用雨天图，其余用晴天图；取不到时保留上一次结果。
         </div>
+      </div>
+      <div class="field">
+        <label>天气定位城市（可选，留空则自动定位）</label>
+        <div class="row">
+          <input type="text" id="cfg-weather-city" placeholder="例如：永州" value="${esc(c.weather_city || '')}" style="flex:1;" />
+          <button class="btn secondary" id="cfg-weather-geo" style="width:auto;">使用当前位置</button>
+        </div>
+        <div class="dim" id="weather-now">${c.weather === 'auto' && lastAutoWeather.label
+          ? `当前：${esc(lastAutoWeather.place ? lastAutoWeather.place + ' · ' : '')}${esc(lastAutoWeather.label)}（${lastAutoWeather.kind === 'rainy' ? '用雨天背景' : '用晴天背景'}）`
+          : '当前天气：自动模式保存后显示'}</div>
       </div>
       <div class="field">
         <label>额外扫描的其他启动器游戏目录（每行一个）</label>
@@ -1901,6 +2527,17 @@ function renderSettings(view) {
         <div class="dim">
           填写包含 <code>versions</code> 文件夹的游戏根目录，也可以填 Prism / MultiMC 的单个实例目录。
           保存后到「实例管理」点「扫描其他启动器」即可接入；手动添加的目录会标为「自定义目录」。
+        </div>
+      </div>
+      <div class="field">
+        <label>外部资源下载目录（“下载到本地”保存位置）</label>
+        <div class="row">
+          <input type="text" id="cfg-content-dir" placeholder="${esc(state.contentDownloadDir || '留空使用系统下载目录/MC Weather Launcher')}" value="${esc(c.content_download_dir || '')}" style="flex:1;" />
+          <button class="btn secondary" id="cfg-open-content-dir" style="width:auto;">打开目录</button>
+        </div>
+        <div class="dim">
+          模组、光影、资源包、世界和整合包点“下载到本地”时保存到这里；留空用系统下载目录下的
+          <code>MC Weather Launcher</code>。支持 <code>~/Downloads/MC</code>。
         </div>
       </div>
       <div class="field">
@@ -1923,10 +2560,32 @@ function renderSettings(view) {
     el.textContent = `峰值连接数约 ${total} 个（${t} 个文件 × 每个 ${f} 片）。设得太高可能被下载源限速，建议合计不超过 64。`;
     el.style.color = total > 64 ? '#f0a35e' : '';
   };
+  $('#cfg-weather-geo').onclick = async () => {
+    const coords = await deviceCoords();
+    if (!coords) { toast('浏览器定位不可用，请填写城市名', 5000); return; }
+    try {
+      const w = await invoke('current_weather_at', { latitude: coords.latitude, longitude: coords.longitude });
+      lastAutoWeather = { kind: w.kind === 'rainy' ? 'rainy' : 'sunny', label: w.label || '', place: w.place || '当前位置', at: Date.now() };
+      await applyBackground();
+      toast(`当前位置天气：${lastAutoWeather.place} · ${lastAutoWeather.label}`, 5000);
+      render();
+    } catch (err) {
+      toast(typeof err === 'string' ? err : (err && err.message) || '天气读取失败', 6000);
+    }
+  };
   $('#cfg-file-threads').oninput = syncThreadTotal;
   $('#cfg-task-threads').oninput = syncThreadTotal;
   syncThreadTotal();
 
+  const checkBtn = $('#cfg-check-update');
+  if (checkBtn) checkBtn.onclick = () => checkLauncherUpdate(true, checkBtn);
+  $('#cfg-open-content-dir').onclick = async () => {
+    try {
+      await call('open_content_download_dir');
+    } catch (err) {
+      toast(typeof err === 'string' ? err : (err && err.message) || '打开目录失败', 6000);
+    }
+  };
   $('#cfg-save').onclick = async () => {
     const fileThreads = Number($('#cfg-file-threads').value);
     const taskThreads = Number($('#cfg-task-threads').value);
@@ -1949,11 +2608,16 @@ function renderSettings(view) {
       max_memory_mb: maxMem,
       jvm_args: $('#cfg-jvm').value,
       weather: $('#cfg-weather').value,
+      weather_city: $('#cfg-weather-city').value.trim(),
+      // 版本隔离固定开启，设置页不再提供关闭入口。
+      version_isolation: true,
       microsoft_client_id: $('#cfg-msid').value.trim(),
       extra_game_dirs: extraDirs,
+      content_download_dir: $('#cfg-content-dir').value.trim(),
     };
     await call('save_config', { config: next });
     state.config = await call('get_config');
+    state.contentDownloadDir = await call('content_download_dir').catch(() => '');
     await applyBackground();
     if (next.weather === 'auto' && lastAutoWeather.label) {
       toast(`已启用自动天气：${lastAutoWeather.place ? lastAutoWeather.place + ' · ' : ''}${lastAutoWeather.label}`);
@@ -1985,6 +2649,7 @@ async function renderJava(view) {
 
   const refresh = async () => {
     const list = $('#java-list');
+    if (!list) return; // 下载任务开始后已切到后台任务页，Java 页 DOM 不在，避免空引用。
     try {
       const entries = await call('detect_java');
       list.innerHTML = entries.map((j) => `
@@ -1998,9 +2663,23 @@ async function renderJava(view) {
   };
   $('#java-detect').onclick = refresh;
   const dl = (major) => async () => {
-    const taskId = addTask(`下载 JRE ${major}`);
-    try { await call('download_jre', { major }); updateTask(taskId, 100, '完成', 'done'); }
-    catch (_) { updateTask(taskId, 0, '失败', 'failed'); }
+    if (state.taskChannels.java) { toast('已有 Java 正在下载，请等它完成'); return; }
+    const taskId = startTask(`下载 JRE ${major}`, 'java', `正在后台下载 Java ${major} 运行时…`);
+    updateTask(taskId, 8, `正在下载 Java ${major}（大文件，耗时取决于网络）`, 'running');
+    try {
+      await call('download_jre', { major });
+      updateTask(taskId, 100, `Java ${major} 下载并解压完成`, 'done');
+      delete state.taskChannels.java;
+      if (state.activeTask === taskId) state.activeTask = null;
+      toast(`Java ${major} 下载完成`, 5000);
+      await refresh();
+    } catch (err) {
+      const msg = typeof err === 'string' ? err : (err && err.message) || '下载失败';
+      updateTask(taskId, 0, msg, 'failed');
+      delete state.taskChannels.java;
+      if (state.activeTask === taskId) state.activeTask = null;
+      toast(msg, 8000);
+    }
   };
   $('#java-dl-8').onclick = dl(8);
   $('#java-dl-17').onclick = dl(17);
@@ -2028,13 +2707,22 @@ function renderAi(view) {
       </div>
       <button class="btn" id="ai-save" style="width:auto;">保存配置</button>
       <div class="field">
-        <label>对话助手</label>
+        <label>启动器 AI 助手</label>
+        <div class="dim" style="margin-bottom:6px;">可以直接让 AI 操作启动器，例如：下载模组 钠 / 安装 Fabric / 启动游戏 / 管理实例内容 / 下载游戏 1.20.1。</div>
+        <div class="row" style="flex-wrap:wrap;margin-bottom:8px;">
+          <button class="btn secondary btn-sm" data-ai-quick="启动游戏">启动游戏</button>
+          <button class="btn secondary btn-sm" data-ai-quick="安装 Fabric">安装 Fabric</button>
+          <button class="btn secondary btn-sm" data-ai-quick="下载模组 钠">下载模组 钠</button>
+          <button class="btn secondary btn-sm" data-ai-quick="管理实例内容">管理实例内容</button>
+          <button class="btn secondary btn-sm" data-ai-quick="列出实例">列出实例</button>
+        </div>
         <textarea id="ai-input" placeholder="输入消息…"></textarea>
       </div>
       <div class="row">
         <button class="btn" id="ai-send" style="width:auto;">发送</button>
       </div>
-      <div class="entry-list" id="ai-log"></div>
+      <div class="entry-list" id="ai-log">${state.aiLog.map((m) => `
+        <div class="entry"><div class="entry-main"><div class="entry-title">${m.role === 'me' ? '我' : 'AI'}</div><div class="entry-sub">${esc(m.text)}</div></div></div>`).join('')}</div>
     </div>`;
 
   $('#ai-save').onclick = async () => {
@@ -2049,26 +2737,189 @@ function renderAi(view) {
     toast('AI 配置已保存');
   };
   $('#ai-send').onclick = sendAi;
+  view.querySelectorAll('[data-ai-quick]').forEach((b) => {
+    b.onclick = () => { $('#ai-input').value = b.dataset.aiQuick; sendAi(); };
+  });
+}
+
+function aiPush(role, text) {
+  state.aiLog.push({ role, text });
+  if (state.aiLog.length > 60) state.aiLog.splice(0, state.aiLog.length - 60);
+  const log = $('#ai-log');
+  if (log) {
+    log.innerHTML += `<div class="entry"><div class="entry-main"><div class="entry-title">${role === 'me' ? '我' : 'AI'}</div><div class="entry-sub">${esc(text)}</div></div></div>`;
+    log.scrollTop = log.scrollHeight;
+  }
+}
+
+function selectedInstance() {
+  return state.localVersions.find((v) => v.id === state.selectedInstance) || null;
+}
+
+// AI 的本地启动器操作：不依赖外部大模型也能执行下载 / 安装 / 启动。
+// 返回字符串表示已处理；返回 null 表示交给普通 AI 对话。
+async function runLauncherCommand(raw) {
+  const text = raw.trim();
+  const lower = text.toLowerCase();
+
+  if (/^(启动|启动游戏|开始游戏|打开游戏)$/.test(text) || lower === 'launch') {
+    if (!state.selectedInstance) return '请先在启动页选择一个实例，再让我启动。';
+    launchSelected();
+    return '已开始启动游戏，启动进度会显示在启动页和后台任务里。';
+  }
+  if (/(列出|查看).*(实例|版本)|实例列表/.test(text)) {
+    if (!state.localVersions.length) return '本启动器还没有实例，可以先让我下载游戏或安装加载器。';
+    return '本机实例：\n' + state.localVersions.map((v) => `· ${v.name}（MC ${v.mc_version} · ${v.loader}${v.loader_version ? ' ' + v.loader_version : ''}）`).join('\n');
+  }
+  if (/(管理|打开).*(实例内容|模组管理|内容管理)/.test(text)) {
+    if (!state.selectedInstance) return '请先选择一个实例。';
+    openContentManager(state.selectedInstance);
+    return '已打开当前实例的内容管理。';
+  }
+  if (/(打开|进入).*(实例管理)/.test(text)) {
+    openInstanceManager();
+    return '已打开实例管理。';
+  }
+  if (/(打开|进入).*(设置|启动器设置)/.test(text)) {
+    switchView('settings');
+    return '已打开启动器设置。';
+  }
+  if (/(打开|进入).*(后台任务|任务列表)/.test(text)) {
+    switchView('tasks');
+    return '已打开后台任务列表。';
+  }
+
+  // 下载 / 安装内容：下载模组 钠；安装光影 Complementary；下载模组 钠到本地。
+  const contentMatch = text.match(/(?:下载|安装|添加)\s*(模组|资源包|光影|存档|整合包)\s*[：:]?\s*(.+)?/);
+  if (contentMatch) {
+    const kindMap = { 模组: 'mod', 资源包: 'resourcepack', 光影: 'shader', 存档: 'world', 整合包: 'modpack' };
+    const kind = kindMap[contentMatch[1]];
+    const rawQuery = (contentMatch[2] || '').trim();
+    const toLocal = /(?:到|至|存到|保存到)\s*本地/.test(rawQuery) || /(?:到|至|存到|保存到)\s*本地/.test(text);
+    const query = rawQuery.replace(/(?:到|至|存到|保存到)\s*本地(?:目录)?[。！!]?$/,'').trim();
+    if (!query) return `请告诉我要下载的${contentMatch[1]}名称，例如：下载模组 钠${toLocal ? ' 到本地' : ''}。`;
+    const inst = selectedInstance();
+    if (!inst && !toLocal) return '请先在启动页选择一个实例；如果要直接存到本地，请说“下载模组 名称 到本地”。';
+    let targetMc = inst ? inst.mc_version : '';
+    if (!targetMc) {
+      try {
+        const manifest = await call('get_manifest');
+        targetMc = (manifest.find((v) => v.version_type === 'release') || manifest[0] || {}).id || '';
+      } catch (_) { /* 查不到就按无版本限制继续 */ }
+    }
+    // Modrinth 的标题以英文为主，中文俗称直接搜会命中“汉化模组”之类的项目。
+    // 这里只做少量确定的别名映射，其余关键词仍按用户原文搜索。
+    const modAliases = { '钠': 'sodium', '锂': 'lithium', '碘': 'iodine', '钠离子': 'sodium' };
+    const searchQuery = kind === 'mod' ? (modAliases[query.toLowerCase()] || query) : query;
+    try {
+      const entries = await call('search_content', {
+        kind, query: searchQuery, loader: (kind === 'mod' && inst && inst.loader !== 'Vanilla') ? inst.loader : '', source: 'modrinth',
+      });
+      const entry = entries[0];
+      if (!entry) return `没有搜到「${query}」相关的${contentMatch[1]}。`;
+      const versions = await call('content_versions', {
+        projectId: entry.project_id, source: 'modrinth', kind,
+        mcVersion: targetMc, loader: inst ? (inst.loader || '') : '',
+      });
+      const ver = versions.find((v) => v.compatible) || versions[0];
+      if (!ver) return `「${entry.title || query}」没有可下载的版本。`;
+      if (state.taskChannels.content) return '已有内容正在下载，请等它完成再继续。';
+      const title = entry.title || query;
+      const verb = toLocal ? '下载到本地' : '下载';
+      const taskTitle = toLocal ? `下载${contentMatch[1]}到本地 ${title}` : `下载${contentMatch[1]} ${title}`;
+      const taskId = startTask(taskTitle, 'content', '正在解析下载地址…');
+      const params = { projectId: entry.project_id, versionId: ver.version_id, kind, source: 'modrinth' };
+      const request = toLocal
+        ? call('download_content_export', params)
+        : call('download_content', { ...params, instanceId: inst.id });
+      request.then((result) => {
+        const detail = toLocal ? `已保存到本地：${result}` : `已安装到 ${inst.name}`;
+        updateTask(taskId, 100, detail, 'done');
+        delete state.taskChannels.content;
+        toast(toLocal ? `${contentMatch[1]}已保存到本地` : `${contentMatch[1]}已下载：${title}`, 5000);
+      }).catch((err) => {
+        const msg = typeof err === 'string' ? err : (err && err.message) || '下载失败';
+        updateTask(taskId, 0, msg, 'failed');
+        delete state.taskChannels.content;
+        toast(msg, 8000);
+      });
+      return `已开始${verb}「${title}」的 ${ver.file_name || '文件'}，进度在后台任务列表。`;
+    } catch (err) {
+      return typeof err === 'string' ? err : (err && err.message) || '搜索失败';
+    }
+  }
+
+  // 安装加载器：安装 Fabric / 安装 Forge 47.2.19。
+  const loaderMatch = text.match(/(?:安装|下载)\s*(fabric|quilt|forge|neoforge|liteloader)(?:\s*([0-9][\w.+-]*))?/i);
+  if (loaderMatch) {
+    const type = loaderMatch[1].toLowerCase();
+    const explicitVersion = loaderMatch[2] || '';
+    const inst = selectedInstance();
+    let mc = inst ? inst.mc_version : '';
+    if (!mc) {
+      try {
+        const manifest = await call('get_manifest');
+        mc = (manifest.find((v) => v.version_type === 'release') || manifest[0] || {}).id || '';
+      } catch (_) { /* 下面统一提示 */ }
+    }
+    if (!mc) return '没有可用的游戏版本，请先在下载页下载一个游戏版本。';
+    try {
+      let version = explicitVersion;
+      if (!version) {
+        const list = await call('list_loader', { loader: type, mcVersion: mc });
+        const first = list.find((v) => v.stable) || list[0];
+        if (!first) return `${type} 没有适用于 MC ${mc} 的版本。`;
+        version = first.version;
+      }
+      installLoader(type, mc, version, null);
+      return `已开始安装 ${type} ${version}（MC ${mc}）；只下载加载器必要文件，首次启动再补齐资源。`;
+    } catch (err) {
+      return typeof err === 'string' ? err : (err && err.message) || '加载器版本查询失败';
+    }
+  }
+
+  // 下载游戏版本：下载游戏 1.20.1。
+  const gameMatch = text.match(/(?:下载|安装|获取)\s*(?:游戏|原版|版本)\s*[：:]?\s*(1\.[0-9]+(?:\.[0-9]+)?)/);
+  if (gameMatch) {
+    downloadVersion(gameMatch[1]);
+    return `已开始下载 Minecraft ${gameMatch[1]}，进度在后台任务列表。`;
+  }
+
+  // 设置天气城市：天气城市设为永州。
+  const cityMatch = text.match(/(?:天气城市|定位城市|城市)\s*(?:设为|改成|设置为|是)?\s*([\u4e00-\u9fa5A-Za-z]{2,20})/);
+  if (cityMatch) {
+    const city = cityMatch[1];
+    await call('save_config', { config: { ...state.config, weather: 'auto', weather_city: city } });
+    state.config = await call('get_config');
+    await applyBackground();
+    return `已把天气定位城市设为「${city}」，背景天气会每分钟刷新。`;
+  }
+
+  return null;
 }
 
 async function sendAi() {
   const input = $('#ai-input');
-  const log = $('#ai-log');
   const msg = input.value.trim();
   if (!msg) return;
-  log.innerHTML += `<div class="entry"><div class="entry-main"><div class="entry-title">我</div><div class="entry-sub">${esc(msg)}</div></div></div>`;
+  aiPush('me', msg);
   input.value = '';
   const btn = $('#ai-send');
   if (btn) btn.disabled = true;
   try {
+    const localReply = await runLauncherCommand(msg);
+    if (localReply !== null) {
+      aiPush('ai', localReply);
+      toast('AI 已执行启动器操作', 4200);
+      return;
+    }
     const reply = await call('ai_chat', { message: msg });
-    log.innerHTML += `<div class="entry"><div class="entry-main"><div class="entry-title">AI</div><div class="entry-sub">${esc(reply)}</div></div></div>`;
+    aiPush('ai', reply);
   } catch (err) {
-    const text = err && err.message ? err.message : '回复失败';
-    log.innerHTML += `<div class="entry"><div class="entry-main"><div class="entry-title">AI</div><div class="entry-sub">${esc(text)}</div></div></div>`;
+    const text = typeof err === 'string' ? err : (err && err.message) || '回复失败';
+    aiPush('ai', text);
   } finally {
     if (btn) btn.disabled = false;
-    log.scrollTop = log.scrollHeight;
   }
 }
 
@@ -2077,21 +2928,156 @@ function renderTasks(view) {
   if (view) {
     view.innerHTML = `
       <div class="card">
-        <h3>后台任务列表</h3>
+        <div class="task-page-head">
+          <h3>下载 / 安装任务</h3>
+          <button class="btn secondary btn-sm" id="task-clear-done">清空已完成</button>
+        </div>
+        <div class="dim" style="margin-top:4px;">下载期间可以继续浏览其他页面，右下角任务栏会显示实时进度和速度。</div>
         <div class="task-list" id="task-list" style="margin-top:12px;"></div>
       </div>`;
+    const clear = document.getElementById('task-clear-done');
+    if (clear) {
+      clear.onclick = () => {
+        state.tasks = state.tasks.filter((t) => t.status === 'running');
+        // 清掉指向已删除任务的通道，避免后续进度更新到空 id。
+        for (const [channel, id] of Object.entries(state.taskChannels)) {
+          if (!state.tasks.some((t) => t.id === id)) delete state.taskChannels[channel];
+        }
+        renderTasks();
+        renderTaskDock();
+      };
+    }
   }
   const box = $('#task-list');
   if (!box) return;
-  box.innerHTML = state.tasks.map((t) => `
-    <div class="task">
+  box.innerHTML = state.tasks.map((t) => {
+    const elapsed = t.finishedAt ? t.finishedAt - t.createdAt : Date.now() - t.createdAt;
+    const status = t.status === 'done' ? '完成' : t.status === 'failed' ? '失败' : '进行中';
+    const byteLine = taskByteLine(t);
+    return `
+    <div class="task ${t.status}">
       <div class="task-head">
         <span>${esc(t.name)}</span>
-        <span>${t.status === 'done' ? '完成' : t.status === 'failed' ? '失败' : '进行中'} ${esc(t.progress)}%</span>
+        <span>${status} ${esc(t.progress)}%</span>
       </div>
       <div class="progress"><i style="width:${esc(t.progress)}%"></i></div>
       <div class="task-detail">${esc(t.detail)}</div>
-    </div>`).join('') || '<div class="muted">暂无后台任务</div>';
+      <div class="task-foot">
+        <span>${byteLine ? esc(byteLine) : ''}</span>
+        <span>${esc(formatDuration(elapsed))}</span>
+      </div>
+    </div>`;
+  }).join('') || '<div class="muted">暂无后台任务</div>';
+}
+
+/* ---------------- 启动器自更新 ---------------- */
+// 与 HMCL 的“启动时检查更新”一致：有新版才弹窗，没有新版不打扰用户。
+// 更新资产由后端按当前平台选择：AppImage / 裸二进制 / deb / setup.exe / dmg。
+async function checkLauncherUpdate(manual = false, trigger = null) {
+  if (state.updateChecking) return;
+  state.updateChecking = true;
+  if (trigger) {
+    trigger.disabled = true;
+    trigger.textContent = '检查中…';
+  }
+  try {
+    const info = await call('check_launcher_update');
+    if (info && info.current_version) state.launcherVersion = info.current_version;
+    if (info && info.has_update) {
+      showUpdateDialog(info);
+    } else if (manual) {
+      toast(`已是最新版本 v${(info && info.current_version) || state.launcherVersion || '—'}`);
+    }
+  } catch (err) {
+    // 启动检查静默失败：网络/限流不应影响正常使用。
+    if (manual) {
+      const msg = typeof err === 'string' ? err : (err && err.message) || '检查更新失败';
+      toast(msg, 7000);
+    }
+  } finally {
+    state.updateChecking = false;
+    if (trigger) {
+      trigger.disabled = false;
+      trigger.textContent = '检查更新';
+    }
+  }
+}
+
+function showUpdateDialog(info) {
+  const notes = String(info.notes || '').trim();
+  const notesHtml = notes
+    ? esc(notes).replace(/\r?\n/g, '<br>')
+    : '本次 Release 没有附带更新说明，可到 GitHub Release 页面查看。';
+  const assetSize = Number(info.asset_size) > 0 ? formatBytes(Number(info.asset_size)) : '';
+  const hasAsset = Boolean(info.asset_url);
+  const published = (info.published_at || '').slice(0, 10);
+  const assetLabel = ({
+    appimage: 'AppImage（自动替换并重启）',
+    binary: 'Linux 可执行文件（自动替换并重启）',
+    deb: 'deb 安装包（退出后调用系统安装）',
+    setup: 'Windows 安装程序（静默安装并重启）',
+    msi: 'Windows MSI（静默安装并重启）',
+    dmg: 'macOS dmg（打开后拖入应用）',
+  })[info.asset_kind] || '';
+  const mask = document.createElement('div');
+  mask.id = 'modal-mask';
+  mask.className = 'modal-mask';
+  mask.innerHTML = `
+    <div class="modal-card update-card" style="width:min(620px,94vw);">
+      <div class="modal-title">发现新版本 <span style="color:#7fe0c3;">v${esc(info.latest_version)}</span></div>
+      <div class="modal-body">
+        <div class="update-meta">
+          <span>当前版本：v${esc(info.current_version || state.launcherVersion || '—')}</span>
+          <span>最新版本：v${esc(info.latest_version)}</span>
+          ${published ? `<span>发布时间：${esc(published)}</span>` : ''}
+        </div>
+        ${assetSize ? `<div class="dim" style="margin-bottom:8px;">更新包：${esc(info.asset_name)} · ${esc(assetSize)}${assetLabel ? ` · ${esc(assetLabel)}` : ''}</div>` : ''}
+        <div class="update-notes-title">更新说明</div>
+        <div class="update-notes">${notesHtml}</div>
+        ${!hasAsset ? '<div class="dim" style="color:#f0a35e;margin-top:8px;">当前平台没有匹配到自动更新资产，将打开 GitHub Release 供你手动下载。</div>' : ''}
+      </div>
+      <div class="modal-actions">
+        <button class="btn secondary" id="update-later">稍后</button>
+        <button class="btn" id="update-now">${hasAsset ? '更新并重启' : '前往 GitHub 下载'}</button>
+      </div>
+    </div>`;
+  document.body.appendChild(mask);
+  const close = () => closeModal();
+  mask.querySelector('#update-later').onclick = close;
+  mask.addEventListener('click', (e) => { if (e.target === mask) close(); });
+  mask.querySelector('#update-now').onclick = async () => {
+    if (!hasAsset) {
+      close();
+      try {
+        await call('open_external_url', { url: info.release_url });
+      } catch (err) {
+        toast(typeof err === 'string' ? err : (err && err.message) || '打开 Release 页面失败', 6000);
+      }
+      return;
+    }
+    if (state.taskChannels.update) {
+      toast('正在下载启动器更新，请稍候');
+      return;
+    }
+    const taskId = startTask(`更新启动器 v${info.latest_version}`, 'update', '正在连接 GitHub…');
+    close();
+    try {
+      const path = await call('download_launcher_update', {
+        assetUrl: info.asset_url,
+        assetName: info.asset_name,
+        assetSize: Number(info.asset_size) || 0,
+      });
+      updateTask(taskId, 96, '更新包已下载，正在替换并重启…', 'running');
+      // 后端会启动一个等待当前进程退出的替换脚本，然后退出本进程。
+      await call('install_launcher_update', { path, assetKind: info.asset_kind });
+    } catch (err) {
+      const msg = typeof err === 'string' ? err : (err && err.message) || '更新失败';
+      updateTask(taskId, 0, msg, 'failed');
+      delete state.taskChannels.update;
+      if (state.activeTask === taskId) state.activeTask = null;
+      toast(msg, 8000);
+    }
+  };
 }
 
 /* ---------------- 初始化 ---------------- */
@@ -2103,26 +3089,72 @@ async function init() {
   // 后端依赖下载进度：驱动当前任务的进度条。
   const tauriEvent = (window.__TAURI__ && window.__TAURI__.event) || null;
   if (tauriEvent) {
-    tauriEvent.listen('provision-progress', (e) => {
+    const applyProgress = (channel, p, cap = 95) => {
+      const id = state.taskChannels[channel];
+      const total = Number(p.total) || 0;
+      const done = Number(p.done) || 0;
+      const explicit = Number(p.progress);
+      const pct = Number.isFinite(explicit) && explicit > 0
+        ? Math.min(cap, Math.max(1, Math.round(explicit)))
+        : total > 0 ? Math.min(cap, 6 + Math.round((done / total) * (cap - 6))) : 35;
+      const detail = p.detail ? ` · ${p.detail}` : '';
+      // 只有事件真的带字节字段时才更新，避免“解压/校验”阶段把已下载量清零。
+      const bytes = (p.bytes_done != null || p.bytes_total != null)
+        ? { done: p.bytes_done, total: p.bytes_total }
+        : null;
+      if (id) updateTask(
+        id, pct,
+        `${p.stage || '下载中'}${total ? ` ${done}/${total}` : ''}${detail}`,
+        'running',
+        bytes,
+      );
+      if (channel === 'launch') {
+        setLaunchProgress(pct, `${p.stage || '正在启动'}${detail}`, true);
+      }
+      return { pct, text: `${p.stage || '下载中'}${detail}` };
+    };
+    const onProvision = (e) => {
+      const channel = state.taskChannels.launch ? 'launch' : 'game';
+      const payload = { ...((e && e.payload) || {}) };
+      const total = Number(payload.total) || 0;
+      const done = Number(payload.done) || 0;
+      if (total > 0) {
+        payload.progress = provisionPercent(String(payload.stage || ''), done, total);
+      }
+      applyProgress(channel, payload, 95);
+    };
+    tauriEvent.listen('provision-progress', onProvision).catch(() => { /* 权限缺失时忽略，不影响主流程 */ });
+    tauriEvent.listen('modpack-progress', (e) => applyProgress('modpack', (e && e.payload) || {}, 95)).catch(() => {});
+    tauriEvent.listen('loader-progress', (e) => applyProgress('loader', (e && e.payload) || {}, 90)).catch(() => {});
+    tauriEvent.listen('content-progress', (e) => applyProgress('content', (e && e.payload) || {}, 92)).catch(() => {});
+    tauriEvent.listen('java-progress', (e) => applyProgress('java', (e && e.payload) || {}, 98)).catch(() => {});
+    tauriEvent.listen('update-progress', (e) => {
       const p = (e && e.payload) || {};
-      const id = state.activeTask;
-      if (!id) return;
-      const total = p.total || 0;
-      const done = p.done || 0;
-      const pct = total > 0 ? Math.min(95, 10 + Math.round((done / total) * 85)) : 50;
-      updateTask(id, pct, `${p.stage || '下载中'} ${done}/${total}`, 'running');
-    }).catch(() => { /* 权限缺失时忽略，不影响主流程 */ });
+      const total = Number(p.total) || 0;
+      const bytes = Number(p.bytes) || 0;
+      applyProgress('update', {
+        stage: p.message || '正在下载启动器更新…',
+        total,
+        done: bytes,
+        bytes_done: bytes,
+        bytes_total: total,
+      }, 93);
+    }).catch(() => {});
   }
 
   try {
     state.config = await call('get_config');
+    state.contentDownloadDir = await call('content_download_dir').catch(() => '');
+    state.launcherVersion = await call('launcher_version').catch(() => '');
     state.accounts = await call('list_accounts');
     state.localVersions = await call('list_local_versions');
   } catch (_) { /* 占位容错 */ }
   applyBackground();
-  // 每分钟检查时段变化，跨时段自动切换背景。
+  // 每分钟重新检测天气与时段，满足“背景每分钟刷新”的要求。
   setInterval(applyBackground, 60_000);
   render();
+  // 启动后延迟检查，先让主界面渲染出来；无新版时完全静默。
+  setTimeout(() => checkLauncherUpdate(false), 1200);
 }
 
 init();
