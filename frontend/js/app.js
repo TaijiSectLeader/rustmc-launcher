@@ -18,6 +18,17 @@ const state = {
   loading: false,
   loader: { mcVersion: '', versions: [], selected: '' },
   activeTask: null,
+  // 掏挖联机
+  lan: {
+    runtime: null,
+    snap: null,
+    busy: false,
+    starting: false,
+    polling: false,
+    failures: 0,
+    error: '',
+    lastRole: '',
+  },
 };
 
 /* ---------------- 账号头像 ---------------- */
@@ -154,6 +165,7 @@ function updateTask(id, progress, detail, status) {
 
 /* ---------------- 路由 ---------------- */
 function switchView(view) {
+  if (state.view === 'lan' && view !== 'lan') stopLanPolling();
   state.view = view;
   document.querySelectorAll('.nav-btn').forEach((b) => {
     b.classList.toggle('active', b.dataset.view === view);
@@ -166,6 +178,7 @@ function render() {
   switch (state.view) {
     case 'play': renderPlay(view); break;
     case 'download': renderDownload(view); break;
+    case 'lan': renderLan(view); break;
     case 'settings': renderSettings(view); break;
     case 'java': renderJava(view); break;
     case 'ai': renderAi(view); break;
@@ -1006,6 +1019,478 @@ async function launchSelected() {
   } finally {
     state.activeTask = null;
   }
+}
+
+/* ---------------- 掏挖联机 ---------------- */
+// 页面内轮询房间状态；离开页面或停止内核时必须清理。
+let lanPollTimer = null;
+
+function stopLanPolling() {
+  if (lanPollTimer) {
+    clearInterval(lanPollTimer);
+    lanPollTimer = null;
+  }
+  state.lan.polling = false;
+}
+
+function lanErrText(err) {
+  if (err == null) return '未知错误';
+  if (typeof err === 'string') return err;
+  return err.message || JSON.stringify(err);
+}
+
+function lanExceptionText(type) {
+  switch (Number(type)) {
+    case 0: return '无法连接房主：房间可能已关闭，或双方网络暂时不通。';
+    case 1: return '与房主的连接中断了。请确认房主还在游戏里，然后重试。';
+    case 2: return '房客端的联机内核崩溃了。返回大厅后重新加入即可。';
+    case 3: return '房主端的联机内核崩溃了。请让房主结束房间后重新创建。';
+    case 4: return '房主端的 Minecraft 服务器失联了：房主可能退出了存档。';
+    case 5: return '联机协议出现异常。请更新启动器或联机内核后重试。';
+    default: return '联机出现未知异常，请返回大厅后重试。';
+  }
+}
+
+function lanDifficultyText(difficulty) {
+  switch (String(difficulty || '').toUpperCase()) {
+    case 'EASIEST': return '网络环境极佳';
+    case 'SIMPLE': return '连接较容易';
+    case 'MEDIUM': return '需要 NAT 打洞';
+    case 'TOUGH': return '双方网络较严格，可能失败';
+    default: return '正在评估网络环境';
+  }
+}
+
+function lanProfilesHtml(profiles) {
+  if (!Array.isArray(profiles) || !profiles.length) return '';
+  const rows = profiles.map((p) => {
+    const kind = p.kind === 'HOST' ? '房主' : p.kind === 'LOCAL' ? '我' : '成员';
+    return `<div class="lan-member"><span class="lan-member-kind">${kind}</span><span>${esc(p.name || '匿名玩家')}</span></div>`;
+  }).join('');
+  return `<div class="lan-members"><div class="lan-members-title">房间成员 · ${profiles.length}</div>${rows}</div>`;
+}
+
+function lanResetButton(label = '返回大厅') {
+  return `<button class="btn secondary btn-sm" data-lan-action="reset">${esc(label)}</button>`;
+}
+
+function lanInactive(text) {
+  return `<div class="lan-inactive"><div class="dim">${esc(text)}</div>${lanResetButton()}</div>`;
+}
+
+function lanBusyAttr() {
+  return state.lan.busy || state.lan.starting ? 'disabled' : '';
+}
+
+function paintLan() {
+  if (state.view !== 'lan') return;
+  const coreEl = $('#lan-core-status');
+  if (!coreEl) return;
+
+  // 模板只在首次渲染时写 disabled；状态变化后必须重新同步，否则按钮会永久禁用。
+  for (const [action, disabled] of [
+    ['launch', !state.selectedInstance],
+    ['restart', state.lan.starting],
+    ['stop', state.lan.starting],
+  ]) {
+    const btn = document.querySelector(`[data-lan-action="${action}"]`);
+    if (btn) btn.disabled = disabled;
+  }
+
+  const rt = state.lan.runtime;
+  if (state.lan.starting) {
+    coreEl.innerHTML = `<span class="lan-dot busy"></span> 正在准备联机内核…
+      <div class="dim">首次使用约下载 10 MB，之后直接启动</div>`;
+  } else if (rt) {
+    coreEl.innerHTML = `<span class="lan-dot live"></span> 内核 ${esc(rt.version)} · EasyTier ${esc(rt.easytierVersion)}
+      <div class="dim">本地端口 ${esc(rt.port)} · 只监听 127.0.0.1</div>`;
+  } else {
+    coreEl.innerHTML = `<span class="lan-dot dead"></span> 内核未启动
+      <div class="dim">进入页面会自动准备</div>`;
+  }
+
+  const alertEl = $('#lan-alert');
+  if (alertEl) {
+    if (state.lan.error) {
+      alertEl.textContent = state.lan.error;
+      alertEl.classList.remove('hidden');
+    } else {
+      alertEl.textContent = '';
+      alertEl.classList.add('hidden');
+    }
+  }
+
+  const snap = state.lan.snap;
+  const st = (snap && snap.state) || '';
+  const exceptionRole = state.lan.lastRole
+    || ([0, 1, 2, 5].includes(Number(snap && snap.type)) ? 'guest' : 'host');
+  const hostBox = $('#lan-host-status');
+  const guestBox = $('#lan-guest-status');
+  const invite = $('#lan-invite');
+  const hostCard = $('#lan-host-card');
+  const guestCard = $('#lan-guest-card');
+  if (!hostBox || !guestBox) return;
+
+  if (hostCard) hostCard.classList.toggle('active', !!st && st !== 'waiting');
+  if (guestCard) guestCard.classList.toggle('active', !!st && st !== 'waiting');
+
+  if (invite) {
+    invite.disabled = !!state.lan.busy || state.lan.starting || (!!snap && st !== 'waiting');
+  }
+
+  if (!snap) {
+    const waiting = state.lan.starting ? '正在准备联机内核…' : '等待联机内核启动…';
+    hostBox.innerHTML = `<div class="dim">${esc(waiting)}</div>`;
+    guestBox.innerHTML = `<div class="dim">${esc(waiting)}</div>`;
+    return;
+  }
+
+  // 房主视角
+  if (st === 'waiting') {
+    hostBox.innerHTML = `
+      <div class="lan-status-line"><span class="lan-dot"></span> 准备就绪</div>
+      <div class="dim" style="margin-top:4px;">先进入游戏存档，按 Esc → 对局域网开放，再创建房间。</div>
+      <div class="lan-actions">
+        <button class="btn" data-lan-action="create" ${lanBusyAttr()}>创建房间</button>
+        <button class="btn secondary" data-lan-action="launch" ${state.selectedInstance ? '' : 'disabled'}>启动所选实例</button>
+      </div>`;
+  } else if (st === 'host-scanning') {
+    hostBox.innerHTML = `
+      <div class="lan-status-line"><span class="lan-dot busy"></span> 正在扫描 Minecraft 局域网端口</div>
+      <div class="lan-progress"><i></i></div>
+      <div class="dim">请确认已经进入存档，并已“对局域网开放”。扫描到端口后会自动建房间。</div>
+      <div class="lan-actions">${lanResetButton('取消')}</div>`;
+  } else if (st === 'host-starting') {
+    hostBox.innerHTML = `
+      <div class="lan-status-line"><span class="lan-dot busy"></span> 正在建立 P2P 房间</div>
+      <div class="lan-progress"><i></i></div>
+      <div class="dim">正在和公共节点握手、打洞，通常几秒到半分钟。</div>
+      <div class="lan-actions">${lanResetButton('取消')}</div>`;
+  } else if (st === 'host-ok') {
+    hostBox.innerHTML = `
+      <div class="lan-result-label">邀请码（发给朋友）</div>
+      <div class="lan-code">${esc(snap.room || '')}</div>
+      <div class="lan-actions">
+        <button class="btn" data-lan-action="copy-room">复制邀请码</button>
+        ${lanResetButton('结束房间')}
+      </div>
+      ${lanProfilesHtml(snap.profiles)}
+      <div class="dim" style="margin-top:8px;">保持启动器和游戏运行；你退出存档后房间会自动关闭。</div>`;
+  } else if (st.startsWith('guest')) {
+    hostBox.innerHTML = lanInactive('当前正在以房客身份联机，结束当前房间后才能创建自己的房间。');
+  } else if (st === 'exception' && exceptionRole !== 'guest') {
+    hostBox.innerHTML = `
+      <div class="lan-status-line error"><span class="lan-dot dead"></span> 联机中断</div>
+      <div class="dim">${esc(lanExceptionText(snap.type))}</div>
+      <div class="lan-actions">${lanResetButton()}</div>`;
+  } else if (st === 'exception') {
+    hostBox.innerHTML = lanInactive('当前联机已中断，返回大厅后可以重新开房。');
+  }
+
+  // 房客视角
+  if (st === 'waiting') {
+    guestBox.innerHTML = `
+      <div class="dim" style="margin-top:8px;">粘贴房主发来的邀请码，加入后打开游戏，在多人游戏里刷新就能看到房间。</div>
+      <div class="lan-actions">
+        <button class="btn" data-lan-action="join" ${lanBusyAttr()}>加入房间</button>
+      </div>`;
+  } else if (st === 'guest-connecting') {
+    guestBox.innerHTML = `
+      <div class="lan-status-line"><span class="lan-dot busy"></span> 正在连接房主…</div>
+      <div class="lan-progress"><i></i></div>
+      <div class="dim">房间：${esc(snap.room || '')}</div>
+      <div class="lan-actions">${lanResetButton('取消')}</div>`;
+  } else if (st === 'guest-starting') {
+    guestBox.innerHTML = `
+      <div class="lan-status-line"><span class="lan-dot busy"></span> 正在打洞 / 建立 P2P 连接</div>
+      <div class="lan-progress"><i></i></div>
+      <div class="dim">房间：${esc(snap.room || '')} · ${esc(lanDifficultyText(snap.difficulty))}</div>
+      <div class="lan-actions">${lanResetButton('取消')}</div>`;
+  } else if (st === 'guest-ok') {
+    guestBox.innerHTML = `
+      <div class="lan-status-line"><span class="lan-dot live"></span> 已加入房间</div>
+      <div class="lan-result-label">游戏内直连地址</div>
+      <div class="lan-code small">${esc(snap.url || '127.0.0.1')}</div>
+      <div class="dim">打开游戏 → 多人游戏 → 刷新，局域网列表会显示房主房间；也可以“直接连接”上面的地址。</div>
+      <div class="lan-actions">
+        <button class="btn" data-lan-action="copy-url">复制直连地址</button>
+        ${lanResetButton('离开房间')}
+      </div>
+      ${lanProfilesHtml(snap.profiles)}`;
+  } else if (st.startsWith('host')) {
+    guestBox.innerHTML = lanInactive('当前正在以房主身份开房，结束房间后才能加入别人的房间。');
+  } else if (st === 'exception' && exceptionRole === 'guest') {
+    guestBox.innerHTML = `
+      <div class="lan-status-line error"><span class="lan-dot dead"></span> 联机中断</div>
+      <div class="dim">${esc(lanExceptionText(snap.type))}</div>
+      <div class="lan-actions">${lanResetButton()}</div>`;
+  } else if (st === 'exception') {
+    guestBox.innerHTML = lanInactive('当前联机已中断，返回大厅后可以重新加入。');
+  }
+}
+
+function renderLan(view) {
+  stopLanPolling();
+  const acc = state.accounts.find((a) => a.selected) || state.accounts[0];
+  if (!state.lan.player) state.lan.player = acc ? acc.name : '';
+
+  view.innerHTML = `
+    <div class="lan-page">
+      <section class="lan-hero card">
+        <div>
+          <div class="lan-title-row">
+            <h2>掏挖联机</h2>
+            <span class="lan-badge">P2P · 不走中转服务器</span>
+          </div>
+          <div class="lan-sub">
+            基于开源 Terracotta | 陶瓦联机内核（EasyTier）。房主和房客点对点直连；
+            公共节点只协助握手和 NAT 穿透，不转发游戏流量。
+          </div>
+        </div>
+        <div class="lan-core" id="lan-core-status"></div>
+      </section>
+
+      <section class="lan-toolbar card">
+        <div class="field">
+          <label>玩家显示名</label>
+          <input type="text" id="lan-player" maxlength="32" placeholder="例如 Steve" value="${esc(state.lan.player)}" />
+        </div>
+        <div class="lan-toolbar-actions">
+          <button class="btn secondary btn-sm" data-lan-action="launch" ${state.selectedInstance ? '' : 'disabled'}>启动所选实例</button>
+          <button class="btn secondary btn-sm" data-lan-action="restart">重启内核</button>
+          <button class="btn secondary btn-sm" data-lan-action="open-dir">内核目录</button>
+          <button class="btn secondary btn-sm" data-lan-action="stop">停止联机</button>
+        </div>
+      </section>
+
+      <div id="lan-alert" class="lan-alert hidden"></div>
+
+      <div class="lan-grid">
+        <section class="lan-role-card card" id="lan-host-card">
+          <div class="lan-role-head">
+            <span class="lan-role-icon">房</span>
+            <div>
+              <h3>我是房主</h3>
+              <div class="dim">我开世界，朋友加进来</div>
+            </div>
+          </div>
+          <ol class="lan-steps">
+            <li><b>进入游戏存档</b>，按 Esc → 对局域网开放。</li>
+            <li>点「创建房间」，把邀请码发给朋友。</li>
+            <li>朋友加入后，保持游戏和启动器运行。</li>
+          </ol>
+          <div class="lan-status" id="lan-host-status"></div>
+        </section>
+
+        <section class="lan-role-card card" id="lan-guest-card">
+          <div class="lan-role-head">
+            <span class="lan-role-icon guest">客</span>
+            <div>
+              <h3>我是房客</h3>
+              <div class="dim">输入邀请码进朋友的世界</div>
+            </div>
+          </div>
+          <div class="field guest-invite-field" style="margin-top:10px;">
+            <label>房主发来的邀请码</label>
+            <input type="text" id="lan-invite" maxlength="30" spellcheck="false"
+              placeholder="U/XXXX-XXXX-XXXX-XXXX" autocomplete="off" />
+          </div>
+          <div class="lan-status" id="lan-guest-status"></div>
+        </section>
+      </div>
+
+      <div class="lan-footnote">
+        <span>掏挖联机内核：Terracotta | 陶瓦联机 v0.4.2（AGPL-3.0，未修改的独立进程） · EasyTier。</span>
+        <button data-lan-action="project">项目与开源许可</button>
+        <span>P2P 稳定性取决于双方 NAT / 网络环境；公共节点不中转游戏流量。</span>
+      </div>
+    </div>`;
+
+  const playerInput = view.querySelector('#lan-player');
+  playerInput.addEventListener('input', () => {
+    state.lan.player = playerInput.value;
+  });
+  const inviteInput = view.querySelector('#lan-invite');
+  inviteInput.addEventListener('input', () => {
+    inviteInput.value = inviteInput.value.toUpperCase();
+  });
+
+  view.addEventListener('click', (event) => {
+    const btn = event.target.closest('[data-lan-action]');
+    if (!btn || btn.disabled) return;
+    const action = btn.dataset.lanAction;
+    if (action === 'create') createLanRoom();
+    else if (action === 'join') joinLanRoom();
+    else if (action === 'reset') resetLanRoom();
+    else if (action === 'copy-room') copyLanText((state.lan.snap && state.lan.snap.room) || '', '邀请码已复制');
+    else if (action === 'copy-url') copyLanText((state.lan.snap && state.lan.snap.url) || '127.0.0.1', '直连地址已复制');
+    else if (action === 'launch') launchForLan();
+    else if (action === 'restart') restartLanCore();
+    else if (action === 'stop') stopLanCore();
+    else if (action === 'open-dir') call('lan_open_core_dir').catch(() => {});
+    else if (action === 'project') call('lan_open_project_page').catch(() => {});
+  });
+
+  paintLan();
+  if (state.lan.runtime) {
+    refreshLanState().then(startLanPolling);
+  } else {
+    ensureLanCore();
+  }
+}
+
+async function copyLanText(text, successMessage) {
+  if (!text) {
+    toast('还没有可复制的内容');
+    return;
+  }
+  const ok = await copyText(text);
+  toast(ok ? successMessage : '复制失败，请手动选中文本');
+}
+
+async function ensureLanCore() {
+  if (state.lan.starting) return;
+  state.lan.starting = true;
+  state.lan.error = '';
+  paintLan();
+  try {
+    const runtime = await invoke('lan_ensure_started');
+    state.lan.runtime = runtime;
+    state.lan.failures = 0;
+    state.lan.starting = false;
+    await refreshLanState();
+    startLanPolling();
+  } catch (err) {
+    state.lan.starting = false;
+    state.lan.runtime = null;
+    state.lan.error = lanErrText(err);
+    paintLan();
+  }
+}
+
+async function refreshLanState() {
+  if (state.lan.polling || state.view !== 'lan') return;
+  state.lan.polling = true;
+  try {
+    const snap = await invoke('lan_state');
+    state.lan.snap = snap;
+    state.lan.failures = 0;
+    // 连接恢复后清掉“内核没响应”，但保留开房/加入失败等操作提示。
+    if (!state.lan.starting && state.lan.error.startsWith('掏挖联机内核没有响应')) {
+      state.lan.error = '';
+    }
+  } catch (err) {
+    state.lan.failures += 1;
+    if (state.lan.failures >= 3) {
+      state.lan.error = `掏挖联机内核没有响应：${lanErrText(err)}`;
+    }
+  } finally {
+    state.lan.polling = false;
+    paintLan();
+  }
+}
+
+function startLanPolling() {
+  if (lanPollTimer) clearInterval(lanPollTimer);
+  lanPollTimer = setInterval(() => {
+    if (state.view !== 'lan') {
+      stopLanPolling();
+      return;
+    }
+    refreshLanState();
+  }, 800);
+}
+
+async function createLanRoom() {
+  if (state.lan.busy || state.lan.starting) return;
+  state.lan.busy = true;
+  state.lan.lastRole = 'host';
+  state.lan.error = '';
+  paintLan();
+  try {
+    const player = (($('#lan-player') || {}).value || '').trim();
+    state.lan.snap = await call('lan_create_room', { player });
+    startLanPolling();
+  } catch (err) {
+    state.lan.error = lanErrText(err);
+  } finally {
+    state.lan.busy = false;
+    paintLan();
+  }
+}
+
+async function joinLanRoom() {
+  if (state.lan.busy || state.lan.starting) return;
+  const input = $('#lan-invite');
+  const room = ((input && input.value) || '').trim();
+  if (!room) {
+    toast('请先粘贴房主发来的邀请码');
+    return;
+  }
+  state.lan.busy = true;
+  state.lan.lastRole = 'guest';
+  state.lan.error = '';
+  paintLan();
+  try {
+    const player = (($('#lan-player') || {}).value || '').trim();
+    state.lan.snap = await call('lan_join_room', { room, player });
+    if (input) input.value = room.toUpperCase();
+    startLanPolling();
+  } catch (err) {
+    state.lan.error = lanErrText(err);
+  } finally {
+    state.lan.busy = false;
+    paintLan();
+  }
+}
+
+async function resetLanRoom() {
+  if (state.lan.busy) return;
+  state.lan.busy = true;
+  paintLan();
+  try {
+    await call('lan_reset');
+    state.lan.snap = await call('lan_state');
+    state.lan.lastRole = '';
+    state.lan.error = '';
+  } catch (err) {
+    state.lan.error = lanErrText(err);
+  } finally {
+    state.lan.busy = false;
+    paintLan();
+  }
+}
+
+async function stopLanCore(silent = false) {
+  if (state.lan.starting) return;
+  stopLanPolling();
+  try {
+    await call('lan_stop');
+  } catch (err) {
+    if (!silent) state.lan.error = lanErrText(err);
+  }
+  state.lan.runtime = null;
+  state.lan.snap = null;
+  state.lan.failures = 0;
+  state.lan.busy = false;
+  state.lan.lastRole = '';
+  if (!silent) state.lan.error = '';
+  paintLan();
+}
+
+async function restartLanCore() {
+  if (state.lan.starting) return;
+  await stopLanCore(true);
+  await ensureLanCore();
+}
+
+async function launchForLan() {
+  if (!state.selectedInstance) {
+    toast('请先在启动页选择要启动的实例');
+    return;
+  }
+  await launchSelected();
+  toast('进入存档后按 Esc → 对局域网开放，再点创建房间');
 }
 
 /* ---------------- 下载页 ---------------- */

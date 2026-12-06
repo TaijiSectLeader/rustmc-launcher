@@ -11,6 +11,7 @@
 //! - `loaders`：模组加载器
 //! - `content`：模组 / 光影 / 资源包 / 世界 / 整合包
 //! - `ai`：AI 助手对话
+//! - `lan`：掏挖联机（P2P 联机内核管理）
 
 mod accounts;
 mod ai;
@@ -21,6 +22,7 @@ mod content;
 mod download;
 mod import;
 mod java;
+mod lan;
 mod launch;
 mod loaders;
 mod model;
@@ -32,8 +34,9 @@ mod weather;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(accounts::MsAuthState::default())
+        .manage(lan::LanState::default())
         .invoke_handler(tauri::generate_handler![
             // 配置
             config::get_config,
@@ -85,9 +88,26 @@ pub fn run() {
             // AI
             ai::ai_chat,
             ai::ai_config_status,
+            // 掏挖联机
+            lan::lan_ensure_started,
+            lan::lan_runtime,
+            lan::lan_state,
+            lan::lan_create_room,
+            lan::lan_join_room,
+            lan::lan_reset,
+            lan::lan_stop,
+            lan::lan_open_core_dir,
+            lan::lan_open_project_page,
         ])
-        .run(tauri::generate_context!())
-        .expect("启动器运行失败");
+        .build(tauri::generate_context!())
+        .expect("启动器初始化失败");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            let state = tauri::Manager::state::<lan::LanState>(app_handle);
+            lan::shutdown(&state);
+        }
+    });
 }
 
 /// 校验微软登录链接：https + 微软官方域名（含子域）。

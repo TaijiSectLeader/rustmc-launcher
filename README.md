@@ -31,6 +31,7 @@
 - **读取其他启动器的游戏**：实例管理打开后自动扫描一次，也可手动添加目录。扫描会从候选根目录**向下最多 4 层**查找 `versions`，因此可以直接填 `.minecraft`、HMCL/PCL2 的便携文件夹（如 `HMCL-3.17.3`，内部再套 `.minecraft`）、Prism/MultiMC 的单个实例目录或 `instances` 总目录，甚至直接粘 `.../versions`；带引号路径和 `~/` 也会自动展开。扫描会跳过 `libraries`、`assets`、`mods`、`saves` 等大目录，并返回诊断信息：检查了哪些根目录、每个根目录有几个版本目录。缺客户端 jar 的版本也会列出并标「缺少 jar」，但禁用登记/导入，避免导入后才在启动时报错。支持两种接入方式：**原地登记**直接读对方目录（存档、mods、依赖、资源都不复制），**复制导入**把版本目录复制进本启动器（依赖在首次启动时按版本 JSON 补齐）；父版本继承链（Fabric / Quilt / Forge）会自动识别。
 - **实例设置**：每个实例可单独选游戏语言（16 种），并可跳过首次启动的旁白 / 无障碍选项页；设置直接写入 `options.txt`（`lang`、`onboardAccessibility`、`tutorialStep`、`skipMultiplayerWarning`），启动前自动兜底，玩家在游戏内改过的语言不会被强行覆盖。
 - **下载加速（双线程分开设置）**：单文件分片线程控制一个文件内部按 HTTP `Range` 切多少片（≥1MB 才切，片下限 256KB，服务器不支持时自动退回单连接）；多文件并发线程控制依赖库／资源文件同时下多少个。两者独立可调（1–256，默认 4），设置页会实时估算峰值连接数（文件数 × 分片数）。从旧版升级时只有一个 `download_threads`，会按最多 8 分别作为两个初始值，避免旧配置里的 256 变成 256×256 个连接。全程流式落盘不占内存，SHA-1 校验后原子改名。
+- **掏挖联机（P2P 联机）**：内置开源 **Terracotta | 陶瓦联机** v0.4.2 内核（基于 EasyTier），入口在顶部导航「掏挖联机」。房主先进入存档并对局域网开放，点「创建房间」生成邀请码；房客粘贴邀请码加入，成功后游戏多人列表会自动出现房间，也可用页面给出的 `127.0.0.1:端口` 直连。游戏流量走 P2P，不经过中转服务器；公共节点只协助握手和 NAT 穿透。内核以未修改的独立进程运行，只通过本机回环 HTTP API 通信；首次使用自动下载并做 SHA-256 校验，下载失败时可从「内核目录」手动放置。详见 `THIRD_PARTY_NOTICES.md`。
 - **设置**：单文件分片线程、多文件并发线程、内存、JVM 参数、背景天气、微软登录 Client ID、额外扫描的其他启动器游戏目录（每行一个）。
 - **现实天气背景**：天气可选晴 / 雨 / 自动。自动模式按公网 IP 定位，用 Open-Meteo 取实时天气（雨、雪、雷、冰雹 → 雨天图，其余 → 晴天图），结果缓存 10 分钟；定位或接口失败会回落为晴天，不影响使用。
 - **AI 助手**：可配置 OpenAI 兼容接口。
@@ -69,6 +70,7 @@ rustmc-launcher-v2/
 │   │   ├── java.rs            # Java 检测与便携 JRE 下载
 │   │   ├── loaders.rs         # 加载器版本查询与 Fabric/Quilt 安装
 │   │   ├── content.rs         # Modrinth / CurseForge 检索、版本选择与内容下载安装
+│   │   ├── lan.rs             # 掏挖联机：内核下载/启动、本机 HTTP API 封装
 │   │   └── ai.rs              # AI 对话
 │   └── tauri.conf.json        # 含 tauri.{windows,linux,macos}.conf.json 平台覆盖
 └── .github/workflows/release.yml  # 三平台矩阵构建与 Release 发布
@@ -106,7 +108,7 @@ base64 -w0 codesign.pfx > codesign.pfx.b64
 
 ## 数据目录
 
-`~/.config/mcweather-launcher/`（Windows 为 `%APPDATA%\mcweather-launcher`，macOS 为 `~/Library/Application Support/mcweather-launcher`）：`versions/`、`libraries/`、`assets/`、`jre/`、`logs/`、`skins/`、`launcher.json`、`accounts.json`。
+`~/.config/mcweather-launcher/`（Windows 为 `%APPDATA%\mcweather-launcher`，macOS 为 `~/Library/Application Support/mcweather-launcher`）：`versions/`、`libraries/`、`assets/`、`jre/`、`logs/`、`skins/`、`lan/core/`、`launcher.json`、`accounts.json`。`lan/core/` 存放掏挖联机内核，`lan/core.log` 是内核启动日志。
 
 ## 尚未接入
 

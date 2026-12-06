@@ -77,6 +77,11 @@ pub fn skins_dir() -> PathBuf {
     sub("skins")
 }
 
+/// 掏挖联机内核、端口文件与日志目录。
+pub fn lan_dir() -> PathBuf {
+    sub("lan")
+}
+
 /// 启动器主配置文件路径。
 pub fn config_file() -> PathBuf {
     root_dir().join("launcher.json")
