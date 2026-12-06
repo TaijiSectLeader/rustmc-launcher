@@ -3003,11 +3003,27 @@ async function checkLauncherUpdate(manual = false, trigger = null) {
   }
 }
 
+// GitHub Release 说明是 Markdown，弹窗里转成简洁的纯文本排版，避免显示 #、** 等原始符号。
+function releaseNotesHtml(raw) {
+  const notes = String(raw || '').replace(/\r\n/g, '\n').trim();
+  if (!notes) return '本次 Release 没有附带更新说明，可到 GitHub Release 页面查看。';
+  const lines = notes.split('\n').filter((line, i) => {
+    // 前几行里与弹窗标题重复的纯版本标题（如 "## v0.2.2"）不再重复展示。
+    if (i > 4) return true;
+    return !/^\s*#{1,6}\s*v?\d+(?:\.\d+)*(?:[-+][\w.]+)?\s*$/i.test(line);
+  });
+  let html = esc(lines.join('\n'));
+  html = html.replace(/^#{1,6}\s+(.+)$/gm, '<strong>$1</strong>');
+  html = html.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+  html = html.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+  html = html.replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g, '$1');
+  html = html.replace(/^\s*[-*+]\s+/gm, '• ');
+  html = html.replace(/\n{3,}/g, '\n\n');
+  return html.replace(/\n/g, '<br>');
+}
+
 function showUpdateDialog(info) {
-  const notes = String(info.notes || '').trim();
-  const notesHtml = notes
-    ? esc(notes).replace(/\r?\n/g, '<br>')
-    : '本次 Release 没有附带更新说明，可到 GitHub Release 页面查看。';
+  const notesHtml = releaseNotesHtml(info.notes);
   const assetSize = Number(info.asset_size) > 0 ? formatBytes(Number(info.asset_size)) : '';
   const hasAsset = Boolean(info.asset_url);
   const published = (info.published_at || '').slice(0, 10);

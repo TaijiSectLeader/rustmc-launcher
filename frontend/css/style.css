@@ -497,6 +497,16 @@ body::before {
   line-height: 1.7;
   word-break: break-word;
 }
+.update-notes strong {
+  color: var(--text);
+  font-weight: 600;
+}
+.update-notes code {
+  padding: 0 3px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.28);
+  font-size: 11px;
+}
 
 .mgr-section-title { font-size: 13px; font-weight: 600; margin-bottom: 8px; color: var(--text); }
 .mgr-list { display: flex; flex-direction: column; gap: 8px; }
