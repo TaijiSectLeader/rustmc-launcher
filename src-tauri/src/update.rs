@@ -129,6 +129,58 @@ async fn fetch_release_api(client: &reqwest::Client) -> Result<GhRelease, String
         .map_err(|e| format!("GitHub Release 解析失败：{e}"))
 }
 
+/// 从 release 页面的 `body-content` 中提取纯文本更新说明（无第三方 HTML 解析依赖）。
+fn extract_release_notes(html: &str) -> String {
+    let marker = "data-test-selector=\"body-content\"";
+    let Some(pos) = html.find(marker) else {
+        return String::new();
+    };
+    let rest = &html[pos..];
+    let Some(gt) = rest.find('>') else {
+        return String::new();
+    };
+    let body_start = pos + gt + 1;
+    let body_end = html[body_start..]
+        .find("</div>")
+        .map(|i| body_start + i)
+        .unwrap_or(html.len());
+    let raw = &html[body_start..body_end];
+
+    let mut out = String::new();
+    let mut in_tag = false;
+    let mut tag = String::new();
+    for ch in raw.chars() {
+        if in_tag {
+            if ch == '>' {
+                let t = tag.trim().to_ascii_lowercase();
+                if t.starts_with("br")
+                    || t.starts_with("/p")
+                    || t.starts_with("/li")
+                    || t.starts_with("/h")
+                {
+                    out.push('\n');
+                }
+                in_tag = false;
+                tag.clear();
+            } else {
+                tag.push(ch);
+            }
+        } else if ch == '<' {
+            in_tag = true;
+        } else {
+            out.push(ch);
+        }
+    }
+    let out = out
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ");
+    out.trim().to_string()
+}
+
 /// 从 release 页面 HTML 兜底解析 tag 与资产下载链接。
 async fn fetch_release_html(client: &reqwest::Client) -> Result<GhRelease, String> {
     let resp = client
@@ -150,6 +202,8 @@ async fn fetch_release_html(client: &reqwest::Client) -> Result<GhRelease, Strin
     if !tag.starts_with('v') || tag == "latest" {
         return Err("没有找到可用的 GitHub Release".into());
     }
+    let html = resp.text().await.map_err(|e| e.to_string())?;
+    let notes = extract_release_notes(&html);
     let assets_url = format!(
         "https://github.com/{REPO}/releases/expanded_assets/{tag}"
     );
@@ -189,7 +243,7 @@ async fn fetch_release_html(client: &reqwest::Client) -> Result<GhRelease, Strin
     }
     Ok(GhRelease {
         tag_name: tag,
-        body: String::new(),
+        body: notes,
         published_at: String::new(),
         html_url: final_url,
         assets,
@@ -650,6 +704,16 @@ mod tests {
         }
         assert_eq!(assets.len(), 2);
         assert_eq!(assets[0].name, "MC.Weather.Launcher_0.2.2_amd64.AppImage");
+    }
+
+    #[test]
+    fn extracts_release_notes_from_html() {
+        let html = r#"<div data-test-selector="body-content" class="markdown-body"><h2>v0.2.2</h2>
+<p>模组前置与<b>发布通道</b></p><ul><li>启动器自更新</li></ul></div>"#;
+        let notes = extract_release_notes(html);
+        assert!(notes.contains("v0.2.2"));
+        assert!(notes.contains("模组前置与发布通道"));
+        assert!(notes.contains("启动器自更新"));
     }
 
     #[test]
