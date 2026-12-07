@@ -523,6 +523,21 @@ body::before {
 .mgr-info { min-width: 0; }
 .mgr-actions { display: flex; gap: 8px; flex-shrink: 0; flex-wrap: wrap; justify-content: flex-end; }
 .btn-sm { padding: 5px 10px; font-size: 12px; width: auto; }
+.log-view {
+  margin: 0;
+  padding: 12px;
+  height: min(62vh, 620px);
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: rgba(0, 0, 0, 0.28);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: #d8e6ea;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.55;
+}
 .path-line { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* ============ 账号管理 ============ */

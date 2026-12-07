@@ -88,15 +88,93 @@ pub async fn install_modpack_inner(
     .map_err(|e| format!("整合包下载失败：{e}"))?;
     emit(app, "整合包下载完成", 1, 1, "");
 
-    // 2. 解析 manifest，得到 MC 版本 / 加载器 / 文件列表。
     let plan = parse_pack(&archive)?;
+    install_pack_plan(
+        &archive,
+        plan,
+        &format!("{project_id}:{version_id}"),
+        project_id,
+        version_id,
+        source,
+        app,
+    )
+    .await
+}
+
+/// 从本地文件安装整合包。支持 Modrinth `.mrpack` 与 CurseForge `.zip`。
+#[tauri::command]
+pub async fn install_local_modpack(
+    app: tauri::AppHandle,
+    path: String,
+) -> Result<LocalVersion, String> {
+    install_local_modpack_inner(&path, Some(&app)).await
+}
+
+pub async fn install_local_modpack_inner(
+    path: &str,
+    app: Option<&tauri::AppHandle>,
+) -> Result<LocalVersion, String> {
+    let src = PathBuf::from(path);
+    if !src.is_file() {
+        return Err("整合包文件不存在".into());
+    }
+    let ext = src
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext != "mrpack" && ext != "zip" {
+        return Err("只支持 Modrinth .mrpack 或 CurseForge .zip 整合包".into());
+    }
+    let size = fs::metadata(&src)
+        .map_err(|e| format!("读取整合包信息失败：{e}"))?
+        .len();
+    if size > 2 * 1024 * 1024 * 1024 {
+        return Err("整合包超过 2GB，已停止安装".into());
+    }
+
+    // 复制到缓存后再解析，避免安装过程中用户移动/删除原文件。
+    let cache = crate::paths::root_dir().join("cache").join("modpacks");
+    fs::create_dir_all(&cache).map_err(|e| format!("创建整合包缓存目录失败：{e}"))?;
+    let stem = src
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "local".into());
+    let archive = cache.join(format!(
+        "local-{}-{}.zip",
+        safe_component(&stem, "local"),
+        short_hash(path)
+    ));
+    emit(app, "正在读取本地整合包", 0, 1, &src.to_string_lossy());
+    fs::copy(&src, &archive).map_err(|e| format!("复制整合包失败：{e}"))?;
+    let plan = parse_pack(&archive)?;
+    install_pack_plan(
+        &archive,
+        plan,
+        &format!("local:{}:{}", stem, short_hash(path)),
+        "",
+        &stem,
+        "local",
+        app,
+    )
+    .await
+}
+
+/// 创建实例、安装加载器并下载整合包文件的公共流程。
+async fn install_pack_plan(
+    archive: &Path,
+    plan: PackPlan,
+    key: &str,
+    project_id: &str,
+    version_id: &str,
+    source: &str,
+    app: Option<&tauri::AppHandle>,
+) -> Result<LocalVersion, String> {
     if plan.mc_version.trim().is_empty() {
         return Err("整合包没有声明 Minecraft 版本，无法自动安装".into());
     }
 
-    // 3. 创建实例并安装加载器。实例 ID 由整合包名称 + 项目/版本哈希生成，
-    //    同一整合包重复安装会自动加 -2 / -3，不覆盖已有实例。
-    let instance_id = unique_instance_id(&plan.name, &format!("{project_id}:{version_id}"));
+    let client = crate::content::content_client()?;
+    let instance_id = unique_instance_id(&plan.name, key);
     let run_dir = crate::versions::instance_dir(&instance_id);
     // 安装中途失败时删除刚创建的半成品实例，避免启动页留下无法启动的条目。
     let outcome: Result<LocalVersion, String> = async {
@@ -149,7 +227,7 @@ pub async fn install_modpack_inner(
 
         // 5. 解压 overrides / client-overrides（配置、资源包、默认按键等）。
         emit(app, "正在应用整合包覆盖文件", 0, 1, "");
-        extract_overrides(&archive, &run_dir, &plan.override_prefixes)?;
+        extract_overrides(archive, &run_dir, &plan.override_prefixes)?;
 
         // 6. 把实例显示名改成整合包名，并写一份整合包元信息，便于以后识别。
         let mut meta = crate::versions::load_instance(&instance_id)

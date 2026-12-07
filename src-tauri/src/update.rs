@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
 const REPO: &str = "TaijiSectLeader/rustmc-launcher";
-const API_LATEST: &str = "https://api.github.com/repos/TaijiSectLeader/rustmc-launcher/releases/latest";
+const API_LATEST: &str =
+    "https://api.github.com/repos/TaijiSectLeader/rustmc-launcher/releases/latest";
 const HTML_LATEST: &str = "https://github.com/TaijiSectLeader/rustmc-launcher/releases/latest";
 const UA: &str = "MC-Weather-Launcher-Updater";
 
@@ -204,9 +205,7 @@ async fn fetch_release_html(client: &reqwest::Client) -> Result<GhRelease, Strin
     }
     let html = resp.text().await.map_err(|e| e.to_string())?;
     let notes = extract_release_notes(&html);
-    let assets_url = format!(
-        "https://github.com/{REPO}/releases/expanded_assets/{tag}"
-    );
+    let assets_url = format!("https://github.com/{REPO}/releases/expanded_assets/{tag}");
     let assets_html = client
         .get(&assets_url)
         .header(reqwest::header::ACCEPT, "text/html")
@@ -285,12 +284,12 @@ fn pick_asset(assets: &[GhAsset]) -> Option<(GhAsset, String)> {
 
     #[cfg(target_os = "linux")]
     {
-        let appimage = assets.iter().find(|a| {
-            name_has(&a.name, &["appimage"]) && matching_arch(&a.name)
-        });
-        let deb = assets.iter().find(|a| {
-            name_has(&a.name, &[".deb"]) && matching_arch(&a.name)
-        });
+        let appimage = assets
+            .iter()
+            .find(|a| name_has(&a.name, &["appimage"]) && matching_arch(&a.name));
+        let deb = assets
+            .iter()
+            .find(|a| name_has(&a.name, &[".deb"]) && matching_arch(&a.name));
         let raw = assets.iter().find(|a| {
             !a.name.contains('.')
                 && matching_arch(&a.name)
@@ -304,14 +303,10 @@ fn pick_asset(assets: &[GhAsset]) -> Option<(GhAsset, String)> {
             .is_some();
         let exe = std::env::current_exe().unwrap_or_default();
         let installed = exe.starts_with("/usr/bin") || exe.starts_with("/opt");
-        if is_appimage
-            && let Some(a) = appimage
-        {
+        if is_appimage && let Some(a) = appimage {
             return Some((a.clone(), "appimage".into()));
         }
-        if installed
-            && let Some(a) = deb
-        {
+        if installed && let Some(a) = deb {
             return Some((a.clone(), "deb".into()));
         }
         if let Some(a) = raw {
@@ -327,23 +322,26 @@ fn pick_asset(assets: &[GhAsset]) -> Option<(GhAsset, String)> {
 
     #[cfg(target_os = "windows")]
     {
-        if let Some(a) = assets.iter().find(|a| {
-            name_has(&a.name, &["setup.exe"]) && matching_arch(&a.name)
-        }) {
+        if let Some(a) = assets
+            .iter()
+            .find(|a| name_has(&a.name, &["setup.exe"]) && matching_arch(&a.name))
+        {
             return Some((a.clone(), "setup".into()));
         }
-        if let Some(a) = assets.iter().find(|a| {
-            name_has(&a.name, &[".msi"]) && matching_arch(&a.name)
-        }) {
+        if let Some(a) = assets
+            .iter()
+            .find(|a| name_has(&a.name, &[".msi"]) && matching_arch(&a.name))
+        {
             return Some((a.clone(), "msi".into()));
         }
     }
 
     #[cfg(target_os = "macos")]
     {
-        if let Some(a) = assets.iter().find(|a| {
-            name_has(&a.name, &[".dmg"]) && matching_arch(&a.name)
-        }) {
+        if let Some(a) = assets
+            .iter()
+            .find(|a| name_has(&a.name, &[".dmg"]) && matching_arch(&a.name))
+        {
             return Some((a.clone(), "dmg".into()));
         }
     }
@@ -368,7 +366,11 @@ pub async fn check_launcher_update() -> Result<LauncherUpdate, String> {
     }
     let current = current_version();
     let has_update = is_newer(&latest, &current);
-    let picked = if has_update { pick_asset(&release.assets) } else { None };
+    let picked = if has_update {
+        pick_asset(&release.assets)
+    } else {
+        None
+    };
     let (asset_name, asset_url, asset_size, asset_kind) = match picked {
         Some((a, kind)) => (a.name, a.browser_download_url, a.size, kind),
         None => (String::new(), String::new(), 0, String::new()),
@@ -424,7 +426,8 @@ fn validate_asset_url(url: &str) -> Result<(), String> {
         return Err("更新下载地址必须使用 HTTPS".into());
     }
     match parsed.host_str() {
-        Some("github.com") | Some("objects.githubusercontent.com")
+        Some("github.com")
+        | Some("objects.githubusercontent.com")
         | Some("release-assets.githubusercontent.com") => Ok(()),
         _ => Err("更新下载地址不是 GitHub 官方域名".into()),
     }
@@ -445,7 +448,10 @@ pub async fn download_launcher_update(
     let dest = dir.join(name);
     // 清掉上次可能残留的坏文件，避免 GitHub 资产无 hash 时被误判为已完成。
     if dest.exists() {
-        let ok = asset_size == 0 || fs::metadata(&dest).map(|m| m.len() == asset_size).unwrap_or(false);
+        let ok = asset_size == 0
+            || fs::metadata(&dest)
+                .map(|m| m.len() == asset_size)
+                .unwrap_or(false);
         if !ok {
             let _ = fs::remove_file(&dest);
         }
@@ -479,15 +485,7 @@ pub async fn download_launcher_update(
         }
     });
 
-    let result = crate::download::fetch_to_file(
-        &c,
-        &asset_url,
-        &dest,
-        "",
-        asset_size,
-        8,
-    )
-    .await;
+    let result = crate::download::fetch_to_file(&c, &asset_url, &dest, "", asset_size, 8).await;
     poll.abort();
     result?;
 

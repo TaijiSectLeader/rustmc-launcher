@@ -2,6 +2,14 @@
 
 基于 **Tauri 2 + Rust 后端 + 原生 Web 前端** 的 Minecraft 第三方启动器。界面按手绘草图实现，按本地时段与天气切换动态背景。
 
+## 0.2.4 更新
+
+- 实例管理补齐 HMCL 同级的六类内容：模组、资源包、光影、存档、日志、崩溃报告；每个实例行都有「管理内容 / 日志 / 实例设置」，外部实例也能直接管理。
+- 启动页实例详情新增「管理内容」「查看日志」；「导出游戏日志」改为打开当前实例的日志页。日志按修改时间倒序，支持 `.log` 与 `.log.gz` 解压阅读、删除和打开所在目录。
+- 新增「安装本地整合包」：直接选择本地 `.mrpack`（Modrinth）或 `.zip`（CurseForge）导入，自动创建实例、安装对应加载器、下载清单内文件并解压 overrides；安装进度进入右下角任务栏。
+- 微软登录默认改用微软官方 Minecraft 公共客户端 ID（授权页显示 “Minecraft”，不再是 HMCL），走启动器内嵌登录窗口并自动截获回调；设置里仍可填自己的 Azure Client ID，改用本地 `localhost:29111` 回调。
+- 旧版微软账号继续使用原 Client ID 续期，不会因为换默认值导致 refresh_token 失效。
+
 ## 0.2.3 更新
 
 - 下载页对齐 HMCL：游戏分类点「下载 / 新建安装」先进入安装向导，在同一弹窗里选原版、Fabric、Quilt、Forge、NeoForge 或 LiteLoader；确认后一次完成原版、加载器、依赖库和资源的安装，装完即可启动。
@@ -57,11 +65,11 @@
 - **账号（三种登录方式，均永久保存）**：
   - **离线登录**：输入玩家名即可，按 Java 规范生成离线 UUID；重启后仍在。
   - **第三方外置登录**：填认证服务器地址（authlib-injector / Yggdrasil 协议，如 `https://littleskin.cn/api/yggdrasil`）、邮箱与密码登录，自动取角色 UUID 与 accessToken；密码不落盘。启动时自动下载并挂载 authlib-injector（官方分发站 + SHA-256 校验），可直接进外置服务器。
-  - **微软正版**：默认与 HMCL 正式版一致的浏览器授权码流程（微软官方页面登录，授权后自动回到启动器，不在启动器里输密码）；授权码用 PKCE S256 保护，本机只监听 `localhost:29111`–`29115` 的 `/auth-response`。内置 HMCL 兼容的公共 Client ID，开箱即可用，也可在设置里换成自己的 Azure 应用。另保留设备码登录作为备用入口。两条流程最终都走 Xbox Live → XSTS → Minecraft Services，并调用 `entitlements/mcstore` 校验是否拥有 Java 版；accessToken 两小时过期，启动前用 refresh_token 自动续期。
+  - **微软正版**：默认使用微软官方 Minecraft 公共客户端 ID，授权页显示 “Minecraft”，在启动器内嵌窗口完成登录并自动截获 `oauth20_desktop.srf` 回调；不再显示 HMCL。设置里可填自己注册的 Azure Client ID，此时改用本地 `localhost:29111`–`29115` 回调并启用 PKCE。两条流程最终都走 Xbox Live → XSTS → Minecraft Services，并调用 `entitlements/mcstore` 校验是否拥有 Java 版；accessToken 两小时过期，启动前按账号记录的 Client ID 用 refresh_token 自动续期。
   - 账号按 UUID 去重，令牌 / UUID / 认证服务器全部写入 `accounts.json`（Linux/macOS 下自动 `chmod 0600`），重启启动器后账号与登录态都还在。
   - **主界面账号管理**：账号列下方点「账号管理」可切换当前账号、续期微软令牌、强制刷新头像、删除账号（两步确认）；页面脚本只能拿到 `AccountView`，拿不到 accessToken / refreshToken。
 - **玩家头像**：优先读取微软 `/minecraft/profile` 或外置登录 `sessionserver` 返回的官方皮肤纹理，本地裁出 8×8 脸层与帽子层，按 UUID 缓存 7 天；拿不到官方纹理时才回落到 MCHeads。离线账号使用内置 Steve/Alex，不发网络请求。
-- **设置 → 微软登录**：微软登录 Client ID 可选。留空使用内置的 HMCL 兼容公共 Client ID；如果微软限制或你想用自己的 Azure 应用，填入「公共客户端 + 本机回调」类型的 Client ID 即可覆盖。
+- **设置 → 微软登录**：微软登录 Client ID 可选。留空使用微软官方 Minecraft 公共客户端（授权页显示 “Minecraft”，不是 HMCL）；如果微软限制或你想显示自己的应用名，填入「个人 Microsoft 账户 + 允许公共客户端 + 本机回调」类型的 Azure Client ID 即可覆盖。
 - **内容检索与下载**：Modrinth 与 CurseForge（MCIM 免 key 镜像）双来源，模组 / 整合包 / 光影 / 资源包 / 世界分类；搜索支持按游戏版本过滤（默认当前实例的 MC 版本，可清空），条目带图标，直连失败时由后端代取并缓存。点条目「下载」会先选版本并按当前实例标记兼容性；有实例时可安装到该实例的 `mods` / `shaderpacks` / `resourcepacks` / `saves`，世界压缩包自动解压到 `saves`；也可不选实例，直接「下载到本地」保存原始文件。下载带 SHA-1 校验与断线重试。
 - **读取其他启动器的游戏**：实例管理打开后自动扫描一次，也可手动添加目录。扫描会从候选根目录**向下最多 4 层**查找 `versions`，因此可以直接填 `.minecraft`、HMCL/PCL2 的便携文件夹（如 `HMCL-3.17.3`，内部再套 `.minecraft`）、Prism/MultiMC 的单个实例目录或 `instances` 总目录，甚至直接粘 `.../versions`；带引号路径和 `~/` 也会自动展开。扫描会跳过 `libraries`、`assets`、`mods`、`saves` 等大目录，并返回诊断信息：检查了哪些根目录、每个根目录有几个版本目录。缺客户端 jar 的版本也会列出并标「缺少 jar」，但禁用登记/导入，避免导入后才在启动时报错。支持两种接入方式：**原地登记**直接读对方目录（存档、mods、依赖、资源都不复制），**复制导入**把版本目录复制进本启动器（依赖在首次启动时按版本 JSON 补齐）；父版本继承链（Fabric / Quilt / Forge）会自动识别。
 - **实例设置**：每个实例可单独选游戏语言（16 种），并可跳过首次启动的旁白 / 无障碍选项页；设置直接写入 `options.txt`（`lang`、`onboardAccessibility`、`tutorialStep`、`skipMultiplayerWarning`），启动前自动兜底，玩家在游戏内改过的语言不会被强行覆盖。
@@ -73,7 +81,7 @@
 
 ## 与主流启动器的做法对照
 
-- **微软登录**：HMCL 正式版默认 authorization code + PKCE S256 + 系统浏览器 + 本机 HTTP 回调（`29111`–`29115` 的 `/auth-response`），设备码只是备用入口；PCL2 主要走设备码；Prism Launcher 也以 authorization code + 系统浏览器 + 本机回调为主。本启动器按 HMCL 正式版的默认路径实现，同时保留设备码备用，并在设置里允许覆盖 Client ID。
+- **微软登录**：HMCL 使用自己的 Azure 应用与 authorization code + PKCE；PCL2 主要走设备码；Prism Launcher 也以 authorization code + 系统浏览器 + 本机回调为主。本启动器默认复用微软官方 Minecraft 公共客户端（授权页显示 Minecraft），用内嵌授权窗口截获 `oauth20_desktop.srf` 回调；设置里填自己的 Azure Client ID 时，自动切换为本地 `29111`–`29115` 回调 + PKCE。官方公共客户端不支持设备码，因此设备码入口只在自定义 Client ID 时出现。
 - **玩家头像**：HMCL（`TexturesLoader.java`）、Prism（`MinecraftAccount.cpp`）和 PCL2（`MySkin.xaml.vb`）都不是直接请求头像 CDN，而是取官方 64×64 皮肤纹理，在本地裁 `(8,8,8,8)` 脸层和 `(40,8,8,8)` 帽子层。本启动器沿用同一做法，只有官方纹理不可用时才用 MCHeads 兜底。
 - **下载并发**：Prism 用全局 `NumberOfConcurrentDownloads` 控制同时下载的文件数，单文件主要靠 Range 续传；HMCL 用 `downloadThreads` 控制下载执行器并发，单文件支持 Range 续传。本启动器把「单文件分片」与「多文件并发」拆成两个独立设置，控制更细，同时保留不支持 Range 时自动退回单连接。
 

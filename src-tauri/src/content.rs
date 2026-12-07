@@ -1343,7 +1343,7 @@ fn unique_dest(dir: &Path, file_name: &str) -> PathBuf {
     dir.join(format!("{stem}-new{ext}"))
 }
 
-fn open_folder(dir: &Path) -> Result<(), String> {
+pub(crate) fn open_folder(dir: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     let status = std::process::Command::new("cmd")
         .args(["/C", "start", ""])

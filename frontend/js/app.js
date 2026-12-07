@@ -464,10 +464,15 @@ function renderPlay(view) {
         <div class="detail-box">
           <div class="detail-title">实例详情</div>
           ${instanceDetailHtml()}
+          <div class="row" style="margin-top:8px;">
+            <button class="btn secondary btn-sm" id="btn-content-mgr">管理内容</button>
+            <button class="btn secondary btn-sm" id="btn-log-mgr">查看日志</button>
+          </div>
         </div>
 
         <button class="btn secondary" id="btn-instance-mgr">实例管理</button>
         <button class="btn secondary" id="btn-instance-set">实例设置</button>
+        <button class="btn secondary" id="btn-local-modpack">安装本地整合包</button>
         <button class="btn" id="btn-launch">▶ 启动游戏</button>
         <div class="launch-progress ${state.launchProgress.active ? '' : 'hidden'}" id="launch-progress">
           <div class="task-head"><span>启动进度</span><span id="launch-progress-pct">${esc(state.launchProgress.pct)}%</span></div>
@@ -505,10 +510,22 @@ function renderPlay(view) {
   });
   $('#btn-manage-account').onclick = openAccountManager;
   $('#btn-add-account').onclick = addAccountDialog;
-  $('#btn-export-log').onclick = () => toast('导出游戏日志：日志目录已打开（占位）');
+  $('#btn-export-log').onclick = () => {
+    if (!state.selectedInstance) { toast('请先选择实例'); return; }
+    openContentManager(state.selectedInstance, 'log');
+  };
   hydrateAvatars(view);
   $('#btn-instance-mgr').onclick = openInstanceManager;
-  $('#btn-instance-set').onclick = openInstanceSettings;
+  $('#btn-instance-set').onclick = () => openInstanceSettings();
+  $('#btn-local-modpack').onclick = installLocalModpackDialog;
+  $('#btn-content-mgr').onclick = () => {
+    if (!state.selectedInstance) { toast('请先选择实例'); return; }
+    openContentManager(state.selectedInstance);
+  };
+  $('#btn-log-mgr').onclick = () => {
+    if (!state.selectedInstance) { toast('请先选择实例'); return; }
+    openContentManager(state.selectedInstance, 'log');
+  };
   $('#btn-launch').onclick = launchSelected;
 }
 
@@ -538,7 +555,9 @@ async function openInstanceManager() {
         <div class="muted">${esc(v.mc_version)} · ${esc(v.loader)}${v.loader_version ? ' ' + esc(v.loader_version) : ''} · ${v.external ? '外部目录' : '独立游戏目录'}</div>
       </div>
       <div class="mgr-actions">
-        ${v.external ? '<span class="dim">原地读取，不占额外空间</span>' : '<button class="btn secondary btn-sm" data-manage="' + esc(v.id) + '">管理内容</button>'}
+        <button class="btn secondary btn-sm" data-manage="${esc(v.id)}">管理内容</button>
+        <button class="btn secondary btn-sm" data-logs="${esc(v.id)}">日志</button>
+        <button class="btn secondary btn-sm" data-settings="${esc(v.id)}">实例设置</button>
       </div>
     </div>`).join('');
 
@@ -562,7 +581,10 @@ async function openInstanceManager() {
           </div>
           <div class="dim" style="margin-bottom:6px;">目录里必须有 <code>versions</code> 文件夹；Prism / MultiMC 填单个实例目录也可以。</div>
           <div id="mgr-custom-list" class="mgr-list" style="margin-bottom:10px;"></div>
-          <button class="btn secondary" id="btn-scan-others">扫描其他启动器</button>
+          <div class="row" style="margin-bottom:8px;flex-wrap:wrap;">
+            <button class="btn secondary" id="btn-scan-others">扫描其他启动器</button>
+            <button class="btn" id="mgr-local-modpack" style="width:auto;">安装本地整合包</button>
+          </div>
           <div id="scan-results" class="mgr-list" style="margin-top:10px;"></div>
         </div>
       </div>
@@ -575,6 +597,16 @@ async function openInstanceManager() {
   mask.querySelectorAll('[data-manage]').forEach((btn) => {
     btn.onclick = () => openContentManager(btn.dataset.manage);
   });
+  mask.querySelectorAll('[data-logs]').forEach((btn) => {
+    btn.onclick = () => openContentManager(btn.dataset.logs, 'log');
+  });
+  mask.querySelectorAll('[data-settings]').forEach((btn) => {
+    btn.onclick = () => openInstanceSettings(btn.dataset.settings);
+  });
+  mask.querySelector('#mgr-local-modpack').onclick = () => {
+    closeModal();
+    installLocalModpackDialog();
+  };
 
   const results = mask.querySelector('#scan-results');
   const customList = mask.querySelector('#mgr-custom-list');
@@ -686,23 +718,25 @@ async function openInstanceManager() {
 
 
 /* ---------------- 实例内容管理（模组 / 资源包 / 光影 / 存档） ---------------- */
-async function openContentManager(instanceId) {
+async function openContentManager(instanceId, initialKind = 'mod') {
   const inst = state.localVersions.find((v) => v.id === instanceId);
   if (!inst) { toast('找不到实例'); return; }
-  let kind = 'mod';
+  let kind = initialKind;
+  const tabs = [
+    ['mod', '模组'], ['resourcepack', '资源包'], ['shader', '光影'],
+    ['world', '存档'], ['log', '日志'], ['crash', '崩溃报告'],
+  ];
+  const isLog = () => kind === 'log' || kind === 'crash';
 
   const mask = document.createElement('div');
   mask.id = 'modal-mask';
   mask.className = 'modal-mask';
   mask.innerHTML = `
-    <div class="modal-card" style="width:min(780px,94vw);max-height:88vh;overflow:hidden;display:flex;flex-direction:column;">
+    <div class="modal-card" style="width:min(820px,94vw);max-height:88vh;overflow:hidden;display:flex;flex-direction:column;">
       <div class="modal-title">管理内容 · ${esc(inst.name)}</div>
       <div class="modal-body" style="flex:1;min-height:0;display:flex;flex-direction:column;">
         <div class="row" style="margin-bottom:10px;flex-wrap:wrap;">
-          <button class="btn secondary btn-sm" data-kind="mod">模组</button>
-          <button class="btn secondary btn-sm" data-kind="resourcepack">资源包</button>
-          <button class="btn secondary btn-sm" data-kind="shader">光影</button>
-          <button class="btn secondary btn-sm" data-kind="world">存档</button>
+          ${tabs.map(([k, label]) => `<button class="btn secondary btn-sm" data-kind="${k}">${label}</button>`).join('')}
           <button class="btn secondary btn-sm" id="content-open-dir" style="margin-left:auto;">打开文件夹</button>
         </div>
         <div class="dim" id="content-summary" style="margin-bottom:8px;">正在读取…</div>
@@ -717,17 +751,73 @@ async function openContentManager(instanceId) {
 
   const list = mask.querySelector('#content-list');
   const summary = mask.querySelector('#content-summary');
+  const openDir = () => {
+    if (isLog()) {
+      call('open_instance_logs_dir', { instanceId, category: kind }).catch((err) => toast(String(err), 5000));
+    } else {
+      call('open_instance_content_dir', { instanceId, kind }).catch((err) => toast(String(err), 5000));
+    }
+  };
   const paintTabs = () => {
     mask.querySelectorAll('[data-kind]').forEach((b) => {
       b.className = `btn ${b.dataset.kind === kind ? '' : 'secondary'} btn-sm`;
     });
-    mask.querySelector('#content-open-dir').onclick = () => {
-      call('open_instance_content_dir', { instanceId, kind }).catch((err) => toast(String(err), 5000));
-    };
+    mask.querySelector('#content-open-dir').onclick = openDir;
+  };
+
+  const loadLogs = async () => {
+    summary.textContent = '正在读取日志…';
+    list.innerHTML = '<div class="loading-text">正在读取实例日志…</div><div class="loading-bar"></div>';
+    try {
+      const all = await call('list_instance_logs', { instanceId });
+      const items = all.filter((x) => x.category === kind);
+      summary.textContent = `${kind === 'crash' ? '崩溃报告' : '日志'}共 ${items.length} 个；点击「查看」阅读内容，删除会直接修改实例目录。`;
+      list.innerHTML = items.map((it) => {
+        const size = it.size > 1024 * 1024
+          ? `${(it.size / 1024 / 1024).toFixed(2)} MB`
+          : `${(it.size / 1024).toFixed(1)} KB`;
+        const time = it.modified ? new Date(it.modified * 1000).toLocaleString('zh-CN') : '';
+        return `
+          <div class="mgr-row">
+            <div class="mgr-info" style="min-width:0;">
+              <div class="instance-name" style="font-size:13px;">${esc(it.name)}</div>
+              <div class="muted">${size}${time ? ' · ' + esc(time) : ''}</div>
+            </div>
+            <div class="mgr-actions">
+              <button class="btn secondary btn-sm" data-view-log="${esc(it.name)}" data-log-cat="${esc(it.category)}">查看</button>
+              <button class="btn secondary btn-sm" data-del-log="${esc(it.name)}" data-log-cat="${esc(it.category)}">删除</button>
+            </div>
+          </div>`;
+      }).join('') || `<div class="muted">这个实例还没有${kind === 'crash' ? '崩溃报告' : '日志'}。</div>`;
+
+      list.querySelectorAll('[data-view-log]').forEach((btn) => {
+        btn.onclick = () => openLogViewer(instanceId, btn.dataset.logCat, btn.dataset.viewLog);
+      });
+      list.querySelectorAll('[data-del-log]').forEach((btn) => {
+        btn.onclick = async () => {
+          if (!window.confirm(`确定删除「${btn.dataset.delLog}」吗？此操作不可恢复。`)) return;
+          btn.disabled = true;
+          try {
+            await call('delete_instance_log', {
+              instanceId, category: btn.dataset.logCat, name: btn.dataset.delLog,
+            });
+            toast('日志已删除');
+            await loadLogs();
+          } catch (err) {
+            btn.disabled = false;
+            toast(typeof err === 'string' ? err : (err && err.message) || '删除失败', 6000);
+          }
+        };
+      });
+    } catch (err) {
+      summary.textContent = '读取失败';
+      list.innerHTML = `<div class="muted">${esc(typeof err === 'string' ? err : (err && err.message) || '读取失败')}</div>`;
+    }
   };
 
   const load = async () => {
     paintTabs();
+    if (isLog()) return loadLogs();
     list.innerHTML = '<div class="loading-text">正在读取实例内容…</div><div class="loading-bar"></div>';
     try {
       const items = await call('list_instance_content', { instanceId, kind });
@@ -789,6 +879,36 @@ async function openContentManager(instanceId) {
   load();
 }
 
+/* 日志阅读器：独立遮罩，关闭时不影响下面的内容管理窗口。 */
+async function openLogViewer(instanceId, category, name) {
+  let text;
+  try {
+    text = await call('read_instance_log', { instanceId, category, name });
+  } catch (_) {
+    return;
+  }
+  const mask = document.createElement('div');
+  mask.id = 'log-viewer-mask';
+  mask.className = 'modal-mask';
+  mask.innerHTML = `
+    <div class="modal-card" style="width:min(900px,94vw);max-height:90vh;overflow:hidden;display:flex;flex-direction:column;">
+      <div class="modal-title">${category === 'crash' ? '崩溃报告' : '日志'} · ${esc(name)}</div>
+      <div class="modal-body" style="flex:1;min-height:0;">
+        <pre class="log-view">${esc(text)}</pre>
+      </div>
+      <div class="modal-actions">
+        <button class="btn secondary" id="log-open-dir">打开文件夹</button>
+        <button class="btn" id="log-view-close">关闭</button>
+      </div>
+    </div>`;
+  document.body.appendChild(mask);
+  mask.querySelector('#log-view-close').onclick = () => mask.remove();
+  mask.querySelector('#log-open-dir').onclick = () => {
+    call('open_instance_logs_dir', { instanceId, category }).catch((err) => toast(String(err), 5000));
+  };
+  mask.addEventListener('click', (e) => { if (e.target === mask) mask.remove(); });
+}
+
 /* ---------------- 实例设置弹窗（语言 / 跳过开场） ---------------- */
 // 与 Minecraft 的 lang 代码一一对应，值直接写进 options.txt 的 lang 键。
 const GAME_LANGUAGES = [
@@ -822,8 +942,8 @@ function closeBtnHandler(mask) {
   if (btn) btn.onclick = () => { stopMsPoll(); closeModal(); };
 }
 
-async function openInstanceSettings() {
-  const id = state.selectedInstance;
+async function openInstanceSettings(instanceId) {
+  const id = instanceId || state.selectedInstance;
   if (!id) { toast('请先选择要设置的实例'); return; }
 
   let opts;
@@ -880,7 +1000,7 @@ async function openInstanceSettings() {
 }
 
 function contentKindLabel(kind) {
-  return { mod: '模组', modpack: '整合包', shader: '光影', resourcepack: '资源包', world: '存档' }[kind] || '内容';
+  return { mod: '模组', modpack: '整合包', shader: '光影', resourcepack: '资源包', world: '存档', log: '日志', crash: '崩溃报告' }[kind] || '内容';
 }
 
 const RELEASE_CHANNELS = {
@@ -1153,10 +1273,10 @@ async function addAccountDialog() {
         </div>
 
         <div class="acc-pane hidden" data-pane="microsoft">
-          <div class="dim">点击「浏览器登录」会打开微软官方授权页，授权后自动返回启动器，无需输入密码。</div>
+          <div class="dim">点击「微软登录」会打开启动器内的微软官方授权页；默认显示 “Minecraft”，授权后自动返回，无需输入密码。</div>
           <div id="ms-browser-box" class="ms-box hidden">
-            <div>浏览器没有自动打开？<a href="#" id="ms-auth-link">点此打开微软登录页</a></div>
-            <div class="dim" id="ms-browser-status">等待浏览器授权…</div>
+            <div id="ms-browser-fallback">浏览器没有自动打开？<a href="#" id="ms-auth-link">点此打开微软登录页</a></div>
+            <div class="dim" id="ms-browser-status">等待微软授权…</div>
           </div>
           <div id="ms-box" class="ms-box hidden">
             <div>在浏览器打开：<b id="ms-uri"></b></div>
@@ -1168,12 +1288,12 @@ async function addAccountDialog() {
             <div class="dim" id="ms-status">等待授权…</div>
           </div>
           <div class="row" style="margin-top:8px;">
-            <button class="btn secondary btn-sm" id="ms-use-device">改用设备码登录</button>
+            <button class="btn secondary btn-sm ${customClientId ? '' : 'hidden'}" id="ms-use-device">改用设备码登录</button>
           </div>
           <div class="dim" style="margin-top:8px;">
             ${customClientId
               ? `当前使用自定义 Client ID：${esc(customClientId)}`
-              : '使用内置的 HMCL 兼容公共 Client ID；如遇微软限制，可在设置里换成自己的 Azure 应用。'}
+              : '使用微软官方 Minecraft 公共客户端 ID，授权页显示 Minecraft；如需显示自己的应用名，可在设置里填写自己注册的 Azure Client ID。'}
           </div>
         </div>
       </div>
@@ -1275,6 +1395,8 @@ async function startMsBrowserLogin(mask, submit) {
   const deviceBox = mask.querySelector('#ms-box');
   const statusEl = mask.querySelector('#ms-browser-status');
   const link = mask.querySelector('#ms-auth-link');
+  const fallback = mask.querySelector('#ms-browser-fallback');
+  const deviceBtn = mask.querySelector('#ms-use-device');
   if (msPollTimer) stopMsPoll();
   const seq = ++msAuthSeq;
 
@@ -1297,12 +1419,19 @@ async function startMsBrowserLogin(mask, submit) {
   if (seq !== msAuthSeq) return;
   activeMsAuthId = info.loginId;
 
-  const opened = await openMsLoginPage(info.authUrl);
-  link.href = info.authUrl;
-  link.onclick = (e) => { e.preventDefault(); openMsLoginPage(info.authUrl); };
-  statusEl.textContent = opened
-    ? '已打开系统浏览器，请在微软页面完成授权…'
-    : '浏览器没有自动打开，请点击上面的链接完成授权…';
+  if (info.embedded) {
+    if (fallback) fallback.classList.add('hidden');
+    if (deviceBtn) deviceBtn.classList.add('hidden');
+    statusEl.textContent = '已打开启动器内的微软登录窗口，请完成授权…';
+  } else {
+    const opened = await openMsLoginPage(info.authUrl);
+    link.href = info.authUrl;
+    link.onclick = (e) => { e.preventDefault(); openMsLoginPage(info.authUrl); };
+    if (fallback) fallback.classList.remove('hidden');
+    statusEl.textContent = opened
+      ? '已打开系统浏览器，请在微软页面完成授权…'
+      : '浏览器没有自动打开，请点击上面的链接完成授权…';
+  }
   submit.textContent = '等待浏览器授权…';
 
   try {
@@ -2392,6 +2521,58 @@ async function downloadVersion(versionId, trigger = null) {
   }
 }
 
+/* ---------------- 本地整合包安装 ---------------- */
+// 通过 Tauri 原生文件选择器拿绝对路径；dialog 插件失败时退回手填路径。
+async function pickLocalModpackFile() {
+  try {
+    const selected = await invoke('plugin:dialog|open', {
+      options: {
+        multiple: false,
+        directory: false,
+        title: '选择本地整合包',
+        filters: [{ name: 'Minecraft 整合包', extensions: ['mrpack', 'zip'] }],
+      },
+    });
+    if (typeof selected === 'string') return selected;
+    if (Array.isArray(selected)) return selected[0] || '';
+    if (selected && typeof selected === 'object') return selected.path || selected.filePath || '';
+    return '';
+  } catch (err) {
+    const manual = window.prompt('无法打开文件选择器，请填写整合包绝对路径（.mrpack / .zip）：');
+    return manual ? manual.trim() : '';
+  }
+}
+
+async function installLocalModpackDialog() {
+  if (state.taskChannels.modpack) {
+    toast('已有整合包正在安装，请等它完成');
+    return;
+  }
+  const path = await pickLocalModpackFile();
+  if (!path) return;
+  const name = path.split(/[\\/]/).pop() || '本地整合包';
+  const taskId = startTask(`安装本地整合包 ${name}`, 'modpack', '正在读取整合包…');
+  state.provisionChannel = 'modpack';
+  try {
+    const local = await call('install_local_modpack', { path });
+    state.localVersions = await call('list_local_versions');
+    state.selectedInstance = local.id;
+    updateTask(taskId, 100, '整合包安装完成，已加入启动页实例列表', 'done');
+    delete state.taskChannels.modpack;
+    state.provisionChannel = '';
+    if (state.activeTask === taskId) state.activeTask = null;
+    toast(`整合包已安装：${local.name}（可到启动页选择）`, 5000);
+    render();
+  } catch (err) {
+    const msg = typeof err === 'string' ? err : (err && err.message) || '安装失败';
+    updateTask(taskId, 0, msg, 'failed');
+    delete state.taskChannels.modpack;
+    state.provisionChannel = '';
+    if (state.activeTask === taskId) state.activeTask = null;
+    toast(msg, 8000);
+  }
+}
+
 /* HMCL 式游戏安装向导：原版 / 加载器在同一个弹窗里选，安装一次完成。 */
 const GAME_LOADER_OPTIONS = [
   { value: 'vanilla', label: '原版（不安装加载器）' },
@@ -2713,11 +2894,12 @@ function renderSettings(view) {
         </div>
       </div>
       <div class="field">
-        <label>微软登录 Client ID（可选，留空用内置）</label>
-        <input type="text" id="cfg-msid" value="${esc(c.microsoft_client_id || '')}" placeholder="留空使用内置公共 Client ID" />
+        <label>微软登录 Client ID（可选，留空用官方 Minecraft 公共客户端）</label>
+        <input type="text" id="cfg-msid" value="${esc(c.microsoft_client_id || '')}" placeholder="留空使用官方 Minecraft 公共客户端" />
         <div class="dim">
-          默认使用 HMCL 正式版同款公共 Client ID，开箱即可浏览器登录。若你想用自己注册的 Azure 应用，
-          账户类型选「个人 Microsoft 账户」，开启「允许公共客户端流」，把客户端 ID 填到这里覆盖内置值。
+          留空时使用微软官方 Minecraft 公共客户端 ID，授权页显示 “Minecraft”，走启动器内登录窗口。
+          若想显示自己的应用名，需在 Azure 注册应用：账户类型选「个人 Microsoft 账户」，
+          开启「允许公共客户端流」，回调填 <code>http://localhost:29111/auth-response</code>，再把客户端 ID 填到这里。
         </div>
       </div>
       <button class="btn" id="cfg-save" style="width:auto;">保存设置</button>

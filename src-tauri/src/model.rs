@@ -34,6 +34,10 @@ pub struct Account {
     /// 官方档案里的皮肤纹理地址（微软账号登录时写入，头像缓存用）。
     #[serde(default)]
     pub skin_url: String,
+    /// 该微软账号登录时使用的 Azure Client ID。续期必须用同一个应用，
+    /// 否则 refresh_token 会被微软拒绝。旧账号为空时按 HMCL 公共 ID 处理。
+    #[serde(default)]
+    pub oauth_client_id: String,
 }
 
 /// 返回给前端的账号视图：不含 access_token / refresh_token。

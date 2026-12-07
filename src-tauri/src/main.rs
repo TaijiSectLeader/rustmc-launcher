@@ -26,6 +26,7 @@ mod java;
 mod lan;
 mod launch;
 mod loaders;
+mod logs;
 mod model;
 mod modpack;
 mod options;
@@ -38,6 +39,7 @@ mod weather;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(accounts::MsAuthState::default())
         .manage(lan::LanState::default())
         .invoke_handler(tauri::generate_handler![
@@ -94,6 +96,11 @@ pub fn run() {
             content::content_download_dir,
             content::open_content_download_dir,
             modpack::install_modpack,
+            modpack::install_local_modpack,
+            logs::list_instance_logs,
+            logs::read_instance_log,
+            logs::delete_instance_log,
+            logs::open_instance_logs_dir,
             content::project_versions,
             content::list_installed,
             content::delete_installed,

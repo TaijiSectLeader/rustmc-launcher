@@ -4,6 +4,7 @@
   "description": "主窗口基础能力：允许前端监听下载/安装进度事件。",
   "windows": ["main"],
   "permissions": [
-    "core:default"
+    "core:default",
+    "dialog:default"
   ]
 }
