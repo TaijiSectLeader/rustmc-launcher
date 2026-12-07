@@ -111,16 +111,18 @@ pub async fn search_content(
     query: String,
     loader: String,
     source: String,
+    mc_version: Option<String>,
 ) -> Result<Vec<ContentEntry>, String> {
     let source = if source.is_empty() {
         "modrinth".to_string()
     } else {
         source.to_lowercase()
     };
+    let mc_version = mc_version.unwrap_or_default();
 
     match source.as_str() {
-        "curseforge" | "cf" => search_curseforge(kind, query).await,
-        _ => search_modrinth(kind, query, loader).await,
+        "curseforge" | "cf" => search_curseforge(kind, query, &mc_version).await,
+        _ => search_modrinth(kind, query, loader, &mc_version).await,
     }
 }
 
@@ -129,6 +131,7 @@ async fn search_modrinth(
     kind: String,
     query: String,
     loader: String,
+    mc_version: &str,
 ) -> Result<Vec<ContentEntry>, String> {
     // Modrinth 没有“世界/存档”这个项目类型，继续请求只会返回空列表。
     // 明确提示用户切到 CurseForge，避免误以为搜索坏了。
@@ -136,7 +139,9 @@ async fn search_modrinth(
         return Err("Modrinth 不提供世界下载，请把来源切换到 CurseForge".into());
     }
     let client = reqwest::Client::new();
-    let facets = format!(r#"[["project_type:{}"]]"#, project_type(&kind));
+    // 与 HMCL 的 DownloadListPage 一致：选定实例后按实例 MC 版本过滤，
+    // 避免把其它版本的模组混进搜索结果；加载器兼容性留给版本列表标注。
+    let facets = modrinth_facets(&kind, mc_version)?;
     let resp = client
         .get(MODRINTH_SEARCH)
         .query(&[
@@ -170,10 +175,26 @@ async fn search_modrinth(
         .collect())
 }
 
+/// 按 HMCL 的 Modrinth 搜索参数构造 facets：项目类型 + 可选游戏版本。
+fn modrinth_facets(kind: &str, mc_version: &str) -> Result<String, String> {
+    let mut facets = vec![vec![format!("project_type:{}", project_type(kind))]];
+    if !mc_version.is_empty() {
+        facets.push(vec![format!("versions:{mc_version}")]);
+    }
+    serde_json::to_string(&facets).map_err(|e| e.to_string())
+}
+
 /// CurseForge 搜索（经 MCIM 镜像）。
-async fn search_curseforge(kind: String, query: String) -> Result<Vec<ContentEntry>, String> {
+async fn search_curseforge(
+    kind: String,
+    query: String,
+    mc_version: &str,
+) -> Result<Vec<ContentEntry>, String> {
     let client = reqwest::Client::new();
     let mut queries: Vec<(&str, &str)> = vec![("gameId", CF_GAME_ID), ("pageSize", "30")];
+    if !mc_version.is_empty() {
+        queries.push(("gameVersion", mc_version));
+    }
     if let Some(cid) = cf_class_id(&kind) {
         queries.push(("classId", cid));
     }
@@ -353,16 +374,13 @@ fn map_modrinth_version(
             .map(|d| {
                 let project_id = d.project_id.clone().unwrap_or_default();
                 let version_id = d.version_id.unwrap_or_default();
-                let name = d
-                    .file_name
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| {
-                        if project_id.is_empty() {
-                            version_id.clone()
-                        } else {
-                            project_id.clone()
-                        }
-                    });
+                let name = d.file_name.filter(|s| !s.is_empty()).unwrap_or_else(|| {
+                    if project_id.is_empty() {
+                        version_id.clone()
+                    } else {
+                        project_id.clone()
+                    }
+                });
                 ContentDependency {
                     project_id,
                     version_id,
@@ -1500,13 +1518,25 @@ mod tests {
     #[tokio::test]
     #[ignore = "需要联网访问 CurseForge 镜像"]
     async fn cf_search_parses() {
-        let entries = search_curseforge("mod".into(), "".into())
+        let entries = search_curseforge("mod".into(), "".into(), "")
             .await
             .expect("CF 搜索应成功");
         assert!(!entries.is_empty(), "CF 应返回模组条目");
         let e = &entries[0];
         assert!(!e.project_id.is_empty());
         assert!(!e.title.is_empty());
+    }
+
+    #[test]
+    fn modrinth_search_facets_filter_game_version() {
+        assert_eq!(
+            modrinth_facets("mod", "1.20.1").unwrap(),
+            r#"[["project_type:mod"],["versions:1.20.1"]]"#
+        );
+        assert_eq!(
+            modrinth_facets("resourcepack", "").unwrap(),
+            r#"[["project_type:resourcepack"]]"#
+        );
     }
 
     #[test]
@@ -1612,9 +1642,24 @@ mod tests {
         assert_eq!(mapped.loader, "Fabric");
         assert_eq!(mapped.release_type, "beta");
         assert_eq!(mapped.dependencies.len(), 3);
-        assert!(mapped.dependencies.iter().any(|d| d.kind == "required" && d.project_id == "123"));
-        assert!(mapped.dependencies.iter().any(|d| d.kind == "optional" && d.project_id == "456"));
-        assert!(mapped.dependencies.iter().any(|d| d.kind == "incompatible" && d.project_id == "789"));
+        assert!(
+            mapped
+                .dependencies
+                .iter()
+                .any(|d| d.kind == "required" && d.project_id == "123")
+        );
+        assert!(
+            mapped
+                .dependencies
+                .iter()
+                .any(|d| d.kind == "optional" && d.project_id == "456")
+        );
+        assert!(
+            mapped
+                .dependencies
+                .iter()
+                .any(|d| d.kind == "incompatible" && d.project_id == "789")
+        );
         assert!(mapped.compatible);
     }
 

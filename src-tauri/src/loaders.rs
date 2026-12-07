@@ -283,7 +283,7 @@ pub async fn install_loader_named(
         _ => return Err(format!("暂不支持加载器：{loader}")),
     };
 
-    // 1. 只确保原版元数据 + 客户端 jar 存在；资源 / 依赖留给首次启动补齐。
+    // 1. 确保原版元数据 + 客户端 jar 存在；随后安装加载器并一次性补齐依赖。
     let vanilla = crate::versions::ensure_vanilla_base(mc_version, app).await?;
     let vanilla_dir = versions::instance_dir(&vanilla.local.id);
     let vanilla_jar = vanilla_dir.join(&vanilla.jar);
@@ -352,6 +352,9 @@ pub async fn install_loader_named(
         ..Default::default()
     };
     versions::save_instance(&meta)?;
+    // HMCL 的安装向导会在安装阶段把 libraries / assets 一起下载完，
+    // 而不是拖到第一次启动。这里保持同样的行为：安装成功即可直接启动。
+    finish_loader_provision(&meta.local.id, app).await?;
     emit_loader(app, "加载器安装完成", &display_name);
 
     Ok(meta.local)
@@ -602,9 +605,28 @@ async fn install_forge_into_staging(
         ..Default::default()
     };
     versions::save_instance(&meta)?;
+    // HMCL 的安装向导会在安装阶段把 libraries / assets 一起下载完，
+    // 而不是拖到第一次启动。这里保持同样的行为：安装成功即可直接启动。
+    finish_loader_provision(&meta.local.id, app).await?;
     emit_loader(app, "加载器安装完成", &display_name);
 
     Ok(meta.local)
+}
+
+/// 加载器实例安装后的完整依赖供给。
+///
+/// 原版 jar、加载器 profile、libraries 和 assets 都是实例可启动的必要条件；
+/// 安装阶段全部补齐后写 `.provisioned`，首次启动不再出现“边启动边下载”。
+async fn finish_loader_provision(
+    version_id: &str,
+    app: Option<&tauri::AppHandle>,
+) -> Result<(), String> {
+    emit_loader(app, "正在下载依赖库与资源", version_id);
+    let uuid = crate::accounts::offline_uuid("Player");
+    crate::provision::provision(version_id, "Player", &uuid, app).await?;
+    let marker = versions::instance_dir(version_id).join(".provisioned");
+    fs::write(&marker, b"ok").map_err(|e| format!("写入安装完成标记失败：{e}"))?;
+    Ok(())
 }
 
 /// LiteLoader：官方 meta 只提供 profile 片段，没有 Forge 那样的安装器。
@@ -732,6 +754,7 @@ async fn install_liteloader(
         ..Default::default()
     };
     versions::save_instance(&meta)?;
+    finish_loader_provision(&meta.local.id, app).await?;
     emit_loader(app, "加载器安装完成", &display_name);
     Ok(meta.local)
 }

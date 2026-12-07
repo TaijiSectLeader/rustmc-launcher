@@ -219,9 +219,9 @@ pub async fn download_version(
 
 /// 只准备加载器安装所需的最小原版文件：版本 JSON + 客户端 jar。
 ///
-/// 与 `download_version_inner` 的区别是**不下载任何资源、依赖库和原生库**，
-/// 这些交给首次启动时的 `provision` 按进度补齐。这样在下载页安装加载器时
-/// 不会因为“先下一整份原版游戏”而等待几十分钟，行为与 HMCL 的加载器安装一致。
+/// 与 `download_version_inner` 的区别是**不在这里下载资源、依赖库和原生库**；
+/// 加载器安装完成后会由 `loaders::finish_loader_provision` 一次性补齐，因此
+/// 不会先下一整份原版再开始装加载器，行为与 HMCL 的安装向导一致。
 pub async fn ensure_vanilla_base(
     mc_version: &str,
     app: Option<&tauri::AppHandle>,

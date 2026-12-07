@@ -15,11 +15,16 @@ const state = {
   // 下载页
   dlCategory: 'game',
   dlSource: 'modrinth',
+  dlMcVersion: '',
+  dlVersionTouched: false,
+  dlVersionInstance: null,
   entries: [],
   loading: false,
   loader: { mcVersion: '', versions: [], selected: '' },
   activeTask: null,
   taskChannels: {},
+  // 依赖供给事件应归到哪个任务：game/loader/modpack/launch。
+  provisionChannel: '',
   dockOpen: true,
   launchProgress: { active: false, pct: 0, text: '' },
   launcherVersion: '',
@@ -209,14 +214,17 @@ function formatDuration(ms) {
 
 // 原版下载的依赖库、资源索引、资源文件是三次独立 run_jobs。
 // 按阶段映射到 6%→95%，任务栏百分比只前进不回退。
-function provisionPercent(stage, done, total) {
-  if (!total) return 6;
+function provisionPercent(stage, done, total, base = 6, cap = 95) {
+  if (!total) return base;
   const ratio = Math.max(0, Math.min(1, done / total));
-  let base = 6;
-  let span = 36;
-  if (stage.includes('资源索引')) { base = 42; span = 3; }
-  else if (stage.includes('资源文件')) { base = 45; span = 50; }
-  return Math.min(95, base + Math.round(ratio * span));
+  const span = Math.max(0, cap - base);
+  // 依赖库占前 40%，资源索引是一个短阶段，资源文件占后半段。
+  // 加载器安装会给 base=55，避免从加载器阶段的进度倒退回 6%。
+  if (stage.includes('资源索引')) return Math.min(cap, base + Math.round(span * 0.40));
+  if (stage.includes('资源文件')) {
+    return Math.min(cap, base + Math.round(span * 0.45 + ratio * span * 0.50));
+  }
+  return Math.min(cap, base + Math.round(ratio * span * 0.40));
 }
 
 // 后端按文件完成上报字节数；前端按两次上报的差值估算速度。
@@ -1413,6 +1421,7 @@ async function launchSelected() {
   const inst = state.localVersions.find((v) => v.id === versionId);
   const taskId = addTask('启动 ' + (inst ? inst.name : versionId));
   state.taskChannels.launch = taskId;
+  state.provisionChannel = 'launch';
   state.activeTask = taskId;
   updateTask(taskId, 5, '正在校验依赖…', 'running');
   setLaunchProgress(5, '正在校验依赖，缺失文件会自动下载…', true);
@@ -1427,6 +1436,7 @@ async function launchSelected() {
     state.lastLaunchAt = Date.now();
     updateTask(taskId, 100, '游戏进程已拉起', 'done');
     delete state.taskChannels.launch;
+    state.provisionChannel = '';
     // 进程已经拉起，但游戏窗口还要几秒才出现；进度条先停在 100%，
     // 让用户确认“确实启动成功了”，稍后再收起。
     setLaunchProgress(100, '游戏进程已拉起，正在等待游戏窗口…', true);
@@ -1438,6 +1448,7 @@ async function launchSelected() {
     const msg = typeof err === 'string' ? err : (err && err.message) || '启动失败';
     updateTask(taskId, 0, msg, 'failed');
     delete state.taskChannels.launch;
+    state.provisionChannel = '';
     setLaunchProgress(0, msg, true);
     toast(msg, 8000);
   } finally {
@@ -1924,14 +1935,15 @@ async function launchForLan() {
 }
 
 /* ---------------- 下载页 ---------------- */
+// 分类顺序与 HMCL 的下载页一致：游戏、整合包、模组、资源包、光影、世界。
+// 加载器不再是单独分类，而是在“游戏下载”的安装向导里选择。
 const DL_CATEGORIES = [
   { key: 'game', label: '游戏下载' },
   { key: 'modpack', label: '整合包下载' },
   { key: 'mod', label: '模组下载' },
-  { key: 'shader', label: '光影下载' },
   { key: 'resourcepack', label: '资源包下载' },
+  { key: 'shader', label: '光影下载' },
   { key: 'world', label: '世界下载' },
-  { key: 'loader', label: '加载器下载' },
 ];
 
 function renderDownload(view) {
@@ -1945,6 +1957,8 @@ function renderDownload(view) {
       <section class="dl-main card">
         <div class="search-row">
           <input type="text" id="dl-search" placeholder="搜索…" />
+          <input type="text" id="dl-version-filter" list="dl-version-options" placeholder="游戏版本（留空=全部）" />
+          <datalist id="dl-version-options"></datalist>
           <select id="dl-source">
             <option value="modrinth" ${state.dlSource === 'modrinth' ? 'selected' : ''}>Modrinth</option>
             <option value="curseforge" ${state.dlSource === 'curseforge' ? 'selected' : ''}>CurseForge</option>
@@ -1975,14 +1989,38 @@ function renderDownload(view) {
     loadDownloadEntries();
   };
   $('#dl-search-btn').onclick = loadDownloadEntries;
-  // 游戏 / 加载器分类不涉及内容来源，隐藏来源下拉；
-  // 正式版 / 快照下拉只对游戏版本有意义。
+  // 游戏分类不涉及内容来源；正式版 / 快照下拉只对游戏版本有意义。
   const sourceSel = $('#dl-source');
-  if (state.dlCategory === 'game' || state.dlCategory === 'loader') {
-    sourceSel.style.display = 'none';
-  }
+  if (state.dlCategory === 'game') sourceSel.style.display = 'none';
   const typeSel = $('#dl-type');
   if (state.dlCategory !== 'game') typeSel.style.display = 'none';
+  // 内容分类提供游戏版本筛选，行为对齐 HMCL 搜索栏里的“游戏版本”字段；
+  // 默认带出当前实例的 MC 版本，用户清空后显示全部。
+  const versionFilter = $('#dl-version-filter');
+  const versionOptions = $('#dl-version-options');
+  if (versionOptions) {
+    const seen = new Set();
+    versionOptions.innerHTML = state.localVersions
+      .map((v) => String(v.mc_version || '').trim())
+      .filter((v) => v && !seen.has(v) && seen.add(v))
+      .map((v) => `<option value="${esc(v)}"></option>`)
+      .join('');
+  }
+  if (versionFilter) {
+    const current = state.localVersions.find((v) => v.id === state.selectedInstance);
+    // 切换实例时把筛选重置为该实例的 MC 版本；同一实例内则保留用户手动输入。
+    if (state.dlVersionInstance !== (state.selectedInstance || '')) {
+      state.dlVersionInstance = state.selectedInstance || '';
+      state.dlVersionTouched = false;
+      state.dlMcVersion = (current && current.mc_version) || '';
+    }
+    versionFilter.value = state.dlMcVersion;
+    versionFilter.oninput = () => {
+      state.dlVersionTouched = true;
+      state.dlMcVersion = versionFilter.value.trim();
+    };
+    versionFilter.style.display = state.dlCategory === 'game' ? 'none' : '';
+  }
   const searchInput = $('#dl-search');
   const labels = {
     game: '搜索游戏版本…', modpack: '搜索整合包…', mod: '搜索模组…',
@@ -2012,11 +2050,13 @@ async function loadDownloadEntries() {
       return;
     } else {
       const kw = $('#dl-search').value.trim();
+      const mcVersion = (state.dlMcVersion || '').trim();
       state.entries = await call('search_content', {
         kind: state.dlCategory,
         query: kw,
         loader: '',
         source: state.dlSource,
+        mcVersion,
       });
     }
     renderEntryList(list);
@@ -2043,11 +2083,13 @@ function renderEntryList(list) {
       : '<div class="cube"></div>';
     let action = '';
     if (state.dlCategory === 'game') {
-      // 已安装的原版或它的加载器实例都算这个游戏已下载，按钮直接显示“已安装”。
+      // 一个原版可以装多个加载器实例（Fabric / Forge / ...），
+      // 所以已安装时仍保留“新建安装”入口，和 HMCL 的安装向导一致。
       const installed = state.localVersions.some((v) => v.id === e.id || v.mc_version === e.id);
-      action = installed
-        ? '<span class="entry-tag installed">已安装</span>'
-        : `<button class="btn secondary" style="width:auto;" data-dl="${esc(e.id)}">下载</button>`;
+      action = `<div style="display:flex;align-items:center;gap:8px;">
+        ${installed ? '<span class="entry-tag installed">已安装</span>' : ''}
+        <button class="btn secondary" style="width:auto;" data-dl="${esc(e.id)}">${installed ? '新建安装' : '下载'}</button>
+      </div>`;
     } else if (contentKind && e.project_id) {
       action = `<button class="btn secondary" style="width:auto;" data-content="${esc(e.project_id)}">下载</button>`;
     }
@@ -2082,7 +2124,8 @@ function renderEntryList(list) {
   });
 
   list.querySelectorAll('[data-dl]').forEach((btn) => {
-    btn.onclick = () => downloadVersion(btn.dataset.dl, btn);
+    // 和 HMCL 一样，先进入安装向导选加载器，而不是直接闷头下原版。
+    btn.onclick = () => openGameInstallDialog(btn.dataset.dl, btn);
   });
 
   list.querySelectorAll('[data-content]').forEach((btn) => {
@@ -2266,6 +2309,7 @@ async function openContentVersions(entry, trigger) {
       btn.textContent = isModpack ? '安装中…' : '下载中…';
       if (isModpack) {
         const taskId = startTask(`安装整合包 ${entry.title || entry.project_id}`, 'modpack', '正在下载并解析整合包…');
+        state.provisionChannel = 'modpack';
         close();
         try {
           const local = await call('install_modpack', {
@@ -2277,12 +2321,14 @@ async function openContentVersions(entry, trigger) {
           state.selectedInstance = local.id;
           updateTask(taskId, 100, '整合包安装完成，已加入启动页实例列表', 'done');
           delete state.taskChannels.modpack;
+          state.provisionChannel = '';
           if (state.activeTask === taskId) state.activeTask = null;
           toast(`整合包已安装：${local.name}（可到启动页选择）`, 5000);
         } catch (err) {
           const msg = typeof err === 'string' ? err : (err && err.message) || '安装失败';
           updateTask(taskId, 0, msg, 'failed');
           delete state.taskChannels.modpack;
+          state.provisionChannel = '';
           if (state.activeTask === taskId) state.activeTask = null;
           toast(msg, 8000);
         }
@@ -2321,26 +2367,147 @@ async function downloadVersion(versionId, trigger = null) {
   }
   if (trigger) { trigger.disabled = true; trigger.textContent = '下载中…'; }
   const taskId = startTask(`下载游戏 ${versionId}`, 'game', '正在拉取版本清单…');
+  state.provisionChannel = 'game';
   try {
     const local = await call('download_version', { versionId });
     state.localVersions = await call('list_local_versions');
     state.selectedInstance = local.id;
     updateTask(taskId, 100, '游戏及依赖下载完成，可直接启动', 'done');
     delete state.taskChannels.game;
+    state.provisionChannel = '';
     if (state.activeTask === taskId) state.activeTask = null;
-    // 留在下载页，只把当前条目的按钮改成“已安装”，和 HMCL 一样不打断浏览。
-    const btn = document.querySelector(`[data-dl="${CSS.escape(versionId)}"]`);
-    if (btn) { btn.textContent = '已安装'; btn.disabled = true; }
-    else if (trigger) { trigger.textContent = '已安装'; trigger.disabled = true; }
+    // 留在下载页，只刷新条目按钮；已安装仍可点“新建安装”装另一个加载器。
+    const list = $('#dl-list');
+    if (list) renderEntryList(list);
+    else if (trigger) { trigger.textContent = '新建安装'; trigger.disabled = false; }
     toast(`版本 ${versionId} 下载完成，可到启动页选择`);
   } catch (err) {
     const msg = typeof err === 'string' ? err : (err && err.message) || '下载失败';
     updateTask(taskId, 0, msg, 'failed');
     delete state.taskChannels.game;
+    state.provisionChannel = '';
     if (state.activeTask === taskId) state.activeTask = null;
     if (trigger) { trigger.disabled = false; trigger.textContent = '下载'; }
     toast(msg, 8000);
   }
+}
+
+/* HMCL 式游戏安装向导：原版 / 加载器在同一个弹窗里选，安装一次完成。 */
+const GAME_LOADER_OPTIONS = [
+  { value: 'vanilla', label: '原版（不安装加载器）' },
+  { value: 'fabric', label: 'Fabric' },
+  { value: 'quilt', label: 'Quilt' },
+  { value: 'forge', label: 'Forge' },
+  { value: 'neoforge', label: 'NeoForge' },
+  { value: 'liteloader', label: 'LiteLoader（仅旧版本）' },
+];
+
+async function openGameInstallDialog(versionId, trigger) {
+  const loaderOptions = GAME_LOADER_OPTIONS.map((o) =>
+    `<option value="${esc(o.value)}">${esc(o.label)}</option>`
+  ).join('');
+  const mask = document.createElement('div');
+  mask.id = 'modal-mask';
+  mask.className = 'modal-mask';
+  mask.innerHTML = `
+    <div class="modal-card" style="width:min(560px,94vw);">
+      <div class="modal-title">安装 Minecraft ${esc(versionId)}</div>
+      <div class="modal-body">
+        <div class="form-grid">
+          <div class="field">
+            <label>加载器</label>
+            <select id="game-install-loader">${loaderOptions}</select>
+          </div>
+          <div class="field" id="game-install-version-field" style="display:none;">
+            <label>加载器版本</label>
+            <select id="game-install-version"></select>
+          </div>
+        </div>
+        <div class="dim" id="game-install-status" style="min-height:20px;"></div>
+        <div class="dim" style="margin-top:6px;">会一次性下载原版客户端、加载器和全部依赖库/资源，完成后可直接启动；这也是 HMCL 安装向导的做法。</div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn secondary" id="game-install-cancel">取消</button>
+        <button class="btn" id="game-install-start">下载并安装</button>
+      </div>
+    </div>`;
+  document.body.appendChild(mask);
+  const close = () => closeModal();
+  const loaderSel = mask.querySelector('#game-install-loader');
+  const versionField = mask.querySelector('#game-install-version-field');
+  const versionSel = mask.querySelector('#game-install-version');
+  const status = mask.querySelector('#game-install-status');
+  const startBtn = mask.querySelector('#game-install-start');
+  const cache = {};
+  let installing = false;
+
+  const refresh = async () => {
+    const loader = loaderSel.value;
+    versionField.style.display = loader === 'vanilla' ? 'none' : '';
+    versionSel.innerHTML = '';
+    startBtn.disabled = false;
+    if (loader === 'vanilla') {
+      status.textContent = '将安装 Mojang 原版，并补齐依赖库与资源文件。';
+      return;
+    }
+    startBtn.disabled = true;
+    status.textContent = `正在读取 ${loaderLabel(loader)} 版本…`;
+    try {
+      if (!cache[loader]) {
+        cache[loader] = await call('list_loader', { loader, mcVersion: versionId });
+      }
+      const versions = (cache[loader] || []).slice().sort((a, b) =>
+        String(b.version).localeCompare(String(a.version), 'en', { numeric: true, sensitivity: 'base' })
+      );
+      if (!versions.length) {
+        status.textContent = `Minecraft ${versionId} 没有可用的 ${loaderLabel(loader)} 版本。`;
+        return;
+      }
+      const preferred = versions.find((v) => v.stable) || versions[0];
+      versionSel.innerHTML = versions.map((v) =>
+        `<option value="${esc(v.version)}" ${v.version === preferred.version ? 'selected' : ''}>${esc(v.version)}${v.stable ? '（稳定）' : '（测试）'}</option>`
+      ).join('');
+      status.textContent = `共 ${versions.length} 个版本；默认选最新稳定版，安装时会一并补齐依赖库与资源。`;
+      startBtn.disabled = false;
+    } catch (err) {
+      const msg = typeof err === 'string' ? err : (err && err.message) || '加载器版本读取失败';
+      status.textContent = msg;
+    }
+  };
+  loaderSel.onchange = refresh;
+  mask.querySelector('#game-install-cancel').onclick = close;
+  mask.addEventListener('click', (e) => { if (e.target === mask) close(); });
+  startBtn.onclick = async () => {
+    if (installing) return;
+    const loader = loaderSel.value;
+    const loaderVersion = loader === 'vanilla' ? '' : versionSel.value;
+    if (loader !== 'vanilla' && !loaderVersion) {
+      toast('请选择加载器版本');
+      return;
+    }
+    if (loader === 'vanilla' && state.taskChannels.game) {
+      toast('已有游戏版本正在下载，请等它完成');
+      return;
+    }
+    if (loader !== 'vanilla' && state.taskChannels.loader) {
+      toast('已有加载器正在安装，请等它完成');
+      return;
+    }
+    installing = true;
+    startBtn.disabled = true;
+    close();
+    if (loader === 'vanilla') {
+      await downloadVersion(versionId, trigger);
+    } else {
+      await installLoader(loader, versionId, loaderVersion, trigger);
+    }
+  };
+  refresh();
+}
+
+function loaderLabel(value) {
+  const found = GAME_LOADER_OPTIONS.find((o) => o.value === value);
+  return found ? found.label.replace('（仅旧版本）', '') : value;
 }
 
 /* 加载器面板：MC 版本从清单下拉选择，不再手填；选好后自动列出该版本可用的加载器。 */
@@ -2427,24 +2594,29 @@ async function installLoader(type, mc, loaderVersion, trigger) {
     trigger.textContent = '安装中…';
   }
   const taskId = startTask(`安装 ${type} ${loaderVersion}`, 'loader', '正在准备加载器安装…');
+  state.provisionChannel = 'loader';
   try {
     const local = await call('install_loader', { loader: type, mcVersion: mc, loaderVersion });
     state.localVersions = await call('list_local_versions');
     state.selectedInstance = local.id;
     updateTask(taskId, 100, '加载器安装完成，已加入启动页实例列表', 'done');
     delete state.taskChannels.loader;
+    state.provisionChannel = '';
     if (state.activeTask === taskId) state.activeTask = null;
-    if (trigger) { trigger.disabled = true; trigger.textContent = '已安装'; }
+    const list = $('#dl-list');
+    if (list) renderEntryList(list);
+    else if (trigger) { trigger.disabled = false; trigger.textContent = '新建安装'; }
     toast(`加载器安装完成：${local.name}（可到启动页选择）`, 5000);
   } catch (err) {
     const msg = typeof err === 'string' ? err : (err && err.message) || '安装失败';
     updateTask(taskId, 0, msg, 'failed');
     delete state.taskChannels.loader;
+    state.provisionChannel = '';
     if (state.activeTask === taskId) state.activeTask = null;
     toast(msg, 8000);
     if (trigger) {
       trigger.disabled = false;
-      trigger.textContent = '安装';
+      trigger.textContent = '新建安装';
     }
   }
 }
@@ -3130,18 +3302,26 @@ async function init() {
       return { pct, text: `${p.stage || '下载中'}${detail}` };
     };
     const onProvision = (e) => {
-      const channel = state.taskChannels.launch ? 'launch' : 'game';
+      // 加载器安装现在也会在安装阶段补齐 libraries/assets，事件要回到
+      // 当前真正持有任务栏的通道，不能一律记到“游戏下载”。
+      const channel = state.provisionChannel
+        || (state.taskChannels.launch ? 'launch'
+          : state.taskChannels.modpack ? 'modpack'
+          : state.taskChannels.loader ? 'loader'
+          : 'game');
       const payload = { ...((e && e.payload) || {}) };
       const total = Number(payload.total) || 0;
       const done = Number(payload.done) || 0;
+      const base = channel === 'loader' ? 55 : channel === 'modpack' ? 40 : 6;
       if (total > 0) {
-        payload.progress = provisionPercent(String(payload.stage || ''), done, total);
+        payload.progress = provisionPercent(String(payload.stage || ''), done, total, base, 95);
       }
       applyProgress(channel, payload, 95);
     };
     tauriEvent.listen('provision-progress', onProvision).catch(() => { /* 权限缺失时忽略，不影响主流程 */ });
     tauriEvent.listen('modpack-progress', (e) => applyProgress('modpack', (e && e.payload) || {}, 95)).catch(() => {});
-    tauriEvent.listen('loader-progress', (e) => applyProgress('loader', (e && e.payload) || {}, 90)).catch(() => {});
+    // 加载器阶段先走到 50；后续 provision 的依赖/资源阶段从 55 接到 95。
+    tauriEvent.listen('loader-progress', (e) => applyProgress('loader', (e && e.payload) || {}, 50)).catch(() => {});
     tauriEvent.listen('content-progress', (e) => applyProgress('content', (e && e.payload) || {}, 92)).catch(() => {});
     tauriEvent.listen('java-progress', (e) => applyProgress('java', (e && e.payload) || {}, 98)).catch(() => {});
     tauriEvent.listen('update-progress', (e) => {
