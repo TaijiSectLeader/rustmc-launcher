@@ -28,3 +28,9 @@
 - `node --check frontend/js/app.js` 通过。
 - `cargo test --release` 通过（66 passed）。
 - `cargo clippy --all-targets --release -- -D warnings` 通过。
+
+## 启动器自更新实测
+
+- 用 v0.2.2 AppImage 配 `MC_WEATHER_CURRENT_VERSION=0.2.2` 启动，GitHub latest 为 v0.2.3，弹窗正确显示更新说明（`10-v0.2.2启动-发现v0.2.3更新.png`）。
+- 点击「更新并重启」后，v0.2.2 AppImage 被覆盖为 v0.2.3；文件 SHA-256 从 `96df6378...` 变为 `dc3f4402...`，与新包一致；进程重启后标题栏为 v0.2.3。
+- 正常启动 v0.2.3（不注入旧版本环境变量）不弹更新提示（`11-v0.2.3启动-无更新提示.png`）。
