@@ -1,3 +1,7 @@
-8a81ba6af64c1b5e6ccfbe016bccd1f21f1c0e2e040e6e0c4ec42c3ccd1dca32  dist/MC.Weather.Launcher_0.2.5_amd64.AppImage
-b62a5872f1f2504e2b7a44d5d52be5d940a0396fc078e27b7b17c95dfe4cc759  dist/MC.Weather.Launcher_0.2.5_amd64.deb
+671907835864ef6e89d92861ab634947434110da7cb49d2c370d8569ac0708b8  dist/MC.Weather.Launcher_0.2.5_amd64.AppImage
+dc9ba52afc25beb60dab8ca522c3bff17b3b911e25c9803af099ad275b0cef92  dist/MC.Weather.Launcher_0.2.5_amd64.deb
 5180d88891c17bc2aabb8ac9fbc53224b7c7ef99c447a43f59439473e8a0e8e7  dist/mc-weather-launcher_0.2.5_linux-x86_64
+c318a315731c42e2b62f07a95a0ae8e81e807336fd23868fb6d7f0ad125f2cce  dist/MC.Weather.Launcher_0.2.5_x64-setup.exe
+695b0d8ad90f67b674ab6e04ace0104f44f28ac938b6504c2990b72a055c4a79  dist/MC.Weather.Launcher_0.2.5_x64_en-US.msi
+9b0be60ac2d148e2b2ff36914fc1b6b380740a6b21c52d650288f6e83e5f412e  dist/MC.Weather.Launcher_0.2.5_aarch64.dmg
+3144dfa90f23699d93d6e0b1bc0bfcad134ddc76f688eceb41f0df7fc737c14f  dist/MC.Weather.Launcher_0.2.5_x64.dmg
