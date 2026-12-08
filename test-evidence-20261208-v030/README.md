@@ -8,6 +8,9 @@
 - `01-实例设置-Java内存.png`：实例设置新增“实例 Java 路径”“实例内存”，按物理内存显示推荐区间（本机约 4GB，建议 512–1536MB），并提供“使用推荐”。
 - `02-启动前模组预检.png`：在 Forge 实例放入两个伪造 Fabric 模组后启动，预检列出 3 个错误：Sodium 重复安装、两个 jar 为 Fabric 模组装入 Forge 实例；文件列表定位正确。
 - `03-启动失败诊断.png`：写入包含 `UnsupportedClassVersionError` 的 `latest.log` 后点击“诊断最近日志”，弹出“Java 版本不匹配：该版本需要 Java 17”，并展示日志证据。
+- `04-更新提示-v0.3.0.png`：用 v0.2.4 启动 AppImage，启动后自动检查 GitHub Release，提示发现 v0.3.0；点击“更新并重启”后，目标 AppImage 被替换为 GitHub 最新资产（文件大小/时间戳变化），验证下载与替换链路。
+
+> 本机测试环境没有可用的 FUSE，更新脚本替换文件后直接重启 AppImage 会失败；日常桌面 Linux 有 FUSE 时不受影响。
 
 ## 自动化验证
 
