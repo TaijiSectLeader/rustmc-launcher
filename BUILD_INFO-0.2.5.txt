@@ -1,0 +1,31 @@
+MC 天气启动器 v0.2.5 构建信息
+================================
+
+版本: 0.2.5
+构建时间: 2026-12-08 21:41 (Asia/Shanghai)
+构建主机: Linux x86_64 (云主机)
+Git 提交: c0df694
+Git 标签: v0.2.5
+
+工具链:
+- rustc 1.99.1 (58cf8f9c3 2026-10-13)
+- cargo 1.99.1 (5f94df478 2026-08-27)
+- node v22.23.4
+- tauri-cli 2.13.0
+
+本地构建命令:
+PATH="$HOME/.cargo/bin:$PATH" tauri build --bundles deb appimage
+
+本地产物:
+- dist/MC.Weather.Launcher_0.2.5_amd64.AppImage  (约 89 MB)
+- dist/MC.Weather.Launcher_0.2.5_amd64.deb       (约 15 MB)
+- dist/mc-weather-launcher_0.2.5_linux-x86_64    (约 30 MB)
+
+校验:
+- cargo test: 70 passed / 0 failed / 13 ignored
+- cargo clippy --all-targets -- -D warnings: 通过
+- node --check frontend/js/app.js: 通过
+
+说明:
+- Windows setup/MSI 与 macOS aarch64/x64 dmg 由 GitHub Actions tag 构建生成。
+- GitHub Actions run: 48074318799 (v0.2.5 tag)
