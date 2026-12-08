@@ -542,6 +542,7 @@ function instanceDetailHtml() {
 
 /* ---------------- 实例管理（读取其他启动器游戏） ---------------- */
 async function openInstanceManager() {
+  if (document.getElementById('modal-mask')) closeModal();
   let games = [];
   try {
     games = await call('list_local_versions');
@@ -721,6 +722,8 @@ async function openInstanceManager() {
 async function openContentManager(instanceId, initialKind = 'mod') {
   const inst = state.localVersions.find((v) => v.id === instanceId);
   if (!inst) { toast('找不到实例'); return; }
+  // 从实例管理弹窗进入时，先关掉旧弹窗，避免两层遮罩叠在一起。
+  if (document.getElementById('modal-mask')) closeModal();
   let kind = initialKind;
   const tabs = [
     ['mod', '模组'], ['resourcepack', '资源包'], ['shader', '光影'],
@@ -739,6 +742,7 @@ async function openContentManager(instanceId, initialKind = 'mod') {
           ${tabs.map(([k, label]) => `<button class="btn secondary btn-sm" data-kind="${k}">${label}</button>`).join('')}
           <button class="btn secondary btn-sm" id="content-open-dir" style="margin-left:auto;">打开文件夹</button>
         </div>
+        <div class="dim path-line" id="content-path" title="">正在解析实例目录…</div>
         <div class="dim" id="content-summary" style="margin-bottom:8px;">正在读取…</div>
         <div class="entry-list" id="content-list" style="overflow:auto;flex:1;min-height:120px;"></div>
       </div>
@@ -748,6 +752,18 @@ async function openContentManager(instanceId, initialKind = 'mod') {
   const close = () => closeModal();
   mask.querySelector('#content-mgr-close').onclick = close;
   mask.addEventListener('click', (e) => { if (e.target === mask) close(); });
+
+  const pathLine = mask.querySelector('#content-path');
+  call('get_instance_dir', { instanceId }).then((info) => {
+    const mode = info.external
+      ? (info.isolated ? '外部实例 · 版本隔离目录' : '外部实例 · 共享游戏目录')
+      : '本启动器实例 · 独立目录';
+    const hint = info.external && !info.isolated && info.canToggle ? '（可在实例设置开启版本隔离）' : '';
+    pathLine.textContent = `${mode}：${info.path}${hint}`;
+    pathLine.title = info.path;
+  }).catch(() => {
+    pathLine.textContent = '实例目录：读取失败';
+  });
 
   const list = mask.querySelector('#content-list');
   const summary = mask.querySelector('#content-summary');
@@ -937,6 +953,13 @@ function closeModal() {
   document.querySelectorAll('#modal-mask').forEach((m) => m.remove());
 }
 
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && document.getElementById('modal-mask')) {
+    e.preventDefault();
+    closeModal();
+  }
+});
+
 function closeBtnHandler(mask) {
   const btn = mask.querySelector('#acc-cancel, #set-cancel');
   if (btn) btn.onclick = () => { stopMsPoll(); closeModal(); };
@@ -945,6 +968,7 @@ function closeBtnHandler(mask) {
 async function openInstanceSettings(instanceId) {
   const id = instanceId || state.selectedInstance;
   if (!id) { toast('请先选择要设置的实例'); return; }
+  if (document.getElementById('modal-mask')) closeModal();
 
   let opts;
   try {
@@ -952,6 +976,10 @@ async function openInstanceSettings(instanceId) {
   } catch (_) {
     return; // 错误已由 call 提示
   }
+  let dirInfo = null;
+  try {
+    dirInfo = await call('get_instance_dir', { instanceId: id });
+  } catch (_) { /* 目录信息读不到时仍允许改语言和启动行为 */ }
 
   const optionsHtml = GAME_LANGUAGES
     .map((l) => `<option value="${esc(l.code)}" ${l.code === opts.lang ? 'selected' : ''}>${esc(l.label)} · ${esc(l.code)}</option>`)
@@ -964,6 +992,17 @@ async function openInstanceSettings(instanceId) {
     <div class="modal-card">
       <div class="modal-title">实例设置 · ${esc(id)}</div>
       <div class="modal-body">
+        <div class="field">
+          <label>游戏目录</label>
+          <div class="dim path-line" title="${esc(dirInfo ? dirInfo.path : '')}">${esc(dirInfo ? dirInfo.path : '读取失败')}</div>
+          ${dirInfo && dirInfo.canToggle ? `
+            <label class="check-row" style="margin-top:8px;">
+              <input type="checkbox" id="set-isolated" ${dirInfo.isolated ? 'checked' : ''} />
+              <span>版本隔离：模组、资源包、光影、存档和日志放在该实例自己的 <code>versions/&lt;id&gt;</code> 目录</span>
+            </label>
+            <div class="dim">关闭后读取外部启动器的公共 <code>mods</code> / <code>saves</code>；本启动器下载的实例始终隔离。</div>
+          ` : '<div class="dim">本启动器实例始终使用独立目录（版本隔离）。</div>'}
+        </div>
         <div class="field">
           <label>游戏语言</label>
           <select id="set-lang">${optionsHtml}</select>
@@ -991,7 +1030,11 @@ async function openInstanceSettings(instanceId) {
   document.getElementById('set-save').onclick = async () => {
     const lang = document.getElementById('set-lang').value;
     const skip = document.getElementById('set-skip').checked;
+    const isolateBox = document.getElementById('set-isolated');
     try {
+      if (isolateBox) {
+        await call('set_instance_isolation', { instanceId: id, isolated: isolateBox.checked });
+      }
       await call('save_instance_options', { versionId: id, lang, skipOnboarding: skip });
       closeModal();
       toast('实例设置已保存，下次启动生效');

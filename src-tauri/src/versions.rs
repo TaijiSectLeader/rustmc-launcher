@@ -30,6 +30,19 @@ pub struct InstanceMeta {
     /// 外部客户端 jar 的绝对路径（原地登记时使用）。
     #[serde(default)]
     pub external_jar: String,
+    /// 外部实例对应的版本目录（原地登记时记录，通常是
+    /// `<game_root>/versions/<id>`）。用于版本隔离时定位它自己的
+    /// mods / saves / logs，而不是误读 `.minecraft` 根目录。
+    #[serde(default)]
+    pub external_version_dir: String,
+    /// 外部实例是否启用版本隔离。
+    ///
+    /// `None` 表示默认开启：只要外部实例存在自己的版本目录，就读
+    /// `<game_root>/versions/<id>`，与 HMCL 的版本隔离一致；用户在实例
+    /// 设置里关闭后写入 `Some(false)`，才回到对方 `.minecraft` 根目录。
+    /// 本启动器自己的实例永远隔离，不读取这个字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolated: Option<bool>,
     /// 是否与其它版本共享游戏目录（false = 版本隔离，每个实例独立）。
     /// 缺省 false，保证老实例升级后仍然各自独立。
     #[serde(default)]
@@ -51,15 +64,73 @@ impl InstanceMeta {
         !self.game_root.is_empty()
     }
 
+    /// 外部实例对应的版本目录。
+    ///
+    /// 原地登记时优先用 `external_version_dir`；老元数据没有这个字段，
+    /// 就从外部 version JSON 的父目录推导。Prism / MultiMC 这类本来
+    /// 就是一个实例一个 `.minecraft` 的目录没有 `versions/<id>`，此时
+    /// 返回 `None`，继续用实例根目录。
+    pub fn external_version_dir_path(&self) -> Option<PathBuf> {
+        if !self.is_external() {
+            return None;
+        }
+        if !self.external_version_dir.is_empty() {
+            return Some(PathBuf::from(&self.external_version_dir));
+        }
+        if !self.external_json.is_empty() {
+            let path = PathBuf::from(&self.external_json);
+            if let Some(parent) = path.parent()
+                && parent.file_name().and_then(|s| s.to_str()) == Some(self.local.id.as_str())
+            {
+                return Some(parent.to_path_buf());
+            }
+        }
+        let candidate = PathBuf::from(&self.game_root)
+            .join("versions")
+            .join(&self.local.id);
+        candidate.is_dir().then_some(candidate)
+    }
+
+    /// 外部实例是否提供“版本隔离”开关。
+    ///
+    /// Prism / MultiMC 的实例根目录本身就是独立游戏目录，再套一层
+    /// `versions/<id>` 反而会读错，所以对它们不提供开关。
+    pub fn supports_isolation_switch(&self) -> bool {
+        if !self.is_external() || self.external_version_dir_path().is_none() {
+            return false;
+        }
+        !self.local.source.contains("Prism") && !self.local.source.contains("MultiMC")
+    }
+
+    /// 外部实例当前是否按版本隔离目录运行。
+    fn external_isolated(&self) -> bool {
+        if !self.supports_isolation_switch() {
+            return false;
+        }
+        // 老数据没有显式选择时默认隔离。HMCL / PCL2 / 官方启动器的
+        // 版本目录本来就是按版本分的，实例管理应当先看它自己的
+        // mods / saves / logs，而不是 `.minecraft` 根目录里的公共内容。
+        // 想共用公共目录的用户可以在实例设置里关闭。
+        self.isolated.unwrap_or(true)
+    }
+
     /// 启动时的工作目录（存档、mods、options.txt 都在这里）。
     ///
-    /// 强制版本隔离：每个本启动器实例都用自己的目录，mods、资源包、光影、
-    /// 存档和配置互不影响。外部实例仍原地读取对方目录，不复制、不改动。
+    /// 本启动器自己的实例强制版本隔离：每个实例都用自己的目录，mods、
+    /// 资源包、光影、存档和配置互不影响。外部实例默认原地读取对方的
+    /// `.minecraft`；如果它自己的版本目录已经隔离，或用户在实例设置里
+    /// 打开了“版本隔离”，则读 `<game_root>/versions/<id>`，与 HMCL 的
+    /// 版本隔离行为一致。
     ///
     /// 旧版本允许通过 `shared` + 全局开关关闭隔离；这里不再读取这两个值，
     /// 避免历史配置把两个游戏重新混到同一个根目录。
     pub fn run_dir(&self) -> PathBuf {
         if self.is_external() {
+            if self.external_isolated()
+                && let Some(dir) = self.external_version_dir_path()
+            {
+                return dir;
+            }
             PathBuf::from(&self.game_root)
         } else {
             instance_dir(&self.local.id)
@@ -537,5 +608,78 @@ mod tests {
         let run = meta.run_dir();
         assert_eq!(run, instance_dir("__isolation_test__"));
         assert_ne!(run, paths::root_dir());
+    }
+
+    /// 外部实例可以按版本隔离目录读取，而不是永远读 `.minecraft` 根目录。
+    #[test]
+    fn external_instance_can_use_its_own_version_dir() {
+        let meta = InstanceMeta {
+            local: LocalVersion {
+                id: "1.20.1-forge-47.4.5".into(),
+                name: "Forge".into(),
+                mc_version: "1.20.1".into(),
+                loader: "Forge".into(),
+                external: true,
+                source: "官方 / HMCL / PCL2".into(),
+                ..Default::default()
+            },
+            game_root: "/tmp/.minecraft".into(),
+            external_version_dir: "/tmp/.minecraft/versions/1.20.1-forge-47.4.5".into(),
+            isolated: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(
+            meta.run_dir(),
+            PathBuf::from("/tmp/.minecraft/versions/1.20.1-forge-47.4.5")
+        );
+    }
+
+    /// 老外部实例没有 `isolated` 字段时，默认读它自己的版本目录，
+    /// 不能继续回落到 `.minecraft` 根目录。
+    #[test]
+    fn external_instance_defaults_to_version_isolation() {
+        let meta = InstanceMeta {
+            local: LocalVersion {
+                id: "1.20.1".into(),
+                name: "官方 1.20.1".into(),
+                mc_version: "1.20.1".into(),
+                loader: "Vanilla".into(),
+                external: true,
+                source: "官方启动器".into(),
+                ..Default::default()
+            },
+            game_root: "/tmp/.minecraft".into(),
+            external_json: "/tmp/.minecraft/versions/1.20.1/1.20.1.json".into(),
+            isolated: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            meta.run_dir(),
+            PathBuf::from("/tmp/.minecraft/versions/1.20.1")
+        );
+    }
+
+    /// Prism / MultiMC 的实例根目录本来就是独立目录，即使误写 isolated
+    /// 也不能再套一层 `versions/<id>`。
+    #[test]
+    fn prism_instance_stays_at_instance_root() {        let meta = InstanceMeta {
+            local: LocalVersion {
+                id: "fabric-1.20.1".into(),
+                name: "Prism".into(),
+                mc_version: "1.20.1".into(),
+                loader: "Fabric".into(),
+                external: true,
+                source: "Prism Launcher".into(),
+                ..Default::default()
+            },
+            game_root: "/tmp/prism/instances/fabric/minecraft".into(),
+            external_version_dir: "/tmp/prism/instances/fabric/minecraft/versions/fabric-1.20.1".into(),
+            isolated: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(
+            meta.run_dir(),
+            PathBuf::from("/tmp/prism/instances/fabric/minecraft")
+        );
     }
 }

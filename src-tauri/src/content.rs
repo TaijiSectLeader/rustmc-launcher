@@ -24,6 +24,62 @@ pub struct InstanceContentItem {
     pub is_dir: bool,
 }
 
+/// 实例实际使用的游戏目录信息，供实例设置和内容管理展示。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstanceDirInfo {
+    /// 当前真正读取 mods / saves / logs 的目录。
+    pub path: String,
+    /// 是否原地登记的外部实例。
+    pub external: bool,
+    /// 当前是否使用版本隔离目录。
+    pub isolated: bool,
+    /// 是否允许切换版本隔离。
+    pub can_toggle: bool,
+    /// 外部实例可用的版本目录；没有则为空。
+    pub version_dir: String,
+}
+
+fn instance_dir_info(meta: &crate::versions::InstanceMeta) -> InstanceDirInfo {
+    let path = meta.run_dir();
+    let version_dir = meta
+        .external_version_dir_path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    InstanceDirInfo {
+        path: path.display().to_string(),
+        external: meta.is_external(),
+        isolated: !meta.is_external()
+            || path.as_os_str() != std::ffi::OsStr::new(&meta.game_root),
+        can_toggle: meta.supports_isolation_switch(),
+        version_dir,
+    }
+}
+
+/// 查询实例当前实际使用的游戏目录（版本隔离目录 / 公共目录）。
+#[tauri::command]
+pub fn get_instance_dir(instance_id: String) -> Result<InstanceDirInfo, String> {
+    let meta = crate::versions::load_instance(&instance_id)
+        .ok_or_else(|| format!("找不到实例：{instance_id}"))?;
+    Ok(instance_dir_info(&meta))
+}
+
+/// 切换外部实例的版本隔离。本启动器自己的实例始终隔离，不允许关闭。
+#[tauri::command]
+pub fn set_instance_isolation(instance_id: String, isolated: bool) -> Result<InstanceDirInfo, String> {
+    let mut meta = crate::versions::load_instance(&instance_id)
+        .ok_or_else(|| format!("找不到实例：{instance_id}"))?;
+    if !meta.is_external() {
+        return Err("本启动器下载的实例始终使用独立目录，不需要切换版本隔离".into());
+    }
+    if !meta.supports_isolation_switch() {
+        return Err("这个外部实例没有独立的版本目录，无法切换版本隔离".into());
+    }
+    meta.isolated = Some(isolated);
+    crate::versions::save_instance(&meta)?;
+    Ok(instance_dir_info(&meta))
+}
+
 /// 前端分类名 → Modrinth project_type。
 fn project_type(kind: &str) -> &str {
     match kind {

@@ -590,6 +590,7 @@ pub fn import_external_game(
             jar: game.jar.clone(),
             external_jar: jar_abs.display().to_string(),
             external_json: json_path.display().to_string(),
+            external_version_dir: src_dir.display().to_string(),
             game_root: root_path.display().to_string(),
             main_class,
             ..Default::default()

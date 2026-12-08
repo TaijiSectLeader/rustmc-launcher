@@ -108,6 +108,8 @@ pub fn run() {
             content::set_instance_content_enabled,
             content::delete_instance_content,
             content::open_instance_content_dir,
+            content::get_instance_dir,
+            content::set_instance_isolation,
             content::import_local,
             // AI
             ai::ai_chat,
