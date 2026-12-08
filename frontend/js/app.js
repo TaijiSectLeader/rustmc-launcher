@@ -740,7 +740,8 @@ async function openContentManager(instanceId, initialKind = 'mod') {
       <div class="modal-body" style="flex:1;min-height:0;display:flex;flex-direction:column;">
         <div class="row" style="margin-bottom:10px;flex-wrap:wrap;">
           ${tabs.map(([k, label]) => `<button class="btn secondary btn-sm" data-kind="${k}">${label}</button>`).join('')}
-          <button class="btn secondary btn-sm" id="content-open-dir" style="margin-left:auto;">打开文件夹</button>
+          <button class="btn secondary btn-sm" id="content-diagnose" style="margin-left:auto;">诊断最近日志</button>
+          <button class="btn secondary btn-sm" id="content-open-dir">打开文件夹</button>
         </div>
         <div class="dim path-line" id="content-path" title="">正在解析实例目录…</div>
         <div class="dim" id="content-summary" style="margin-bottom:8px;">正在读取…</div>
@@ -779,6 +780,14 @@ async function openContentManager(instanceId, initialKind = 'mod') {
       b.className = `btn ${b.dataset.kind === kind ? '' : 'secondary'} btn-sm`;
     });
     mask.querySelector('#content-open-dir').onclick = openDir;
+    mask.querySelector('#content-diagnose').onclick = async () => {
+      try {
+        const diagnosis = await call('diagnose_instance', { versionId: instanceId });
+        showLaunchDiagnosis({ versionId: instanceId, diagnosis });
+      } catch (err) {
+        toast(typeof err === 'string' ? err : (err && err.message) || '诊断失败', 6000);
+      }
+    };
   };
 
   const loadLogs = async () => {
@@ -949,6 +958,12 @@ const GAME_LANGUAGES = [
 // 关闭弹窗并清理遮罩。
 function closeModal() {
   cancelMsAuth();
+  // 关闭预检弹窗（Esc / 点遮罩）时视为取消启动。
+  if (state.preflightResolve) {
+    const resolve = state.preflightResolve;
+    state.preflightResolve = null;
+    resolve(false);
+  }
   // 可能残留多个遮罩（反复开关弹窗时），全部移除避免挡住点击。
   document.querySelectorAll('#modal-mask').forEach((m) => m.remove());
 }
@@ -1009,6 +1024,20 @@ async function openInstanceSettings(instanceId) {
           <div class="dim">保存后写入该实例的 options.txt，下次启动生效。</div>
         </div>
         <div class="field">
+          <label>实例 Java 路径（留空自动检测，缺失时自动安装）</label>
+          <input type="text" id="set-java" value="${esc(opts.javaPath || '')}" placeholder="例如 /usr/lib/jvm/java-17-openjdk/bin/java" />
+          <div class="dim">优先于设置页的全局 Java；留空时按游戏版本自动选择，找不到匹配版本会自动下载 JRE。</div>
+        </div>
+        <div class="field">
+          <label>实例内存（MB，留空跟随全局设置）</label>
+          <div class="row">
+            <input type="number" id="set-minmem" value="${opts.minMemoryMb ?? ''}" placeholder="推荐最小 ${opts.recommendedMinMb}" min="1" style="flex:1;" />
+            <input type="number" id="set-maxmem" value="${opts.maxMemoryMb ?? ''}" placeholder="推荐最大 ${opts.recommendedMaxMb}" min="1" style="flex:1;" />
+            <button class="btn secondary" id="set-mem-recommend" style="width:auto;min-width:92px;white-space:nowrap;">使用推荐</button>
+          </div>
+          <div class="dim" id="set-mem-hint">${esc(opts.memoryAdvice || '')}</div>
+        </div>
+        <div class="field">
           <label>启动行为</label>
           <label class="check-row">
             <input type="checkbox" id="set-skip" ${opts.skipOnboarding ? 'checked' : ''} />
@@ -1027,18 +1056,67 @@ async function openInstanceSettings(instanceId) {
   document.body.appendChild(mask);
 
   document.getElementById('set-cancel').onclick = closeModal;
+  document.getElementById('set-mem-recommend').onclick = () => {
+    document.getElementById('set-minmem').value = opts.recommendedMinMb;
+    document.getElementById('set-maxmem').value = opts.recommendedMaxMb;
+  };
   document.getElementById('set-save').onclick = async () => {
     const lang = document.getElementById('set-lang').value;
     const skip = document.getElementById('set-skip').checked;
     const isolateBox = document.getElementById('set-isolated');
+    const javaPath = document.getElementById('set-java').value.trim();
+    const minRaw = document.getElementById('set-minmem').value.trim();
+    const maxRaw = document.getElementById('set-maxmem').value.trim();
+    const minMem = minRaw ? Number(minRaw) : null;
+    const maxMem = maxRaw ? Number(maxRaw) : null;
+    if (minMem !== null && (!Number.isInteger(minMem) || minMem <= 0)) { toast('最小内存需为正整数 MB'); return; }
+    if (maxMem !== null && (!Number.isInteger(maxMem) || maxMem <= 0)) { toast('最大内存需为正整数 MB'); return; }
+    if (minMem !== null && maxMem !== null && minMem > maxMem) { toast('最小内存不能大于最大内存'); return; }
     try {
       if (isolateBox) {
         await call('set_instance_isolation', { instanceId: id, isolated: isolateBox.checked });
       }
-      await call('save_instance_options', { versionId: id, lang, skipOnboarding: skip });
+      await call('save_instance_options', { versionId: id, lang, skipOnboarding: skip, javaPath, minMemoryMb: minMem, maxMemoryMb: maxMem });
       closeModal();
       toast('实例设置已保存，下次启动生效');
     } catch (_) { /* 错误已提示 */ }
+  };
+}
+
+function showLaunchDiagnosis(payload) {
+  const p = payload || {};
+  const d = p.diagnosis || {};
+  if (!d.summary) return;
+  if (document.getElementById('modal-mask')) closeModal();
+  const evidence = (d.evidence || []).filter(Boolean);
+  const suggestions = (d.suggestions || []).filter(Boolean);
+  const mask = document.createElement('div');
+  mask.id = 'modal-mask';
+  mask.className = 'modal-mask';
+  mask.innerHTML = `
+    <div class="modal-card">
+      <div class="modal-title">游戏异常退出</div>
+      <div class="modal-body">
+        <div class="field">
+          <label>诊断结论</label>
+          <div class="diag-summary">${esc(d.summary)}</div>
+          <div class="dim">退出代码：${p.code == null ? '未知' : p.code}${p.versionId ? ' · 实例 ' + esc(p.versionId) : ''}</div>
+        </div>
+        ${suggestions.length ? `<div class="field"><label>建议</label><ul class="diag-list">${suggestions.map((x) => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
+        ${evidence.length ? `<div class="field"><label>日志证据</label><pre class="diag-evidence">${esc(evidence.join('\n'))}</pre></div>` : ''}
+      </div>
+      <div class="modal-actions">
+        <button class="btn secondary" id="diag-log">查看日志</button>
+        <button class="btn" id="diag-close">知道了</button>
+      </div>
+    </div>`;
+  mask.addEventListener('click', (e) => { if (e.target === mask) closeModal(); });
+  document.body.appendChild(mask);
+  document.getElementById('diag-close').onclick = closeModal;
+  document.getElementById('diag-log').onclick = () => {
+    const id = p.versionId || state.selectedInstance;
+    closeModal();
+    if (id) openContentManager(id, 'log');
   };
 }
 
@@ -1577,6 +1655,56 @@ function setLaunchProgress(pct, text, active = true) {
   if (textEl) textEl.textContent = text;
 }
 
+function confirmPreflight(versionId) {
+  return new Promise(async (resolve) => {
+    let report;
+    try {
+      report = await call('preflight_instance', { versionId });
+    } catch (_) {
+      resolve(true); // 预检失败不阻断启动
+      return;
+    }
+    const issues = (report && report.issues) || [];
+    if (!issues.length) { resolve(true); return; }
+    if (document.getElementById('modal-mask')) closeModal();
+    state.preflightResolve = resolve;
+    const errors = issues.filter((i) => i.severity === 'error');
+    const mask = document.createElement('div');
+    mask.id = 'modal-mask';
+    mask.className = 'modal-mask';
+    mask.innerHTML = `
+      <div class="modal-card">
+        <div class="modal-title">启动前模组预检</div>
+        <div class="modal-body">
+          <div class="field">
+            <label>发现 ${issues.length} 个问题（${errors.length} 个可能导致崩溃）</label>
+            <div class="dim">共检查 ${report.modCount || 0} 个模组。修复后启动更稳，也可以忽略并继续。</div>
+          </div>
+          <div class="field">
+            <label>问题清单</label>
+            <ul class="diag-list">
+              ${issues.slice(0, 20).map((i) => `<li><b style="color:${i.severity === 'error' ? '#ff8f7a' : '#ffd27a'};">${i.severity === 'error' ? '错误' : '警告'}</b> · ${esc(i.message)}${i.files && i.files.length ? `<span class="dim">（${esc(i.files.slice(0, 3).join('、'))}）</span>` : ''}</li>`).join('')}
+            </ul>
+          </div>
+        </div>
+        <div class="modal-actions">
+          <button class="btn secondary" id="preflight-cancel">取消</button>
+          <button class="btn" id="preflight-go">仍然启动</button>
+        </div>
+      </div>`;
+    mask.addEventListener('click', (e) => { if (e.target === mask) closeModal(); });
+    document.body.appendChild(mask);
+    const finish = (value) => {
+      const r = state.preflightResolve;
+      state.preflightResolve = null;
+      closeModal();
+      if (r) r(value);
+    };
+    document.getElementById('preflight-cancel').onclick = () => finish(false);
+    document.getElementById('preflight-go').onclick = () => finish(true);
+  });
+}
+
 async function launchSelected() {
   if (!state.selectedInstance) { toast('请先选择要启动的实例'); return; }
   // 用户双击、或按钮响应慢时连续点击，都会在这里被拦下；否则会拉起多个游戏进程。
@@ -1585,6 +1713,8 @@ async function launchSelected() {
     toast('该实例刚刚启动，请稍候再试');
     return;
   }
+  // 启动前预检只做提示，不强制拦截；用户可以选择“仍然启动”。
+  if (!(await confirmPreflight(state.selectedInstance))) return;
   state.launching = true;
   const launchBtn = $('#btn-launch');
   if (launchBtn) { launchBtn.disabled = true; launchBtn.textContent = '正在启动…'; }
@@ -2873,6 +3003,13 @@ function renderSettings(view) {
         </div>
       </div>
       <div class="dim" id="cfg-thread-total"></div>
+      <div class="field">
+        <label class="check-row">
+          <input type="checkbox" id="cfg-prefer-bmclapi" ${c.prefer_bmclapi !== false ? 'checked' : ''} />
+          <span>优先使用 BMCLAPI 国内镜像下载游戏、依赖库与资源，失败自动回退官方源</span>
+        </label>
+        <div class="dim">默认开启。镜像缺少某个文件或校验不一致时，会自动改用 Mojang 官方地址，不需要手动切源。</div>
+      </div>
       <div class="row">
         <div class="field" style="flex:1;">
           <label>最小内存（MB）</label>
@@ -3001,6 +3138,7 @@ function renderSettings(view) {
       download_threads: taskThreads,
       download_file_threads: fileThreads,
       download_task_threads: taskThreads,
+      prefer_bmclapi: $('#cfg-prefer-bmclapi').checked,
       min_memory_mb: minMem,
       max_memory_mb: maxMem,
       jvm_args: $('#cfg-jvm').value,
@@ -3548,7 +3686,15 @@ async function init() {
     // 加载器阶段先走到 50；后续 provision 的依赖/资源阶段从 55 接到 95。
     tauriEvent.listen('loader-progress', (e) => applyProgress('loader', (e && e.payload) || {}, 50)).catch(() => {});
     tauriEvent.listen('content-progress', (e) => applyProgress('content', (e && e.payload) || {}, 92)).catch(() => {});
+    tauriEvent.listen('content-dependencies', (e) => {
+      const p = (e && e.payload) || {};
+      const installed = (p.installed || []).filter(Boolean);
+      const warnings = (p.warnings || []).filter(Boolean);
+      if (installed.length) toast(`已自动安装必需前置：${installed.join('、')}`, 6000);
+      if (warnings.length) toast(`有前置未能自动安装：${warnings.slice(0, 2).join('；')}`, 9000);
+    }).catch(() => {});
     tauriEvent.listen('java-progress', (e) => applyProgress('java', (e && e.payload) || {}, 98)).catch(() => {});
+    tauriEvent.listen('game-exit', (e) => showLaunchDiagnosis((e && e.payload) || {})).catch(() => {});
     tauriEvent.listen('update-progress', (e) => {
       const p = (e && e.payload) || {};
       const total = Number(p.total) || 0;

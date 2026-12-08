@@ -362,6 +362,9 @@ body::before {
 .check-row { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; color: var(--text); }
 .check-row input[type="checkbox"] { margin-top: 2px; accent-color: var(--btn-blue); }
 .dim { color: var(--text-dim); font-size: 12px; }
+.diag-summary { font-size: 14px; line-height: 1.6; color: var(--text); }
+.diag-list { margin: 0; padding-left: 18px; font-size: 13px; line-height: 1.8; color: var(--text-dim); }
+.diag-evidence { max-height: 180px; overflow: auto; background: rgba(0, 0, 0, 0.28); border: 1px solid var(--line); border-radius: 6px; padding: 10px; font-size: 11px; line-height: 1.5; color: #ffb4a8; white-space: pre-wrap; }
 
 /* 内容条目图标 */
 .entry-icon {

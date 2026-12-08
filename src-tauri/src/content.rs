@@ -2,7 +2,7 @@
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -863,6 +863,266 @@ fn curseforge_fallback_url(file_id: i64, file_name: &str) -> Option<String> {
     Some(url.to_string())
 }
 
+/// 某个版本声明的必需前置（只取 required，不含可选/内置）。
+async fn required_dependencies(
+    client: &reqwest::Client,
+    project_id: &str,
+    version_id: &str,
+    source: &str,
+) -> Result<Vec<ContentDependency>, String> {
+    if source.eq_ignore_ascii_case("curseforge") || source.eq_ignore_ascii_case("cf") {
+        let url = format!("{CF_BASE}/mods/{project_id}/files/{version_id}");
+        let body: CfFileResponse = client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| format!("CurseForge 前置信息请求失败：{e}"))?
+            .error_for_status()
+            .map_err(|e| format!("CurseForge 前置信息请求失败：{e}"))?
+            .json()
+            .await
+            .map_err(|e| format!("CurseForge 前置信息解析失败：{e}"))?;
+        Ok(body
+            .data
+            .dependencies
+            .into_iter()
+            .filter(|d| d.relation_type == 3 && d.mod_id > 0)
+            .map(|d| ContentDependency {
+                project_id: d.mod_id.to_string(),
+                version_id: String::new(),
+                name: format!("CurseForge 项目 {}", d.mod_id),
+                icon_url: String::new(),
+                kind: "required".into(),
+            })
+            .collect())
+    } else {
+        let url = format!("https://api.modrinth.com/v2/version/{version_id}");
+        let v: ModrinthVersion = client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| format!("Modrinth 前置信息请求失败：{e}"))?
+            .error_for_status()
+            .map_err(|e| format!("Modrinth 前置信息请求失败：{e}"))?
+            .json()
+            .await
+            .map_err(|e| format!("Modrinth 前置信息解析失败：{e}"))?;
+        Ok(v.dependencies
+            .into_iter()
+            .filter(|d| d.dependency_type == "required")
+            .filter_map(|d| {
+                let project_id = d.project_id.unwrap_or_default();
+                if project_id.is_empty() {
+                    return None;
+                }
+                Some(ContentDependency {
+                    project_id,
+                    version_id: d.version_id.unwrap_or_default(),
+                    name: d.file_name.unwrap_or_default(),
+                    icon_url: String::new(),
+                    kind: "required".into(),
+                })
+            })
+            .collect())
+    }
+}
+
+/// 只声明了项目、没有锁定版本时，按实例的 MC 版本 + 加载器选最新兼容文件。
+async fn resolve_dependency_version(
+    client: &reqwest::Client,
+    project_id: &str,
+    source: &str,
+    mc_version: &str,
+    loader: &str,
+) -> Result<String, String> {
+    if source.eq_ignore_ascii_case("curseforge") || source.eq_ignore_ascii_case("cf") {
+        let mut queries: Vec<(&str, String)> = vec![
+            ("gameVersion", mc_version.to_string()),
+            ("pageSize", "50".into()),
+        ];
+        if let Some(kind) = cf_loader_type(loader) {
+            queries.push(("modLoaderType", kind.to_string()));
+        }
+        let body: CfFilesResponse = client
+            .get(format!("{CF_BASE}/mods/{project_id}/files"))
+            .query(&queries)
+            .send()
+            .await
+            .map_err(|e| format!("CurseForge 前置版本请求失败：{e}"))?
+            .error_for_status()
+            .map_err(|e| format!("CurseForge 前置版本请求失败：{e}"))?
+            .json()
+            .await
+            .map_err(|e| format!("CurseForge 前置版本解析失败：{e}"))?;
+        body.data
+            .into_iter()
+            .find(|f| {
+                mc_version.is_empty() || f.game_versions.iter().any(|v| v.eq_ignore_ascii_case(mc_version))
+            })
+            .map(|f| f.id.to_string())
+            .ok_or_else(|| "该前置没有适配当前游戏版本的 CurseForge 文件".to_string())
+    } else {
+        let url = format!("https://api.modrinth.com/v2/project/{project_id}/version");
+        let list: Vec<ModrinthVersion> = client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| format!("Modrinth 前置版本请求失败：{e}"))?
+            .error_for_status()
+            .map_err(|e| format!("Modrinth 前置版本请求失败：{e}"))?
+            .json()
+            .await
+            .map_err(|e| format!("Modrinth 前置版本解析失败：{e}"))?;
+        let wanted = loader.to_lowercase();
+        list.into_iter()
+            .find(|v| {
+                (mc_version.is_empty()
+                    || v.game_versions.iter().any(|g| g.eq_ignore_ascii_case(mc_version)))
+                    && (wanted.is_empty()
+                        || wanted == "vanilla"
+                        || v.loaders.is_empty()
+                        || v.loaders.iter().any(|l| l.eq_ignore_ascii_case(&wanted)))
+            })
+            .map(|v| v.id)
+            .ok_or_else(|| "该前置没有适配当前游戏版本/加载器的文件".to_string())
+    }
+}
+
+/// CurseForge 的 modLoaderType 枚举。
+fn cf_loader_type(loader: &str) -> Option<u8> {
+    match loader.to_lowercase().as_str() {
+        "forge" => Some(1),
+        "fabric" => Some(4),
+        "quilt" => Some(5),
+        "neoforge" => Some(6),
+        _ => None,
+    }
+}
+
+/// 自动补全必需前置：BFS 递归安装，单个前置失败只记警告，不阻断主文件。
+async fn auto_install_dependencies(
+    client: &reqwest::Client,
+    meta: &crate::versions::InstanceMeta,
+    project_id: &str,
+    version_id: &str,
+    source: &str,
+    app: Option<&tauri::AppHandle>,
+) -> (Vec<String>, Vec<String>) {
+    let mut installed = Vec::new();
+    let mut warnings = Vec::new();
+    let run_dir = meta.run_dir();
+    let dir = match content_dir("mod", &run_dir) {
+        Ok(dir) => dir,
+        Err(e) => return (installed, vec![e]),
+    };
+    if let Err(e) = fs::create_dir_all(&dir) {
+        return (installed, vec![format!("创建 mods 目录失败：{e}")]);
+    }
+    let mc_version = meta.local.mc_version.clone();
+    let loader = meta.local.loader.clone();
+    let mut visited: HashSet<String> = HashSet::new();
+    visited.insert(project_id.to_string());
+    let mut queue: VecDeque<(String, String, usize)> =
+        VecDeque::from([(project_id.to_string(), version_id.to_string(), 0)]);
+
+    while let Some((pid, vid, depth)) = queue.pop_front() {
+        if depth >= 4 {
+            continue;
+        }
+        let deps = match required_dependencies(client, &pid, &vid, source).await {
+            Ok(deps) => deps,
+            Err(e) => {
+                warnings.push(format!("{pid}: {e}"));
+                continue;
+            }
+        };
+        for dep in deps {
+            let dep_pid = dep.project_id.trim().to_string();
+            if dep_pid.is_empty() || !visited.insert(dep_pid.clone()) {
+                continue;
+            }
+            let dep_vid = if !dep.version_id.is_empty() {
+                dep.version_id.clone()
+            } else {
+                match resolve_dependency_version(client, &dep_pid, source, &mc_version, &loader).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        warnings.push(format!("{}: {e}", dep.name));
+                        continue;
+                    }
+                }
+            };
+            let file = match resolve_content_file(client, &dep_pid, &dep_vid, source).await {
+                Ok(f) => f,
+                Err(e) => {
+                    warnings.push(format!("{}: {e}", dep.name));
+                    continue;
+                }
+            };
+            if let Err(e) = validate_content_url(&file.url, source) {
+                warnings.push(format!("{}: {e}", dep.name));
+                continue;
+            }
+            if file.size > 256 * 1024 * 1024 {
+                warnings.push(format!("{}: 前置文件超过 256MB，已跳过", dep.name));
+                continue;
+            }
+            let file_name = safe_file_name(
+                &file.file_name,
+                &format!("{}-{}.jar", safe_file_name(&dep_pid, "dependency"), dep_vid),
+            );
+            let dest = dir.join(&file_name);
+            if dest.exists() {
+                continue;
+            }
+            emit_content_progress(
+                app,
+                "正在安装必需前置",
+                &file_name,
+                30,
+                0,
+                file.size,
+            );
+            match fetch_content_with_progress(
+                client,
+                &file.url,
+                &dest,
+                &file.sha1,
+                file.size,
+                crate::config::load().file_threads(),
+                app,
+                "正在安装必需前置",
+                &file_name,
+            )
+            .await
+            {
+                Ok(()) => {
+                    let label = if dep.name.is_empty() {
+                        file_name.clone()
+                    } else {
+                        dep.name.clone()
+                    };
+                    installed.push(label);
+                    queue.push_back((dep_pid, dep_vid, depth + 1));
+                }
+                Err(e) => warnings.push(format!("{file_name}: {e}")),
+            }
+        }
+    }
+    (installed, warnings)
+}
+
+/// 把自动补前置的结果推给前端，主下载完成后提示用户。
+fn emit_dependency_result(app: Option<&tauri::AppHandle>, installed: &[String], warnings: &[String]) {
+    use tauri::Emitter;
+    if let Some(app) = app {
+        let _ = app.emit(
+            "content-dependencies",
+            serde_json::json!({"installed": installed, "warnings": warnings}),
+        );
+    }
+}
+
 /// 解析指定版本的下载文件（下载前重新向平台确认，前端不能直接指定任意 URL）。
 pub(crate) async fn resolve_content_file(
     client: &reqwest::Client,
@@ -1274,6 +1534,11 @@ pub async fn download_content_inner(
         file.size,
         file.size,
     );
+    if kind == "mod" {
+        let (installed, warnings) =
+            auto_install_dependencies(&client, &meta, &project_id, &version_id, &source, app).await;
+        emit_dependency_result(app, &installed, &warnings);
+    }
     if kind == "world" {
         return install_world_archive(&dest, &run_dir).map(|p| p.to_string_lossy().into_owned());
     }
@@ -1581,6 +1846,48 @@ mod tests {
         let e = &entries[0];
         assert!(!e.project_id.is_empty());
         assert!(!e.title.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "需要联网下载 Iris / Sodium，验证必需前置自动补全"]
+    async fn mod_install_pulls_required_dependency() {
+        let id = format!("test-deps-{}", std::process::id());
+        let meta = crate::versions::InstanceMeta {
+            local: crate::model::LocalVersion {
+                id: id.clone(),
+                name: id.clone(),
+                version_type: "release".into(),
+                mc_version: "1.20.1".into(),
+                loader: "Fabric".into(),
+                loader_version: "0.15".into(),
+                installed_at: crate::versions::chrono_like_now_reexport(),
+                ..Default::default()
+            },
+            jar: "server.jar".into(),
+            ..Default::default()
+        };
+        crate::versions::save_instance(&meta).unwrap();
+        // Iris 1.7.6 的必需前置是 Sodium（只声明 project+version）。
+        let result = download_content_inner(
+            "YL57xq9U".into(),
+            "s5eFLITc".into(),
+            "mod".into(),
+            "modrinth".into(),
+            id.clone(),
+            None,
+        )
+        .await
+        .expect("Iris 应下载成功");
+        assert!(Path::new(&result).is_file());
+        let mods = crate::versions::instance_dir(&id).join("mods");
+        let names: Vec<String> = fs::read_dir(&mods)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().any(|n| n.contains("iris")), "应安装 Iris：{names:?}");
+        assert!(names.iter().any(|n| n.contains("sodium")), "应自动补 Sodium：{names:?}");
+        let _ = fs::remove_dir_all(crate::versions::instance_dir(&id));
     }
 
     #[test]

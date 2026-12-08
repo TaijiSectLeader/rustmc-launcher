@@ -82,6 +82,12 @@ pub struct LocalVersion {
     pub loader: String,
     pub loader_version: String,
     pub java: String,
+    /// 实例级最小内存（MB）。`None` 表示跟随全局设置。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_memory_mb: Option<u32>,
+    /// 实例级最大内存（MB）。`None` 表示跟随全局设置。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_memory_mb: Option<u32>,
     pub installed_at: String,
     /// 是否来自其他启动器（原地登记）。
     #[serde(default)]

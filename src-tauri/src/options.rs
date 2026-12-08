@@ -23,6 +23,18 @@ pub struct GameOptions {
     pub skip_onboarding: bool,
     /// options.txt 是否已存在（从未启动过时为 false）。
     pub file_exists: bool,
+    /// 实例级 Java 路径；空表示自动检测，缺失时自动补装。
+    pub java_path: String,
+    /// 实例级最小内存（MB）；None 表示跟随全局设置。
+    pub min_memory_mb: Option<u32>,
+    /// 实例级最大内存（MB）；None 表示跟随全局设置。
+    pub max_memory_mb: Option<u32>,
+    /// 按物理内存推荐的区间，供设置页展示。
+    pub recommended_min_mb: u32,
+    pub recommended_max_mb: u32,
+    pub total_memory_mb: u64,
+    /// 针对本机物理内存的推荐说明。
+    pub memory_advice: String,
 }
 
 impl Default for GameOptions {
@@ -31,6 +43,13 @@ impl Default for GameOptions {
             lang: "zh_cn".into(),
             skip_onboarding: true,
             file_exists: false,
+            java_path: String::new(),
+            min_memory_mb: None,
+            max_memory_mb: None,
+            recommended_min_mb: 2048,
+            recommended_max_mb: 4096,
+            total_memory_mb: 8192,
+            memory_advice: "本机物理内存约 8GB，建议分配 2048–4096MB。".into(),
         }
     }
 }
@@ -103,9 +122,27 @@ fn write_lines(path: &Path, lines: &[String]) -> Result<(), String> {
 
 /// 读取实例当前选项。
 pub fn read(version_id: &str) -> GameOptions {
+    let total_memory_mb = crate::system::total_memory_mb();
+    let (recommended_min_mb, recommended_max_mb) = crate::system::recommend(total_memory_mb);
+    let meta = versions::load_instance(version_id);
+    let java_path = meta
+        .as_ref()
+        .map(|m| m.local.java.clone())
+        .unwrap_or_default();
+    let min_memory_mb = meta.as_ref().and_then(|m| m.local.min_memory_mb);
+    let max_memory_mb = meta.as_ref().and_then(|m| m.local.max_memory_mb);
     let path = options_path(version_id);
     let Ok(text) = fs::read_to_string(&path) else {
-        return GameOptions::default();
+        return GameOptions {
+            java_path,
+            min_memory_mb,
+            max_memory_mb,
+            recommended_min_mb,
+            recommended_max_mb,
+            total_memory_mb,
+            memory_advice: crate::system::advice_note(total_memory_mb),
+            ..Default::default()
+        };
     };
     let lines = split_lines(&text);
     let lang = get_value(&lines, "lang")
@@ -120,17 +157,39 @@ pub fn read(version_id: &str) -> GameOptions {
         lang,
         skip_onboarding,
         file_exists: true,
+        java_path,
+        min_memory_mb,
+        max_memory_mb,
+        recommended_min_mb,
+        recommended_max_mb,
+        total_memory_mb,
+        memory_advice: crate::system::advice_note(total_memory_mb),
     }
 }
 
-/// 保存用户选择：语言强制写入，跳过开关同步写入三个相关键。
-pub fn save(version_id: &str, lang: &str, skip_onboarding: bool) -> Result<GameOptions, String> {
+/// 保存用户选择：语言强制写入，跳过开关同步写入三个相关键，
+/// 同时把实例级 Java 与内存写回 `instance.json`。
+pub fn save(
+    version_id: &str,
+    lang: &str,
+    skip_onboarding: bool,
+    java_path: Option<&str>,
+    min_memory_mb: Option<u32>,
+    max_memory_mb: Option<u32>,
+) -> Result<GameOptions, String> {
     let path = options_path(version_id);
     let mut lines = fs::read_to_string(&path)
         .map(|t| split_lines(&t))
         .unwrap_or_default();
     apply(&mut lines, lang, skip_onboarding, true);
     write_lines(&path, &lines)?;
+
+    if let Some(mut meta) = versions::load_instance(version_id) {
+        meta.local.java = java_path.unwrap_or("").trim().to_string();
+        meta.local.min_memory_mb = min_memory_mb;
+        meta.local.max_memory_mb = max_memory_mb;
+        versions::save_instance(&meta)?;
+    }
     Ok(read(version_id))
 }
 
@@ -162,6 +221,9 @@ pub fn save_instance_options(
     version_id: String,
     lang: String,
     skip_onboarding: bool,
+    java_path: Option<String>,
+    min_memory_mb: Option<u32>,
+    max_memory_mb: Option<u32>,
 ) -> Result<GameOptions, String> {
     if versions::load_instance(&version_id).is_none() {
         return Err("实例不存在".into());
@@ -169,7 +231,19 @@ pub fn save_instance_options(
     if lang.is_empty() || !lang.contains('_') {
         return Err(format!("语言代码不合法：{lang}"));
     }
-    save(&version_id, &lang, skip_onboarding)
+    if let (Some(min), Some(max)) = (min_memory_mb, max_memory_mb)
+        && min > max
+    {
+        return Err("最小内存不能大于最大内存".into());
+    }
+    save(
+        &version_id,
+        &lang,
+        skip_onboarding,
+        java_path.as_deref(),
+        min_memory_mb,
+        max_memory_mb,
+    )
 }
 
 #[cfg(test)]

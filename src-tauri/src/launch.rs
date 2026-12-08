@@ -21,10 +21,18 @@ pub struct LaunchOptions {
 ///
 /// 优先级：自定义路径 → 版本 JSON 声明的主版本 → 本地规则表；
 /// 精确匹配失败时选择主版本更高的运行时（高版本可加载旧字节码）。
-fn pick_java(custom: &str, required: Option<u32>) -> Result<crate::model::JavaEntry, String> {
+fn pick_java(
+    instance_java: &str,
+    global_custom: &str,
+    required: Option<u32>,
+) -> Result<crate::model::JavaEntry, String> {
     let entries = java::detect_java();
 
-    if !custom.is_empty() {
+    // 实例级 Java 优先于全局自定义路径；两者都为空才走自动检测。
+    for (custom, scope) in [(instance_java, "实例"), (global_custom, "全局")] {
+        if custom.is_empty() {
+            continue;
+        }
         let path = std::path::PathBuf::from(custom);
         if let Some(found) = entries
             .iter()
@@ -36,7 +44,7 @@ fn pick_java(custom: &str, required: Option<u32>) -> Result<crate::model::JavaEn
         if let Some(entry) = java::probe_path(&path) {
             return Ok(entry);
         }
-        return Err(format!("自定义 Java 路径不可用：{custom}"));
+        return Err(format!("{scope}设置的 Java 路径不可用：{custom}"));
     }
 
     if let Some(req) = required {
@@ -55,6 +63,20 @@ fn pick_java(custom: &str, required: Option<u32>) -> Result<crate::model::JavaEn
         .into_iter()
         .next()
         .ok_or_else(|| "未检测到可用 Java，请在 Java 下载页安装或指定路径".into())
+}
+
+/// 启动阶段进度（自动补装 Java 等耗时步骤）。
+fn emit_launch_stage(app: &tauri::AppHandle, stage: &str, detail: &str) {
+    use tauri::Emitter;
+    let _ = app.emit(
+        "provision-progress",
+        serde_json::json!({
+            "stage": stage,
+            "detail": detail,
+            "done": 0,
+            "total": 1,
+        }),
+    );
 }
 
 /// 启动指定版本。
@@ -95,10 +117,39 @@ pub async fn launch_version(
     let required = prov
         .java_major
         .or_else(|| java::required_major(&meta.local.mc_version));
-    let java = pick_java(&cfg.custom_java_path, required)?;
+    let java = match pick_java(&meta.local.java, &cfg.custom_java_path, required) {
+        Ok(java) => java,
+        Err(err)
+            if meta.local.java.is_empty()
+                && cfg.custom_java_path.is_empty()
+                && required.is_some() =>
+        {
+            let major = required.unwrap();
+            if !matches!(major, 8 | 11 | 16 | 17 | 21 | 25) {
+                return Err(err);
+            }
+            emit_launch_stage(
+                &app,
+                "正在自动补装 Java",
+                &format!("未找到 Java {major}，正在下载并安装匹配的运行时…"),
+            );
+            let _ = java::download_jre(major, app.clone()).await?;
+            pick_java("", "", required)?
+        }
+        Err(err) => return Err(err),
+    };
 
-    let min = options.min_memory_mb.unwrap_or(cfg.min_memory_mb);
-    let max = options.max_memory_mb.unwrap_or(cfg.max_memory_mb);
+    // 实例设置优先于本次调用参数，其次才是全局设置。
+    let min = meta
+        .local
+        .min_memory_mb
+        .or(options.min_memory_mb)
+        .unwrap_or(cfg.min_memory_mb);
+    let max = meta
+        .local
+        .max_memory_mb
+        .or(options.max_memory_mb)
+        .unwrap_or(cfg.max_memory_mb);
     if min == 0 || max == 0 {
         return Err("内存设置必须大于 0 MB".into());
     }
@@ -143,7 +194,35 @@ pub async fn launch_version(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    cmd.spawn().map_err(|e| format!("启动进程失败：{e}"))?;
+    let mut child = cmd.spawn().map_err(|e| format!("启动进程失败：{e}"))?;
+
+    // 启动器不再“spawn 完就当成功”：后台等待进程退出，非 0 退出时读日志尾部
+    // 做一次可读化诊断，并把结论推给前端弹窗。正常退出（0）不打扰用户。
+    let app_handle = app.clone();
+    let monitor_run_dir = meta.run_dir();
+    let monitor_version = version_id.clone();
+    let monitor_major = required;
+    tauri::async_runtime::spawn(async move {
+        let status = tauri::async_runtime::spawn_blocking(move || child.wait()).await;
+        let code = match status {
+            Ok(Ok(status)) => status.code(),
+            _ => None,
+        };
+        if code == Some(0) {
+            return;
+        }
+        let log = crate::diagnose::read_log_tail(&monitor_run_dir);
+        let diagnosis = crate::diagnose::diagnose(&log, code, monitor_major);
+        use tauri::Emitter;
+        let _ = app_handle.emit(
+            "game-exit",
+            serde_json::json!({
+                "versionId": monitor_version,
+                "code": code,
+                "diagnosis": diagnosis,
+            }),
+        );
+    });
     Ok(())
 }
 

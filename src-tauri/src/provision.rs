@@ -257,7 +257,8 @@ fn maven_path(name: &str) -> Option<String> {
 /* ---------------- 下载基础能力 ---------------- */
 
 struct Job {
-    url: String,
+    /// 该文件的所有候选地址（镜像 / 官方 / 加载器 Maven）。
+    urls: Vec<String>,
     dest: PathBuf,
     sha1: String,
     size: u64,
@@ -267,17 +268,29 @@ struct Job {
 }
 
 /// 下载单个任务（已存在且校验通过则跳过）。
+///
+/// 官方的依赖库 / 资源对象会自动补一个 BMCLAPI 镜像地址；镜像失败或
+/// 校验不一致时回退官方源，用户不需要手动切源。
 async fn run_job(client: &reqwest::Client, job: Job, file_threads: usize) -> Result<(), String> {
-    // 单个文件内部按 Range 分片，使用独立的「单文件分片线程数」。
-    crate::download::fetch_to_file(
-        client,
-        &job.url,
-        &job.dest,
-        &job.sha1,
-        job.size,
-        file_threads,
-    )
-    .await
+    let mut last_err = String::new();
+    for raw in &job.urls {
+        for url in crate::mirror::resource_urls(raw) {
+            match crate::download::fetch_to_file(
+                client,
+                &url,
+                &job.dest,
+                &job.sha1,
+                job.size,
+                file_threads,
+            )
+            .await
+            {
+                Ok(()) => return Ok(()),
+                Err(e) => last_err = e,
+            }
+        }
+    }
+    Err(last_err)
 }
 
 /// 并发执行下载任务，按阶段回报进度。
@@ -316,7 +329,13 @@ async fn run_jobs(
                         .file_name()
                         .map(|s| s.to_string_lossy().into_owned())
                 })
-                .unwrap_or_else(|| job.url.rsplit('/').next().unwrap_or("文件").to_string());
+                .unwrap_or_else(|| {
+                    job.urls
+                        .first()
+                        .and_then(|u| u.rsplit('/').next())
+                        .unwrap_or("文件")
+                        .to_string()
+                });
             (job, label)
         })
         .collect();
@@ -711,7 +730,7 @@ pub async fn provision_with_session(
             {
                 let dest = lib_root.join(&rel);
                 jobs.push(Job {
-                    url: format!("{}/{rel}", base.trim_end_matches('/')),
+                    urls: vec![format!("{}/{rel}", base.trim_end_matches('/'))],
                     dest: dest.clone(),
                     sha1: String::new(),
                     size: 0,
@@ -733,7 +752,7 @@ pub async fn provision_with_session(
             if !rel.is_empty() {
                 let dest = lib_root.join(&rel);
                 jobs.push(Job {
-                    url: artifact.url.clone(),
+                    urls: vec![artifact.url.clone()],
                     dest: dest.clone(),
                     sha1: artifact.sha1.clone(),
                     size: artifact.size,
@@ -757,7 +776,7 @@ pub async fn provision_with_session(
                 if !rel.is_empty() {
                     let dest = lib_root.join(&rel);
                     jobs.push(Job {
-                        url: artifact.url.clone(),
+                        urls: vec![artifact.url.clone()],
                         dest: dest.clone(),
                         sha1: artifact.sha1.clone(),
                         size: artifact.size,
@@ -798,7 +817,7 @@ pub async fn provision_with_session(
             run_jobs(
                 &client,
                 vec![Job {
-                    url: index.url.clone(),
+                    urls: crate::mirror::asset_index_urls(&index.id, &index.url),
                     dest: index_path.clone(),
                     sha1: index.sha1.clone(),
                     size: index.size,
@@ -826,7 +845,7 @@ pub async fn provision_with_session(
                     .join(&object.hash[..2])
                     .join(&object.hash);
                 jobs.push(Job {
-                    url: format!("{}/{}/{}", RESOURCES_BASE, &object.hash[..2], object.hash),
+                    urls: vec![format!("{}/{}/{}", RESOURCES_BASE, &object.hash[..2], object.hash)],
                     dest,
                     sha1: object.hash.clone(),
                     size: object.size,

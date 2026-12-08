@@ -20,6 +20,7 @@ mod authlib;
 mod avatar;
 mod config;
 mod content;
+mod diagnose;
 mod download;
 mod import;
 mod java;
@@ -27,11 +28,14 @@ mod lan;
 mod launch;
 mod loaders;
 mod logs;
+mod mirror;
 mod model;
+mod modcheck;
 mod modpack;
 mod options;
 mod paths;
 mod provision;
+mod system;
 mod update;
 mod versions;
 mod weather;
@@ -81,6 +85,8 @@ pub fn run() {
             // 实例选项（语言 / 跳过开场提示）
             options::get_instance_options,
             options::save_instance_options,
+            diagnose::diagnose_instance,
+            modcheck::preflight_instance,
             // Java
             java::detect_java,
             java::download_jre,

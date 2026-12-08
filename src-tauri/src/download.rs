@@ -348,6 +348,29 @@ pub async fn fetch_to_file(
     finalize(&tmp, dest, expected_sha1, size)
 }
 
+/// 按候选 URL 顺序下载，成功一个即返回；用于镜像失败自动回退官方源。
+pub async fn fetch_to_file_any(
+    client: &reqwest::Client,
+    urls: &[String],
+    dest: &Path,
+    expected_sha1: &str,
+    expected_size: u64,
+    threads: usize,
+) -> Result<(), String> {
+    let mut last_err = String::new();
+    for url in urls {
+        match fetch_to_file(client, url, dest, expected_sha1, expected_size, threads).await {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = e,
+        }
+    }
+    if last_err.is_empty() {
+        Err("没有可用的下载地址".into())
+    } else {
+        Err(last_err)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

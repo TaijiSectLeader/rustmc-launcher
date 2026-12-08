@@ -575,6 +575,7 @@ pub fn import_external_game(
         installed_at: now,
         external: mode == "link",
         source: game.source.clone(),
+        ..Default::default()
     };
 
     let main_class = json

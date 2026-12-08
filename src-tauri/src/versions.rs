@@ -7,7 +7,6 @@ use std::path::PathBuf;
 use crate::model::{LocalVersion, VersionEntry};
 use crate::paths;
 
-const MANIFEST_URL: &str = "https://launchermeta.mojang.com/mc/game/version_manifest_v2.json";
 
 /// 本地实例元数据（落盘到实例目录的 `instance.json`）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -195,15 +194,7 @@ struct ManifestItem {
 #[tauri::command]
 pub async fn get_manifest() -> Result<Vec<VersionEntry>, String> {
     let client = reqwest::Client::new();
-    let resp = client
-        .get(MANIFEST_URL)
-        .send()
-        .await
-        .map_err(|e| format!("清单请求失败：{e}"))?;
-    let manifest: ManifestResponse = resp
-        .json()
-        .await
-        .map_err(|e| format!("清单解析失败：{e}"))?;
+    let manifest = fetch_manifest_with_mirror(&client).await?;
 
     Ok(manifest
         .versions
@@ -279,6 +270,52 @@ struct DownloadArtifact {
     sha1: String,
 }
 
+/// 拉版本清单：优先 BMCLAPI，失败或内容不完整时回退官方。
+async fn fetch_manifest_with_mirror(
+    client: &reqwest::Client,
+) -> Result<ManifestResponse, String> {
+    let mut last_err = String::new();
+    for url in crate::mirror::manifest_urls() {
+        match client.get(&url).send().await {
+            Ok(resp) => match resp.json::<ManifestResponse>().await {
+                Ok(manifest) if !manifest.versions.is_empty() => return Ok(manifest),
+                Ok(_) => last_err = format!("清单为空：{url}"),
+                Err(e) => last_err = format!("清单解析失败 {url}：{e}"),
+            },
+            Err(e) => last_err = format!("清单请求失败 {url}：{e}"),
+        }
+    }
+    Err(last_err)
+}
+
+/// 拉某个版本的 JSON：优先 BMCLAPI，失败或缺少 client 下载项时回退官方。
+async fn fetch_version_json_with_mirror(
+    client: &reqwest::Client,
+    version_id: &str,
+    official_url: &str,
+) -> Result<(String, VersionJson), String> {
+    let mut last_err = String::new();
+    for url in crate::mirror::version_json_urls(version_id, official_url) {
+        match client.get(&url).send().await {
+            Ok(resp) => match resp.error_for_status() {
+                Ok(resp) => match resp.text().await {
+                    Ok(text) => match serde_json::from_str::<VersionJson>(&text) {
+                        Ok(vjson) if vjson.downloads.contains_key("client") => {
+                            return Ok((text, vjson));
+                        }
+                        Ok(_) => last_err = format!("版本 JSON 缺少 client：{url}"),
+                        Err(e) => last_err = format!("版本 JSON 解析失败 {url}：{e}"),
+                    },
+                    Err(e) => last_err = format!("版本 JSON 读取失败 {url}：{e}"),
+                },
+                Err(e) => last_err = format!("版本 JSON 请求失败 {url}：{e}"),
+            },
+            Err(e) => last_err = format!("版本 JSON 请求失败 {url}：{e}"),
+        }
+    }
+    Err(last_err)
+}
+
 /// 下载指定版本：拉版本 JSON → 下载客户端 jar → 下载依赖库与资源 → 登记本地实例。
 #[tauri::command]
 pub async fn download_version(
@@ -336,32 +373,15 @@ pub async fn ensure_vanilla_base(
         &format!("Minecraft {mc_version}"),
     );
     let client = reqwest::Client::new();
-    let manifest = client
-        .get(MANIFEST_URL)
-        .send()
-        .await
-        .map_err(|e| format!("清单请求失败：{e}"))?
-        .json::<ManifestResponse>()
-        .await
-        .map_err(|e| format!("清单解析失败：{e}"))?;
+    let manifest = fetch_manifest_with_mirror(&client).await?;
     let item = manifest
         .versions
         .into_iter()
         .find(|v| v.id == mc_version)
         .ok_or_else(|| format!("清单中未找到 Minecraft {mc_version}"))?;
 
-    let body_text = client
-        .get(&item.url)
-        .send()
-        .await
-        .map_err(|e| format!("版本 JSON 请求失败：{e}"))?
-        .error_for_status()
-        .map_err(|e| format!("版本 JSON 请求失败：{e}"))?
-        .text()
-        .await
-        .map_err(|e| format!("版本 JSON 读取失败：{e}"))?;
-    let vjson: VersionJson =
-        serde_json::from_str(&body_text).map_err(|e| format!("版本 JSON 解析失败：{e}"))?;
+    let (body_text, vjson) =
+        fetch_version_json_with_mirror(&client, mc_version, &item.url).await?;
     let client_jar = vjson
         .downloads
         .get("client")
@@ -376,9 +396,9 @@ pub async fn ensure_vanilla_base(
             "正在下载原版客户端",
             &format!("{mc_version}.jar（仅 jar，不下载资源）"),
         );
-        crate::download::fetch_to_file(
+        crate::download::fetch_to_file_any(
             &client,
-            &client_jar.url,
+            &crate::mirror::client_jar_urls(mc_version, &client_jar.url),
             &jar_path,
             &client_jar.sha1,
             client_jar.size,
@@ -443,15 +463,7 @@ pub async fn download_version_inner(
     }
 
     // 1. 从清单找到该版本的 JSON 地址。
-    let manifest = client
-        .get(MANIFEST_URL)
-        .send()
-        .await
-        .map_err(|e| format!("清单请求失败：{e}"))?;
-    let manifest: ManifestResponse = manifest
-        .json()
-        .await
-        .map_err(|e| format!("清单解析失败：{e}"))?;
+    let manifest = fetch_manifest_with_mirror(&client).await?;
     let item = manifest
         .versions
         .into_iter()
@@ -459,18 +471,8 @@ pub async fn download_version_inner(
         .ok_or_else(|| "清单中未找到该版本".to_string())?;
 
     // 2. 拉版本 JSON。
-    let body_text = client
-        .get(&item.url)
-        .send()
-        .await
-        .map_err(|e| format!("版本 JSON 请求失败：{e}"))?
-        .error_for_status()
-        .map_err(|e| format!("版本 JSON 请求失败：{e}"))?
-        .text()
-        .await
-        .map_err(|e| format!("版本 JSON 读取失败：{e}"))?;
-    let vjson: VersionJson =
-        serde_json::from_str(&body_text).map_err(|e| format!("版本 JSON 解析失败：{e}"))?;
+    let (body_text, vjson) =
+        fetch_version_json_with_mirror(&client, &version_id, &item.url).await?;
 
     let client_jar = vjson
         .downloads
@@ -495,9 +497,9 @@ pub async fn download_version_inner(
     }
     // 客户端 jar 体积较大，走多线程分片下载（线程数取自设置）。
     let threads = crate::config::load().file_threads();
-    crate::download::fetch_to_file(
+    crate::download::fetch_to_file_any(
         &client,
-        &client_jar.url,
+        &crate::mirror::client_jar_urls(&version_id, &client_jar.url),
         &dir.join(&jar_name),
         &client_jar.sha1,
         client_jar.size,

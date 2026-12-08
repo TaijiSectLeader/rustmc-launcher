@@ -22,6 +22,8 @@ pub struct AppConfig {
     pub jvm_args: String,
     /// 自定义 Java 路径（留空则自动检测）。
     pub custom_java_path: String,
+    /// 优先使用 BMCLAPI 国内镜像下载游戏本体、依赖库与资源；失败自动回退官方源。
+    pub prefer_bmclapi: bool,
     /// AI 助手接口配置。
     pub ai_endpoint: String,
     pub ai_key: String,
@@ -49,10 +51,11 @@ impl Default for AppConfig {
             // 0 表示旧配置没有这两个字段，读取时回落到 download_threads。
             download_file_threads: 0,
             download_task_threads: 0,
-            min_memory_mb: 512,
-            max_memory_mb: 2048,
+            min_memory_mb: crate::system::recommend(crate::system::total_memory_mb()).0,
+            max_memory_mb: crate::system::recommend(crate::system::total_memory_mb()).1,
             jvm_args: String::new(),
             custom_java_path: String::new(),
+            prefer_bmclapi: true,
             ai_endpoint: String::new(),
             ai_key: String::new(),
             ai_model: String::new(),
@@ -113,7 +116,9 @@ pub fn load() -> AppConfig {
 /// 保存配置到磁盘。
 pub fn save(cfg: &AppConfig) -> Result<(), String> {
     let text = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    fs::write(paths::config_file(), text).map_err(|e| e.to_string())
+    fs::write(paths::config_file(), text).map_err(|e| e.to_string())?;
+    crate::mirror::set_prefer_mirror(cfg.prefer_bmclapi);
+    Ok(())
 }
 
 #[tauri::command]
