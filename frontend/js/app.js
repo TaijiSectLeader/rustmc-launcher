@@ -125,6 +125,31 @@ function slotOfHour(hour) {
   return 'night';
 }
 
+// 背景天气种类，与 assets/bg 下的文件名前缀、后端 WeatherNow.kind 一一对应。
+const WEATHER_OPTIONS = [
+  ['sunny', '晴天'],
+  ['cloudy', '阴天'],
+  ['rainy', '雨天'],
+  ['snowy', '雪天'],
+  ['sandstorm', '沙尘暴'],
+  ['frost', '霜冻'],
+  ['thunderstorm', '雷暴'],
+  ['blizzard', '暴风雪'],
+  ['hail', '冰雹'],
+  ['windy', '大风'],
+  ['foggy', '大雾'],
+];
+const WEATHER_LABELS = Object.fromEntries(WEATHER_OPTIONS);
+const WEATHER_KIND_SET = new Set(WEATHER_OPTIONS.map(([kind]) => kind));
+
+function normalizeWeatherKind(kind) {
+  return WEATHER_KIND_SET.has(kind) ? kind : 'sunny';
+}
+
+function weatherKindLabel(kind) {
+  return WEATHER_LABELS[normalizeWeatherKind(kind)] || '晴天';
+}
+
 // 自动天气缓存：每分钟重新取一次，天气变化能及时反映到背景。
 // 设备坐标缓存 30 分钟，避免每分钟都触发浏览器定位授权。
 let lastAutoWeather = { kind: 'sunny', label: '', place: '', at: 0 };
@@ -154,7 +179,7 @@ function deviceCoords() {
 // 解析要用的背景天气：手动直接用配置值，auto 则按设备定位 > 配置城市 > 公网 IP。
 async function resolveWeatherKind(force = false) {
   const configured = (state.config && state.config.weather) || 'sunny';
-  if (configured !== 'auto') return configured;
+  if (configured !== 'auto') return normalizeWeatherKind(configured);
   if (!force && lastAutoWeather.at && Date.now() - lastAutoWeather.at < 55_000) {
     return lastAutoWeather.kind;
   }
@@ -164,7 +189,7 @@ async function resolveWeatherKind(force = false) {
       ? await invoke('current_weather_at', { latitude: coords.latitude, longitude: coords.longitude })
       : await invoke('current_weather');
     lastAutoWeather = {
-      kind: w.kind === 'rainy' ? 'rainy' : 'sunny',
+      kind: normalizeWeatherKind(w.kind),
       label: w.label || '',
       place: w.place || '',
       at: Date.now(),
@@ -185,10 +210,10 @@ async function applyBackground() {
   if (configured === 'auto') {
     // 先用上次结果铺底，避免等接口时露出纯色底。
     document.body.style.backgroundImage =
-      `url("assets/bg/${lastAutoWeather.kind}_${slot}.png")`;
+      `url("assets/bg/${lastAutoWeather.kind}_${slot}.webp")`;
   }
   const weather = await resolveWeatherKind(true);
-  document.body.style.backgroundImage = `url("assets/bg/${weather}_${slot}.png")`;
+  document.body.style.backgroundImage = `url("assets/bg/${weather}_${slot}.webp")`;
   // 设置页开着时同步刷新“当前天气”文案。
   if (state.view === 'settings' && document.getElementById('weather-now')) {
     document.getElementById('weather-now').textContent = lastAutoWeather.label
@@ -3138,13 +3163,13 @@ function renderSettings(view) {
       <div class="field">
         <label>背景天气（时段按当前时间自动切换）</label>
         <select id="cfg-weather">
-          <option value="sunny" ${(c.weather || 'sunny') === 'sunny' ? 'selected' : ''}>晴天</option>
-          <option value="rainy" ${c.weather === 'rainy' ? 'selected' : ''}>雨天</option>
+          ${WEATHER_OPTIONS.map(([value, label]) =>
+            `<option value="${value}" ${(c.weather || 'sunny') === value ? 'selected' : ''}>${label}</option>`
+          ).join('')}
           <option value="auto" ${c.weather === 'auto' ? 'selected' : ''}>自动（按现实天气）</option>
         </select>
         <div class="dim">
-          自动模式优先使用设备定位，其次使用下面填写的城市，最后才用公网 IP 兜底；每分钟重新检测一次。
-          雨、雪、雷、冰雹用雨天图，其余用晴天图；取不到时保留上一次结果。
+          共 11 类天气 × 早上 / 中午 / 下午 / 晚上 4 个时段。自动模式优先使用设备定位，其次使用下面填写的城市，最后才用公网 IP 兜底；每分钟重新检测一次，取不到时保留上一次结果。
         </div>
       </div>
       <div class="field">
@@ -3154,7 +3179,7 @@ function renderSettings(view) {
           <button class="btn secondary" id="cfg-weather-geo" style="width:auto;">使用当前位置</button>
         </div>
         <div class="dim" id="weather-now">${c.weather === 'auto' && lastAutoWeather.label
-          ? `当前：${esc(lastAutoWeather.place ? lastAutoWeather.place + ' · ' : '')}${esc(lastAutoWeather.label)}（${lastAutoWeather.kind === 'rainy' ? '用雨天背景' : '用晴天背景'}）`
+          ? `当前：${esc(lastAutoWeather.place ? lastAutoWeather.place + ' · ' : '')}${esc(lastAutoWeather.label)}（${weatherKindLabel(lastAutoWeather.kind)}背景）`
           : '当前天气：自动模式保存后显示'}</div>
       </div>
       <div class="field">
@@ -3202,7 +3227,7 @@ function renderSettings(view) {
     if (!coords) { toast('浏览器定位不可用，请填写城市名', 5000); return; }
     try {
       const w = await invoke('current_weather_at', { latitude: coords.latitude, longitude: coords.longitude });
-      lastAutoWeather = { kind: w.kind === 'rainy' ? 'rainy' : 'sunny', label: w.label || '', place: w.place || '当前位置', at: Date.now() };
+      lastAutoWeather = { kind: normalizeWeatherKind(w.kind), label: w.label || '', place: w.place || '当前位置', at: Date.now() };
       await applyBackground();
       toast(`当前位置天气：${lastAutoWeather.place} · ${lastAutoWeather.label}`, 5000);
       render();

@@ -1,7 +1,7 @@
 //! 现实天气：优先使用前端定位到的坐标，其次按配置城市，最后按公网 IP 定位。
 //! 再用 Open-Meteo 取当前天气，映射成启动器背景。
 //!
-//! 背景只有晴 / 雨两套图，所以规则是「雨、雪、雷、冰雹 → rainy，其余 → sunny」。
+//! 背景按 11 类天气 × 4 个时段组织；WMO 代码、降水量和风速共同决定用哪套图。
 //! 结果缓存 60 秒，与前端每分钟刷新背景保持一致。
 
 use std::sync::{Mutex, OnceLock};
@@ -12,7 +12,8 @@ use serde::Serialize;
 /// 当前天气结果（前端据此切背景并展示文案）。
 #[derive(Debug, Clone, Serialize)]
 pub struct WeatherNow {
-    /// sunny / rainy
+    /// sunny / cloudy / rainy / snowy / sandstorm / frost /
+    /// thunderstorm / blizzard / hail / windy / foggy
     pub kind: String,
     /// WMO 天气代码
     pub code: i32,
@@ -25,19 +26,43 @@ pub struct WeatherNow {
 /// WMO 天气代码 → 背景类型。
 fn code_to_kind(code: i32) -> &'static str {
     match code {
-        // 毛毛雨、雨、阵雨、雪、阵雪、雷暴（含冰雹）
-        51..=67 | 71..=77 | 80..=82 | 85..=86 | 95..=99 => "rainy",
+        // 沙尘、扬沙、强沙尘暴
+        30..=35 => "sandstorm",
+        // 吹雪、暴风雪
+        36..=39 => "blizzard",
+        // 雾、冻雾
+        45 | 48 => "foggy",
+        // 毛毛雨、雨、阵雨
+        51..=55 | 61..=65 | 80..=82 => "rainy",
+        // 冻毛毛雨、冻雨
+        56 | 57 | 66 | 67 => "frost",
+        // 小雪、中雪、雪粒、阵雪
+        71..=74 | 77 | 85 | 86 => "snowy",
+        // 大雪
+        75 => "blizzard",
+        // 雷暴
+        95 => "thunderstorm",
+        // 雷暴伴冰雹
+        96 | 99 => "hail",
+        // 多云、阴
+        2 | 3 => "cloudy",
+        // 晴、大部晴朗
+        0 | 1 => "sunny",
         _ => "sunny",
     }
 }
 
-/// 实际降水也会覆盖天气代码：部分站点代码滞后，但降水量已经大于 0。
-fn current_kind(code: i32, precipitation: f64) -> &'static str {
-    if precipitation > 0.05 {
-        "rainy"
-    } else {
-        code_to_kind(code)
+/// 代码滞后时用实测降水兜底；晴天/多云/有风但已在下雨，仍应显示雨天。
+fn current_kind(code: i32, precipitation: f64, wind_speed: f64) -> &'static str {
+    let kind = code_to_kind(code);
+    if precipitation > 0.05 && matches!(kind, "sunny" | "cloudy" | "windy" | "foggy") {
+        return "rainy";
     }
+    // Open-Meteo 的风速单位已请求为 m/s；10 m/s（约 6 级）以上且无降水时用大风背景。
+    if wind_speed >= 10.0 && matches!(kind, "sunny" | "cloudy") {
+        return "windy";
+    }
+    kind
 }
 
 /// WMO 天气代码 → 中文描述。
@@ -47,6 +72,10 @@ fn code_label(code: i32) -> &'static str {
         1 => "大部晴朗",
         2 => "多云",
         3 => "阴",
+        30 => "浮尘",
+        31 | 32 => "沙尘暴",
+        33..=35 => "强沙尘暴",
+        36..=39 => "暴风雪",
         45 | 48 => "雾",
         51 | 53 | 55 => "毛毛雨",
         56 | 57 => "冻毛毛雨",
@@ -175,7 +204,11 @@ async fn fetch_weather(
         .query(&[
             ("latitude", format!("{lat:.4}")),
             ("longitude", format!("{lon:.4}")),
-            ("current", "weather_code,precipitation".to_string()),
+            (
+                "current",
+                "weather_code,precipitation,wind_speed_10m".to_string(),
+            ),
+            ("wind_speed_unit", "ms".to_string()),
             ("timezone", "auto".to_string()),
         ])
         .send()
@@ -197,9 +230,13 @@ async fn fetch_weather(
         .and_then(|c| c.get("precipitation"))
         .and_then(|c| c.as_f64())
         .unwrap_or(0.0);
+    let wind_speed = current
+        .and_then(|c| c.get("wind_speed_10m"))
+        .and_then(|c| c.as_f64())
+        .unwrap_or(0.0);
 
     let now = WeatherNow {
-        kind: current_kind(code, precipitation).to_string(),
+        kind: current_kind(code, precipitation, wind_speed).to_string(),
         code,
         label: code_label(code).to_string(),
         place,
@@ -259,24 +296,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rain_and_snow_map_to_rainy() {
-        for code in [51, 61, 65, 71, 75, 80, 82, 85, 95, 99] {
+    fn rain_maps_to_rainy() {
+        for code in [51, 53, 55, 61, 63, 65, 80, 81, 82] {
             assert_eq!(code_to_kind(code), "rainy", "code {code} 应为雨天");
         }
     }
 
     #[test]
-    fn clear_and_cloud_map_to_sunny() {
-        for code in [0, 1, 2, 3, 45, 48] {
-            assert_eq!(code_to_kind(code), "sunny", "code {code} 应为晴天");
+    fn snow_and_blizzard_are_split() {
+        for code in [71, 73, 74, 77, 85, 86] {
+            assert_eq!(code_to_kind(code), "snowy", "code {code} 应为雪天");
+        }
+        for code in [36, 37, 38, 39, 75] {
+            assert_eq!(code_to_kind(code), "blizzard", "code {code} 应为暴风雪");
         }
     }
 
     #[test]
-    fn precipitation_overrides_clear_code() {
-        assert_eq!(current_kind(1, 0.0), "sunny");
-        assert_eq!(current_kind(1, 0.2), "rainy");
-        assert_eq!(current_kind(73, 0.0), "rainy");
+    fn clear_cloud_fog_and_dust_are_distinct() {
+        for code in [0, 1] {
+            assert_eq!(code_to_kind(code), "sunny");
+        }
+        for code in [2, 3] {
+            assert_eq!(code_to_kind(code), "cloudy");
+        }
+        for code in [45, 48] {
+            assert_eq!(code_to_kind(code), "foggy");
+        }
+        for code in [30, 31, 32, 33, 34, 35] {
+            assert_eq!(code_to_kind(code), "sandstorm");
+        }
+    }
+
+    #[test]
+    fn storms_frost_and_hail_are_distinct() {
+        assert_eq!(code_to_kind(95), "thunderstorm");
+        assert_eq!(code_to_kind(96), "hail");
+        assert_eq!(code_to_kind(99), "hail");
+        for code in [56, 57, 66, 67] {
+            assert_eq!(code_to_kind(code), "frost");
+        }
+    }
+
+    #[test]
+    fn precipitation_and_wind_override_stale_code() {
+        assert_eq!(current_kind(1, 0.0, 0.0), "sunny");
+        assert_eq!(current_kind(1, 0.2, 0.0), "rainy");
+        assert_eq!(current_kind(3, 0.2, 0.0), "rainy");
+        assert_eq!(current_kind(73, 0.0, 0.0), "snowy");
+        assert_eq!(current_kind(1, 0.0, 12.0), "windy");
+        assert_eq!(current_kind(3, 0.0, 12.0), "windy");
+        // 已经在下雪/雷暴时，大风不应覆盖更具体的天气。
+        assert_eq!(current_kind(73, 0.0, 12.0), "snowy");
+        assert_eq!(current_kind(95, 0.0, 12.0), "thunderstorm");
     }
 
     /// 真实网络请求，CI 不跑。
@@ -285,7 +357,20 @@ mod tests {
     fn e2e_current_weather() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let w = rt.block_on(current_weather()).expect("获取天气失败");
-        assert!(w.kind == "sunny" || w.kind == "rainy");
+        let valid = [
+            "sunny",
+            "cloudy",
+            "rainy",
+            "snowy",
+            "sandstorm",
+            "frost",
+            "thunderstorm",
+            "blizzard",
+            "hail",
+            "windy",
+            "foggy",
+        ];
+        assert!(valid.contains(&w.kind.as_str()), "未知天气类型：{}", w.kind);
         assert!(!w.label.is_empty());
     }
 
@@ -293,6 +378,7 @@ mod tests {
     fn labels_are_readable() {
         assert_eq!(code_label(61), "小雨");
         assert_eq!(code_label(95), "雷阵雨");
+        assert_eq!(code_label(31), "沙尘暴");
         assert_eq!(code_label(123), "未知");
     }
 }

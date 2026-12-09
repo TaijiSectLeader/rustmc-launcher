@@ -30,7 +30,7 @@ pub struct AppConfig {
     pub ai_model: String,
     /// 启用的内容来源：modrinth / curseforge。
     pub content_sources: Vec<String>,
-    /// 背景天气：sunny（晴）/ rainy（雨）/ auto（按现实天气）。时段由本地时间自动判定。
+    /// 背景天气：sunny/cloudy/rainy/snowy/sandstorm/frost/thunderstorm/blizzard/hail/windy/foggy，或 auto（按现实天气）。时段由本地时间自动判定。
     pub weather: String,
     /// 自动天气使用的城市（留空按公网 IP 定位）。中文或英文均可。
     pub weather_city: String,
