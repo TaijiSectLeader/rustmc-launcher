@@ -525,6 +525,66 @@ body::before {
 }
 .mgr-info { min-width: 0; }
 .mgr-actions { display: flex; gap: 8px; flex-shrink: 0; flex-wrap: wrap; justify-content: flex-end; }
+
+/* 内容管理：导入工具栏、批量选择与拖拽提示 */
+.content-card { position: relative; }
+.content-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.035);
+}
+.content-tools .btn { min-width: 0; }
+.content-tools .dim { line-height: 1.5; }
+.content-row { align-items: center; }
+.content-row .mgr-info { flex: 1; }
+.content-check {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  accent-color: var(--btn-blue);
+  cursor: pointer;
+}
+.content-drop-hint {
+  position: absolute;
+  inset: 10px;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px dashed rgba(39, 214, 230, 0.9);
+  border-radius: 12px;
+  background: rgba(9, 25, 34, 0.88);
+  color: #b9f8ff;
+  font-size: 16px;
+  font-weight: 600;
+  pointer-events: none;
+  text-align: center;
+  padding: 20px;
+}
+.global-drop-hint {
+  position: fixed;
+  inset: 14px;
+  z-index: 200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px dashed rgba(39, 214, 230, 0.95);
+  border-radius: 14px;
+  background: rgba(8, 20, 30, 0.72);
+  color: #c8fbff;
+  font-size: 18px;
+  font-weight: 600;
+  pointer-events: none;
+  text-align: center;
+  padding: 24px;
+  backdrop-filter: blur(2px);
+}
+.global-drop-hint.hidden { display: none; }
 .btn-sm { padding: 5px 10px; font-size: 12px; width: auto; }
 .log-view {
   margin: 0;

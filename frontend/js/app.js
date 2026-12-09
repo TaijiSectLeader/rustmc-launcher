@@ -767,44 +767,78 @@ async function openContentManager(instanceId, initialKind = 'mod') {
     ['world', '存档'], ['log', '日志'], ['crash', '崩溃报告'],
   ];
   const isLog = () => kind === 'log' || kind === 'crash';
+  const importExts = () => kind === 'mod' ? ['jar'] : (kind === 'resourcepack' || kind === 'shader') ? ['zip'] : [];
+  const importable = () => importExts().length > 0;
+  const selected = new Set();
 
   const mask = document.createElement('div');
   mask.id = 'modal-mask';
   mask.className = 'modal-mask';
+  mask.dataset.contentInstance = instanceId;
+  mask.dataset.contentKind = kind;
   mask.innerHTML = `
-    <div class="modal-card" style="width:min(820px,94vw);max-height:88vh;overflow:hidden;display:flex;flex-direction:column;">
+    <div class="modal-card content-card" style="width:min(860px,94vw);max-height:88vh;overflow:hidden;display:flex;flex-direction:column;">
       <div class="modal-title">管理内容 · ${esc(inst.name)}</div>
       <div class="modal-body" style="flex:1;min-height:0;display:flex;flex-direction:column;">
-        <div class="row" style="margin-bottom:10px;flex-wrap:wrap;">
+        <div class="row" style="flex-wrap:wrap;">
           ${tabs.map(([k, label]) => `<button class="btn secondary btn-sm" data-kind="${k}">${label}</button>`).join('')}
           <button class="btn secondary btn-sm" id="content-diagnose" style="margin-left:auto;">诊断最近日志</button>
           <button class="btn secondary btn-sm" id="content-open-dir">打开文件夹</button>
+        </div>
+        <div class="content-tools">
+          <button class="btn secondary btn-sm" id="content-import">导入文件</button>
+          <span class="dim" id="content-drop-tip">可拖拽 .jar 到这里；多选后支持批量操作</span>
+          <span class="spacer"></span>
+          <button class="btn secondary btn-sm" id="content-select-all">全选</button>
+          <button class="btn secondary btn-sm" id="content-batch-enable">批量启用</button>
+          <button class="btn secondary btn-sm" id="content-batch-disable">批量禁用</button>
+          <button class="btn secondary btn-sm" id="content-batch-delete">批量删除</button>
+          <span class="dim" id="content-sel-count"></span>
         </div>
         <div class="dim path-line" id="content-path" title="">正在解析实例目录…</div>
         <div class="dim" id="content-summary" style="margin-bottom:8px;">正在读取…</div>
         <div class="entry-list" id="content-list" style="overflow:auto;flex:1;min-height:120px;"></div>
       </div>
       <div class="modal-actions"><button class="btn secondary" id="content-mgr-close">关闭</button></div>
+      <div class="content-drop-hint hidden" id="content-drop-hint">松开鼠标以导入文件</div>
     </div>`;
   document.body.appendChild(mask);
-  const close = () => closeModal();
-  mask.querySelector('#content-mgr-close').onclick = close;
-  mask.addEventListener('click', (e) => { if (e.target === mask) close(); });
-
-  const pathLine = mask.querySelector('#content-path');
-  call('get_instance_dir', { instanceId }).then((info) => {
-    const mode = info.external
-      ? (info.isolated ? '外部实例 · 版本隔离目录' : '外部实例 · 共享游戏目录')
-      : '本启动器实例 · 独立目录';
-    const hint = info.external && !info.isolated && info.canToggle ? '（可在实例设置开启版本隔离）' : '';
-    pathLine.textContent = `${mode}：${info.path}${hint}`;
-    pathLine.title = info.path;
-  }).catch(() => {
-    pathLine.textContent = '实例目录：读取失败';
-  });
 
   const list = mask.querySelector('#content-list');
   const summary = mask.querySelector('#content-summary');
+  const importBtn = mask.querySelector('#content-import');
+  const dropTip = mask.querySelector('#content-drop-tip');
+  const selectAllBtn = mask.querySelector('#content-select-all');
+  const batchEnable = mask.querySelector('#content-batch-enable');
+  const batchDisable = mask.querySelector('#content-batch-disable');
+  const batchDelete = mask.querySelector('#content-batch-delete');
+  const selCount = mask.querySelector('#content-sel-count');
+  const dropHint = mask.querySelector('#content-drop-hint');
+  let batchBusy = false;
+
+  const updateSelectionUi = () => {
+    const checks = list.querySelectorAll('[data-check]');
+    const total = checks.length;
+    selCount.textContent = selected.size ? `已选 ${selected.size} / ${total} 项` : (total ? `共 ${total} 项` : '');
+    selectAllBtn.textContent = total > 0 && selected.size === total ? '取消全选' : '全选';
+    selectAllBtn.classList.toggle('hidden', isLog());
+    const disabled = batchBusy || selected.size === 0;
+    batchEnable.disabled = disabled;
+    batchDisable.disabled = disabled;
+    batchDelete.disabled = disabled;
+    const showModBatch = kind === 'mod';
+    batchEnable.classList.toggle('hidden', !showModBatch);
+    batchDisable.classList.toggle('hidden', !showModBatch);
+    batchDelete.classList.toggle('hidden', isLog());
+    importBtn.classList.toggle('hidden', !importable());
+    dropTip.classList.toggle('hidden', !importable());
+    dropTip.textContent = kind === 'mod'
+      ? '可拖拽 .jar 到这里；多选后支持批量启用/禁用/删除'
+      : kind === 'resourcepack' || kind === 'shader'
+        ? '可拖拽 .zip 到这里；多选后支持批量删除'
+        : '这个分类不支持本地文件导入';
+  };
+
   const openDir = () => {
     if (isLog()) {
       call('open_instance_logs_dir', { instanceId, category: kind }).catch((err) => toast(String(err), 5000));
@@ -812,7 +846,9 @@ async function openContentManager(instanceId, initialKind = 'mod') {
       call('open_instance_content_dir', { instanceId, kind }).catch((err) => toast(String(err), 5000));
     }
   };
+
   const paintTabs = () => {
+    mask.dataset.contentKind = kind;
     mask.querySelectorAll('[data-kind]').forEach((b) => {
       b.className = `btn ${b.dataset.kind === kind ? '' : 'secondary'} btn-sm`;
     });
@@ -825,6 +861,7 @@ async function openContentManager(instanceId, initialKind = 'mod') {
         toast(typeof err === 'string' ? err : (err && err.message) || '诊断失败', 6000);
       }
     };
+    updateSelectionUi();
   };
 
   const loadLogs = async () => {
@@ -840,7 +877,7 @@ async function openContentManager(instanceId, initialKind = 'mod') {
           : `${(it.size / 1024).toFixed(1)} KB`;
         const time = it.modified ? new Date(it.modified * 1000).toLocaleString('zh-CN') : '';
         return `
-          <div class="mgr-row">
+          <div class="mgr-row content-row">
             <div class="mgr-info" style="min-width:0;">
               <div class="instance-name" style="font-size:13px;">${esc(it.name)}</div>
               <div class="muted">${size}${time ? ' · ' + esc(time) : ''}</div>
@@ -877,8 +914,62 @@ async function openContentManager(instanceId, initialKind = 'mod') {
     }
   };
 
+  const importContent = async (paths) => {
+    const all = (paths || []).map((p) => String(p || '').trim()).filter(Boolean);
+    if (!all.length) return;
+    const exts = importExts();
+    if (!exts.length) {
+      toast('这个分类不支持本地文件导入');
+      return;
+    }
+    const accepted = all.filter((p) => exts.some((ext) => p.toLowerCase().endsWith(`.${ext}`)));
+    if (!accepted.length) {
+      toast(kind === 'mod' ? '模组只接受 .jar 文件；整合包请拖到启动页或实例管理窗口' : `这里只接受 ${exts.map((e) => '.' + e).join(' / ')} 文件`, 7000);
+      return;
+    }
+    try {
+      const results = await call('import_instance_content', {
+        instanceId, kind, paths: accepted,
+      });
+      const ok = (results || []).filter((r) => r.ok);
+      const failed = (results || []).filter((r) => !r.ok);
+      if (ok.length) toast(`已导入 ${ok.length} 个${contentKindLabel(kind)}`, 4500);
+      if (failed.length) {
+        toast(`有 ${failed.length} 个未导入：${failed[0].message}`, 9000);
+      }
+      if (all.length > accepted.length) {
+        toast(`已忽略 ${all.length - accepted.length} 个不支持的扩展名`, 6000);
+      }
+      selected.clear();
+      await load();
+    } catch (err) {
+      toast(typeof err === 'string' ? err : (err && err.message) || '导入失败', 7000);
+    }
+  };
+
+  const pickContentFiles = async () => {
+    const exts = importExts();
+    if (!exts.length) return;
+    try {
+      const picked = await invoke('plugin:dialog|open', {
+        options: {
+          multiple: true,
+          directory: false,
+          title: `选择${contentKindLabel(kind)}文件`,
+          filters: [{ name: contentKindLabel(kind), extensions: exts }],
+        },
+      });
+      await importContent(normalizeDialogPaths(picked));
+    } catch (err) {
+      const manual = window.prompt('无法打开文件选择器，请填写文件绝对路径（多个用换行分隔）：');
+      if (manual) await importContent(manual.split(/\r?\n/));
+    }
+  };
+
   const load = async () => {
     paintTabs();
+    selected.clear();
+    updateSelectionUi();
     if (isLog()) return loadLogs();
     list.innerHTML = '<div class="loading-text">正在读取实例内容…</div><div class="loading-bar"></div>';
     try {
@@ -888,7 +979,8 @@ async function openContentManager(instanceId, initialKind = 'mod') {
       list.innerHTML = items.map((it) => {
         const size = it.is_dir ? '文件夹' : `${(it.size / 1024 / 1024).toFixed(2)} MB`;
         return `
-          <div class="mgr-row">
+          <div class="mgr-row content-row">
+            <input type="checkbox" class="content-check" data-check="${esc(it.name)}" aria-label="选择 ${esc(it.name)}" />
             <div class="mgr-info" style="min-width:0;">
               <div class="instance-name" style="font-size:13px;">${esc(it.name)}${it.enabled ? '' : '<span class="badge-ext">已禁用</span>'}</div>
               <div class="muted">${size}</div>
@@ -898,8 +990,15 @@ async function openContentManager(instanceId, initialKind = 'mod') {
               <button class="btn secondary btn-sm" data-del="${esc(it.name)}">删除</button>
             </div>
           </div>`;
-      }).join('') || `<div class="muted">这个实例还没有${contentKindLabel(kind)}。</div>`;
+      }).join('') || `<div class="muted">这个实例还没有${contentKindLabel(kind)}。${importable() ? '把文件拖进来，或点「导入文件」。' : ''}</div>`;
 
+      list.querySelectorAll('[data-check]').forEach((cb) => {
+        cb.onchange = () => {
+          if (cb.checked) selected.add(cb.dataset.check);
+          else selected.delete(cb.dataset.check);
+          updateSelectionUi();
+        };
+      });
       list.querySelectorAll('[data-toggle]').forEach((btn) => {
         btn.onclick = async () => {
           btn.disabled = true;
@@ -929,16 +1028,92 @@ async function openContentManager(instanceId, initialKind = 'mod') {
           }
         };
       });
+      updateSelectionUi();
     } catch (err) {
       summary.textContent = '读取失败';
       list.innerHTML = `<div class="muted">${esc(typeof err === 'string' ? err : (err && err.message) || '读取失败')}</div>`;
     }
   };
 
+  const batchAction = async (action, enabled) => {
+    const names = [...selected];
+    if (!names.length || batchBusy) return;
+    if (action === 'delete' && !window.confirm(`确定删除选中的 ${names.length} 个${contentKindLabel(kind)}吗？此操作不可恢复。`)) return;
+    batchBusy = true;
+    updateSelectionUi();
+    try {
+      let results = [];
+      if (action === 'delete') {
+        results = await call('delete_instance_content_batch', { instanceId, kind, names });
+      } else {
+        results = await call('set_instance_content_enabled_batch', {
+          instanceId, kind, names, enabled,
+        });
+      }
+      const ok = (results || []).filter((r) => r.ok).length;
+      const failed = (results || []).filter((r) => !r.ok);
+      const verb = action === 'delete' ? '删除' : enabled ? '启用' : '禁用';
+      if (ok) toast(`已${verb} ${ok} 个${contentKindLabel(kind)}`, 4500);
+      if (failed.length) toast(`有 ${failed.length} 个${verb}失败：${failed[0].message}`, 9000);
+    } catch (err) {
+      toast(typeof err === 'string' ? err : (err && err.message) || '批量操作失败', 7000);
+    } finally {
+      batchBusy = false;
+      selected.clear();
+      await load();
+    }
+  };
+
+  mask.querySelector('#content-mgr-close').onclick = () => closeModal();
+  mask.addEventListener('click', (e) => { if (e.target === mask) closeModal(); });
   mask.querySelectorAll('[data-kind]').forEach((b) => {
-    b.onclick = () => { kind = b.dataset.kind; load(); };
+    b.onclick = () => {
+      if (b.dataset.kind === kind) return;
+      kind = b.dataset.kind;
+      load();
+    };
   });
+  selectAllBtn.onclick = () => {
+    const checks = [...list.querySelectorAll('[data-check]')];
+    const all = checks.length > 0 && selected.size === checks.length;
+    selected.clear();
+    if (!all) checks.forEach((cb) => selected.add(cb.dataset.check));
+    checks.forEach((cb) => { cb.checked = !all; });
+    updateSelectionUi();
+  };
+  batchEnable.onclick = () => batchAction('enable', true);
+  batchDisable.onclick = () => batchAction('enable', false);
+  batchDelete.onclick = () => batchAction('delete', false);
+  importBtn.onclick = pickContentFiles;
+
+  // 拖拽只作用于当前内容页；全局拖拽事件由 init 里的监听器分发到这里。
+  mask.__dropHandler = async (paths) => {
+    const all = (paths || []).filter(Boolean);
+    if (all.some((p) => /\.mrpack$/i.test(p))) {
+      closeModal();
+      await installLocalModpackPath(all.find((p) => /\.mrpack$/i.test(p)));
+      return;
+    }
+    if (importable()) {
+      await importContent(all);
+      return;
+    }
+    toast('这个内容分类不支持拖拽导入');
+  };
+
+  call('get_instance_dir', { instanceId }).then((info) => {
+    const mode = info.external
+      ? (info.isolated ? '外部实例 · 版本隔离目录' : '外部实例 · 共享游戏目录')
+      : '本启动器实例 · 独立目录';
+    const hint = info.external && !info.isolated && info.canToggle ? '（可在实例设置开启版本隔离）' : '';
+    mask.querySelector('#content-path').textContent = `${mode}：${info.path}${hint}`;
+    mask.querySelector('#content-path').title = info.path;
+  }).catch(() => {
+    mask.querySelector('#content-path').textContent = '实例目录：读取失败';
+  });
+
   load();
+
 }
 
 /* 日志阅读器：独立遮罩，关闭时不影响下面的内容管理窗口。 */
@@ -2823,6 +2998,22 @@ function openExportModpackDialog(instanceId) {
 }
 
 /* ---------------- 本地整合包安装 ---------------- */
+// 把 Tauri 文件选择器返回的 string / string[] / {path}[] 统一成绝对路径数组。
+function normalizeDialogPaths(selected) {
+  if (typeof selected === 'string') return [selected];
+  if (Array.isArray(selected)) {
+    return selected.map((item) => {
+      if (typeof item === 'string') return item;
+      if (item && typeof item === 'object') return item.path || item.filePath || '';
+      return '';
+    }).filter(Boolean);
+  }
+  if (selected && typeof selected === 'object') {
+    return [selected.path || selected.filePath || ''].filter(Boolean);
+  }
+  return [];
+}
+
 // 通过 Tauri 原生文件选择器拿绝对路径；dialog 插件失败时退回手填路径。
 async function pickLocalModpackFile() {
   try {
@@ -2834,24 +3025,20 @@ async function pickLocalModpackFile() {
         filters: [{ name: 'Minecraft 整合包', extensions: ['mrpack', 'zip'] }],
       },
     });
-    if (typeof selected === 'string') return selected;
-    if (Array.isArray(selected)) return selected[0] || '';
-    if (selected && typeof selected === 'object') return selected.path || selected.filePath || '';
-    return '';
+    return normalizeDialogPaths(selected)[0] || '';
   } catch (err) {
     const manual = window.prompt('无法打开文件选择器，请填写整合包绝对路径（.mrpack / .zip）：');
     return manual ? manual.trim() : '';
   }
 }
 
-async function installLocalModpackDialog() {
+async function installLocalModpackPath(path) {
+  if (!path) return;
   if (state.taskChannels.modpack) {
     toast('已有整合包正在安装，请等它完成');
     return;
   }
-  const path = await pickLocalModpackFile();
-  if (!path) return;
-  const name = path.split(/[\\/]/).pop() || '本地整合包';
+  const name = String(path).split(/[\\/]/).pop() || '本地整合包';
   const taskId = startTask(`安装本地整合包 ${name}`, 'modpack', '正在读取整合包…');
   state.provisionChannel = 'modpack';
   try {
@@ -2872,6 +3059,12 @@ async function installLocalModpackDialog() {
     if (state.activeTask === taskId) state.activeTask = null;
     toast(msg, 8000);
   }
+}
+
+async function installLocalModpackDialog() {
+  const path = await pickLocalModpackFile();
+  if (!path) return;
+  await installLocalModpackPath(path);
 }
 
 /* HMCL 式游戏安装向导：原版 / 加载器在同一个弹窗里选，安装一次完成。 */
@@ -3759,6 +3952,127 @@ function showUpdateDialog(info) {
   };
 }
 
+/* ---------------- 原生文件拖拽 ----------------
+ * Tauri 会拦截系统文件拖拽并发出 webview 事件；这里统一接管：
+ * - 内容管理弹窗打开时，把文件交给当前分类导入；
+ * - 其他场景把 .mrpack/.zip 当作整合包安装。
+ * 同时监听 HTML5 drop 作为极少数环境的兜底。
+ */
+function activeContentDropMask() {
+  const mask = document.querySelector('#modal-mask[data-content-instance]');
+  return mask && typeof mask.__dropHandler === 'function' ? mask : null;
+}
+
+function dropHintText() {
+  const mask = activeContentDropMask();
+  if (!mask) return '松开鼠标：安装整合包';
+  const kind = mask.dataset.contentKind;
+  if (kind === 'mod') return '松开鼠标：把 .jar 模组导入当前实例';
+  if (kind === 'resourcepack') return '松开鼠标：把 .zip 资源包导入当前实例';
+  if (kind === 'shader') return '松开鼠标：把 .zip 光影导入当前实例';
+  return '这个分类不支持拖拽导入';
+}
+
+function showGlobalDropHint() {
+  const mask = activeContentDropMask();
+  if (mask && !['mod', 'resourcepack', 'shader'].includes(mask.dataset.contentKind)) return;
+  let hint = document.getElementById('global-drop-hint');
+  if (!hint) {
+    hint = document.createElement('div');
+    hint.id = 'global-drop-hint';
+    hint.className = 'global-drop-hint';
+    document.body.appendChild(hint);
+  }
+  hint.textContent = dropHintText();
+  hint.classList.remove('hidden');
+}
+
+function hideGlobalDropHint() {
+  document.getElementById('global-drop-hint')?.classList.add('hidden');
+}
+
+async function handleDroppedPaths(paths) {
+  hideGlobalDropHint();
+  const files = (paths || []).map((p) => String(p || '').trim()).filter(Boolean);
+  if (!files.length) {
+    toast('没有读取到文件路径，请从系统文件管理器拖入', 6000);
+    return;
+  }
+  const mask = activeContentDropMask();
+  if (mask) {
+    // 在模组页拖入整合包时直接切到整合包安装，符合 HMCL “拖哪都能装”的习惯。
+    if (mask.dataset.contentKind === 'mod') {
+      const pack = files.find((p) => /\.(mrpack|zip)$/i.test(p));
+      if (pack) {
+        closeModal();
+        await installLocalModpackPath(pack);
+        return;
+      }
+    }
+    await mask.__dropHandler(files);
+    return;
+  }
+  const packs = files.filter((p) => /\.(mrpack|zip)$/i.test(p));
+  if (!packs.length) {
+    toast('请拖入 .jar 模组，或 .mrpack / .zip 整合包', 7000);
+    return;
+  }
+  if (packs.length > 1) toast('一次只安装一个整合包，已选择第一个', 5000);
+  await installLocalModpackPath(packs[0]);
+}
+
+function setupNativeFileDrop() {
+  const tauri = window.__TAURI__ || {};
+  let nativeRegistered = false;
+  try {
+    const webview = tauri.webview?.getCurrentWebview?.();
+    if (webview && typeof webview.onDragDropEvent === 'function') {
+      webview.onDragDropEvent((event) => {
+        const payload = (event && event.payload) || event || {};
+        const type = payload.type;
+        if (type === 'enter' || type === 'over') showGlobalDropHint();
+        else if (type === 'leave') hideGlobalDropHint();
+        else if (type === 'drop') {
+          hideGlobalDropHint();
+          handleDroppedPaths(payload.paths || []);
+        }
+      });
+      nativeRegistered = true;
+    }
+  } catch (_) { /* 旧版 Tauri 没有 webview API 时走事件总线 */ }
+
+  if (!nativeRegistered && tauri.event?.listen) {
+    tauri.event.listen('tauri://drag-enter', showGlobalDropHint).catch(() => {});
+    tauri.event.listen('tauri://drag-over', showGlobalDropHint).catch(() => {});
+    tauri.event.listen('tauri://drag-leave', hideGlobalDropHint).catch(() => {});
+    tauri.event.listen('tauri://drag-drop', (event) => {
+      const payload = (event && event.payload) || {};
+      hideGlobalDropHint();
+      handleDroppedPaths(payload.paths || []);
+    }).catch(() => {});
+    nativeRegistered = true;
+  }
+
+  // 浏览器兜底：只有在没有 Tauri 原生拖拽时才启用，避免同一次拖拽触发两次安装。
+  if (nativeRegistered) return;
+  window.addEventListener('dragover', (event) => {
+    if (event.dataTransfer && [...event.dataTransfer.types].includes('Files')) {
+      event.preventDefault();
+      showGlobalDropHint();
+    }
+  });
+  window.addEventListener('dragleave', (event) => {
+    if (!event.relatedTarget) hideGlobalDropHint();
+  });
+  window.addEventListener('drop', (event) => {
+    if (!event.dataTransfer || !event.dataTransfer.files?.length) return;
+    event.preventDefault();
+    hideGlobalDropHint();
+    const paths = [...event.dataTransfer.files].map((f) => f.path).filter(Boolean);
+    handleDroppedPaths(paths);
+  });
+}
+
 /* ---------------- 初始化 ---------------- */
 async function init() {
   document.querySelectorAll('.nav-btn').forEach((b) => {
@@ -3845,6 +4159,7 @@ async function init() {
     state.localVersions = await call('list_local_versions');
   } catch (_) { /* 占位容错 */ }
   applyBackground();
+  setupNativeFileDrop();
   // 每分钟重新检测天气与时段，满足“背景每分钟刷新”的要求。
   setInterval(applyBackground, 60_000);
   render();

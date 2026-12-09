@@ -22,8 +22,11 @@ struct PackPlan {
     loader: String,
     loader_version: String,
     files: Vec<PackFile>,
-    /// 需要解压到实例根目录的前缀（Modrinth: overrides/ + client-overrides/）。
-    override_prefixes: Vec<&'static str>,
+    /// 需要解压到实例根目录的压缩包前缀（Modrinth: overrides/；
+    /// MultiMC: .minecraft/；HMCL: minecraft/）。
+    content_prefixes: Vec<&'static str>,
+    /// 复制内容时需要跳过的相对路径（例如 HMCL 的 pack.json）。
+    skip_content: Vec<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -123,7 +126,9 @@ pub async fn install_local_modpack_inner(
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     if ext != "mrpack" && ext != "zip" {
-        return Err("只支持 Modrinth .mrpack 或 CurseForge .zip 整合包".into());
+        return Err(
+            "只支持 Modrinth .mrpack、CurseForge .zip、MultiMC / HMCL 导出的 .zip 整合包".into(),
+        );
     }
     let size = fs::metadata(&src)
         .map_err(|e| format!("读取整合包信息失败：{e}"))?
@@ -225,9 +230,15 @@ async fn install_pack_plan(
             }
         }
 
-        // 5. 解压 overrides / client-overrides（配置、资源包、默认按键等）。
+        // 5. 解压整合包内容（配置、模组、默认按键等）：Modrinth / CurseForge
+        //    使用 overrides/，MultiMC 使用 .minecraft/，HMCL 使用 minecraft/。
         emit(app, "正在应用整合包覆盖文件", 0, 1, "");
-        extract_overrides(archive, &run_dir, &plan.override_prefixes)?;
+        let extracted = extract_pack_content(
+            archive,
+            &run_dir,
+            &plan.content_prefixes,
+            &plan.skip_content,
+        )?;
 
         // 6. 把实例显示名改成整合包名，并写一份整合包元信息，便于以后识别。
         let mut meta = crate::versions::load_instance(&instance_id)
@@ -246,7 +257,7 @@ async fn install_pack_plan(
             "minecraft": plan.mc_version,
             "loader": plan.loader,
             "loader_version": plan.loader_version,
-            "files": plan.files.len(),
+            "files": plan.files.len() + extracted,
         });
         let _ = fs::write(
             run_dir.join("modpack.json"),
@@ -343,14 +354,327 @@ fn parse_pack(archive: &Path) -> Result<PackPlan, String> {
         let text = read_zip_text(&mut zip, "modrinth.index.json", 8 * 1024 * 1024)?;
         return parse_modrinth(&text);
     }
+    if names.iter().any(|n| n == "mmc-pack.json") {
+        return parse_multimc(&mut zip, archive);
+    }
+    if names.iter().any(|n| n == "modpack.json") {
+        let meta = read_zip_text(&mut zip, "modpack.json", 8 * 1024 * 1024)?;
+        if names.iter().any(|n| n == "minecraft/pack.json") {
+            let pack = read_zip_text(&mut zip, "minecraft/pack.json", 16 * 1024 * 1024)?;
+            return parse_hmcl(&meta, &pack, archive);
+        }
+        return Err("这是 HMCL 自建整合包，但压缩包里缺少 minecraft/pack.json，无法识别游戏版本与加载器；请重新用 HMCL 导出完整整合包。".into());
+    }
     if names.iter().any(|n| n == "manifest.json") {
         let text = read_zip_text(&mut zip, "manifest.json", 8 * 1024 * 1024)?;
         return parse_curseforge(&text);
     }
-    if names.iter().any(|n| n == "modpack.json") {
-        return Err("这是 HMCL 自建整合包格式，缺少标准的 Minecraft 版本 / 下载文件清单；暂不能自动安装。请先用 HMCL 导入，或在下载页选择 Modrinth / CurseForge 整合包。".into());
+    Err("压缩包里没有 modrinth.index.json / manifest.json / mmc-pack.json / modpack.json，无法识别整合包格式".into())
+}
+
+/// MultiMC / PrismLauncher 导出的实例包：root 下是 `instance.cfg`、
+/// `mmc-pack.json` 和 `.minecraft/`。把 `.minecraft` 当作 overrides 复制，
+/// 加载器版本从 `mmc-pack.json` 的 components 读取。
+fn parse_multimc(zip: &mut zip::ZipArchive<fs::File>, archive: &Path) -> Result<PackPlan, String> {
+    let text = read_zip_text(zip, "mmc-pack.json", 8 * 1024 * 1024)?;
+    let pack: MmcPack =
+        serde_json::from_str(&text).map_err(|e| format!("MultiMC mmc-pack.json 解析失败：{e}"))?;
+    let mc_version = pack
+        .components
+        .iter()
+        .find(|c| c.uid == "net.minecraft")
+        .map(|c| c.version.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "MultiMC 整合包没有声明 net.minecraft 组件".to_string())?;
+
+    let mut loaders: Vec<(String, String)> = Vec::new();
+    let mut optifine = false;
+    for component in &pack.components {
+        let uid = component.uid.to_ascii_lowercase();
+        let version = component.version.trim();
+        if uid == "net.minecraft" || version.is_empty() {
+            continue;
+        }
+        let mapped = if uid == "net.minecraftforge" {
+            Some("Forge")
+        } else if uid == "net.neoforged" || uid == "net.neoforged.forge" {
+            Some("NeoForge")
+        } else if uid == "net.fabricmc.fabric-loader" {
+            Some("Fabric")
+        } else if uid == "org.quiltmc.quilt-loader" {
+            Some("Quilt")
+        } else if uid == "com.mumfrey.liteloader" {
+            Some("LiteLoader")
+        } else {
+            None
+        };
+        if let Some(loader) = mapped {
+            let loader_version = normalize_loader_version(loader, version, &mc_version);
+            if !loaders.iter().any(|(l, _)| l == loader) {
+                loaders.push((loader.to_string(), loader_version));
+            }
+        } else if uid == "net.optifine" || uid == "optifine" {
+            optifine = true;
+        }
     }
-    Err("压缩包里没有 modrinth.index.json / manifest.json，无法识别整合包格式".into())
+
+    if loaders.len() > 1 {
+        return Err(format!(
+            "这个 MultiMC 整合包同时声明了多个加载器（{}），当前版本暂不支持组合安装；请先在 MultiMC 中只保留一个加载器再导出。",
+            loaders
+                .iter()
+                .map(|(l, v)| format!("{l} {v}"))
+                .collect::<Vec<_>>()
+                .join(" + ")
+        ));
+    }
+    let (loader, loader_version) = loaders
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| ("Vanilla".to_string(), String::new()));
+    if optifine {
+        return Err("这个 MultiMC 整合包包含 OptiFine 组件；当前版本暂不支持安装 OptiFine，请先在 MultiMC 中移除 OptiFine 后重新导出。".into());
+    }
+
+    let name = read_zip_text(zip, "instance.cfg", 1024 * 1024)
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|line| {
+                let (key, value) = line.split_once('=')?;
+                (key.trim() == "name" && !value.trim().is_empty()).then(|| value.trim().to_string())
+            })
+        })
+        .unwrap_or_else(|| archive_stem(archive));
+
+    Ok(PackPlan {
+        name,
+        version: String::new(),
+        mc_version,
+        loader,
+        loader_version,
+        files: Vec::new(),
+        content_prefixes: vec![if zip_has_prefix(zip, ".minecraft/") {
+            ".minecraft/"
+        } else {
+            "minecraft/"
+        }],
+        skip_content: Vec::new(),
+    })
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct MmcPack {
+    #[serde(default)]
+    components: Vec<MmcComponent>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct MmcComponent {
+    #[serde(default)]
+    uid: String,
+    #[serde(default)]
+    version: String,
+}
+
+/// HMCL 自建整合包：root 下有 `modpack.json`，`minecraft/pack.json` 是实例的
+/// 版本清单，`minecraft/` 下的其余文件就是 mods/config 等内容。
+fn parse_hmcl(meta_text: &str, pack_text: &str, archive: &Path) -> Result<PackPlan, String> {
+    let meta: HmclMeta =
+        serde_json::from_str(meta_text).map_err(|e| format!("HMCL modpack.json 解析失败：{e}"))?;
+    let pack: serde_json::Value = serde_json::from_str(pack_text)
+        .map_err(|e| format!("HMCL minecraft/pack.json 解析失败：{e}"))?;
+
+    let pack_id = json_string(&pack, "id");
+    let pack_id_version = find_mc_version(&pack_id);
+    let mc_version = first_nonempty([
+        meta.game_version.as_str(),
+        json_string(&pack, "jar").as_str(),
+        json_string(&pack, "inheritsFrom").as_str(),
+        pack_id_version.as_deref().unwrap_or(""),
+        json_string(&pack, "assetIndex.id").as_str(),
+    ]);
+    if mc_version.is_empty() {
+        return Err("HMCL 整合包没有声明 Minecraft 版本（modpack.json.gameVersion 与 minecraft/pack.json 都为空）".into());
+    }
+
+    let (loader, loader_version) = detect_hmcl_loader(&pack, &mc_version)?;
+    let name = if meta.name.trim().is_empty() {
+        archive_stem(archive)
+    } else {
+        meta.name
+    };
+
+    Ok(PackPlan {
+        name,
+        version: meta.version,
+        mc_version,
+        loader,
+        loader_version,
+        files: Vec::new(),
+        content_prefixes: vec!["minecraft/"],
+        skip_content: vec!["pack.json"],
+    })
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HmclMeta {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default, alias = "game_version")]
+    game_version: String,
+}
+
+/// 从 HMCL pack.json 的 libraries / patches 中识别加载器与版本。
+fn detect_hmcl_loader(
+    pack: &serde_json::Value,
+    mc_version: &str,
+) -> Result<(String, String), String> {
+    let mut found: Vec<(String, String)> = Vec::new();
+    let mut optifine = false;
+
+    if let Some(libraries) = pack.get("libraries").and_then(|v| v.as_array()) {
+        for library in libraries {
+            let Some(name) = library.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let parts: Vec<&str> = name.split(':').collect();
+            if parts.len() < 3 {
+                continue;
+            }
+            let (group, artifact, version) = (parts[0], parts[1], parts[2]);
+            let mapped = match (group, artifact) {
+                ("net.minecraftforge", "forge")
+                | ("net.minecraftforge", "fmlloader")
+                | ("net.minecraftforge", "fmlcore") => Some("Forge"),
+                ("net.neoforged", "neoforge")
+                | ("net.neoforged", "forge")
+                | ("net.neoforged", "fmlcore") => Some("NeoForge"),
+                ("net.fabricmc", "fabric-loader") => Some("Fabric"),
+                ("org.quiltmc", "quilt-loader") => Some("Quilt"),
+                ("com.mumfrey", "liteloader") => Some("LiteLoader"),
+                _ => None,
+            };
+            if let Some(loader) = mapped {
+                let normalized = normalize_loader_version(loader, version, mc_version);
+                if !found.iter().any(|(l, _)| l == loader) {
+                    found.push((loader.to_string(), normalized));
+                }
+            } else if group.eq_ignore_ascii_case("optifine")
+                || artifact.eq_ignore_ascii_case("OptiFine")
+            {
+                optifine = true;
+            }
+        }
+    }
+
+    // 部分 HMCL 版本把组件写在 patches 里，libraries 可能被精简。
+    if found.is_empty()
+        && let Some(patches) = pack.get("patches").and_then(|v| v.as_array())
+    {
+        for patch in patches {
+            let Some(id) = patch.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let id = id.to_ascii_lowercase();
+            let mapped = if id.starts_with("net.minecraftforge") {
+                Some("Forge")
+            } else if id.starts_with("net.neoforged") {
+                Some("NeoForge")
+            } else if id.starts_with("net.fabricmc") {
+                Some("Fabric")
+            } else if id.starts_with("org.quiltmc") {
+                Some("Quilt")
+            } else if id.starts_with("com.mumfrey.liteloader") {
+                Some("LiteLoader")
+            } else {
+                None
+            };
+            if let Some(loader) = mapped {
+                let version = patch.get("version").and_then(|v| v.as_str()).unwrap_or("");
+                if !version.is_empty() && !found.iter().any(|(l, _)| l == loader) {
+                    found.push((
+                        loader.to_string(),
+                        normalize_loader_version(loader, version, mc_version),
+                    ));
+                }
+            } else if id.starts_with("net.optifine") || id.starts_with("optifine") {
+                optifine = true;
+            }
+        }
+    }
+
+    if found.len() > 1 {
+        return Err(format!(
+            "这个 HMCL 整合包同时声明了多个加载器（{}），当前版本暂不支持组合安装。",
+            found
+                .iter()
+                .map(|(l, v)| format!("{l} {v}"))
+                .collect::<Vec<_>>()
+                .join(" + ")
+        ));
+    }
+    if optifine {
+        return Err("这个 HMCL 整合包包含 OptiFine 组件；当前版本暂不支持安装 OptiFine，请先在 HMCL 中移除 OptiFine 后重新导出。".into());
+    }
+    if found.is_empty() {
+        return Ok(("Vanilla".to_string(), String::new()));
+    }
+    Ok(found.remove(0))
+}
+
+fn normalize_loader_version(loader: &str, version: &str, mc_version: &str) -> String {
+    let version = version.trim();
+    let prefix = format!("{mc_version}-");
+    let version = version.strip_prefix(&prefix).unwrap_or(version);
+    if loader.eq_ignore_ascii_case("neoforge") && mc_version == "1.20.1" {
+        version.trim_start_matches(&prefix).to_string()
+    } else {
+        version.to_string()
+    }
+}
+
+fn archive_stem(archive: &Path) -> String {
+    archive
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "整合包".into())
+}
+
+fn first_nonempty<'a>(values: impl IntoIterator<Item = &'a str>) -> String {
+    values
+        .into_iter()
+        .map(str::trim)
+        .find(|v| !v.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn json_string(value: &serde_json::Value, path: &str) -> String {
+    let mut current = value;
+    for key in path.split('.') {
+        current = &current[key];
+    }
+    current.as_str().unwrap_or("").to_string()
+}
+
+fn find_mc_version(text: &str) -> Option<String> {
+    for token in text.split(|c: char| !c.is_ascii_digit() && c != '.') {
+        let token = token.trim_matches('.');
+        if token.starts_with("1.") && token.matches('.').count() >= 1 {
+            return Some(token.to_string());
+        }
+    }
+    None
+}
+
+fn zip_has_prefix(zip: &mut zip::ZipArchive<fs::File>, prefix: &str) -> bool {
+    zip.file_names()
+        .filter_map(|name| name.ok())
+        .any(|name| name.starts_with(prefix))
 }
 
 fn read_zip_text(
@@ -465,7 +789,8 @@ fn parse_modrinth(text: &str) -> Result<PackPlan, String> {
         loader,
         loader_version,
         files,
-        override_prefixes: vec!["overrides/", "client-overrides/"],
+        content_prefixes: vec!["overrides/", "client-overrides/"],
+        skip_content: Vec::new(),
     })
 }
 
@@ -564,7 +889,8 @@ fn parse_curseforge(text: &str) -> Result<PackPlan, String> {
         loader: loader.to_string(),
         loader_version: loader_version.to_string(),
         files,
-        override_prefixes: vec!["overrides/"],
+        content_prefixes: vec!["overrides/"],
+        skip_content: Vec::new(),
     })
 }
 
@@ -636,9 +962,15 @@ fn validate_pack_url(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn extract_overrides(archive: &Path, run_dir: &Path, prefixes: &[&str]) -> Result<(), String> {
+fn extract_pack_content(
+    archive: &Path,
+    run_dir: &Path,
+    prefixes: &[&str],
+    skip: &[&str],
+) -> Result<usize, String> {
     let file = fs::File::open(archive).map_err(|e| format!("打开整合包失败：{e}"))?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("解析整合包失败：{e}"))?;
+    let mut copied = 0usize;
     for i in 0..zip.len() {
         let mut entry = zip
             .by_index(i)
@@ -653,6 +985,13 @@ fn extract_overrides(archive: &Path, run_dir: &Path, prefixes: &[&str]) -> Resul
         if relative.trim().is_empty() || entry.is_dir() {
             continue;
         }
+        if skip.contains(&relative) {
+            continue;
+        }
+        // 启动器自己生成/维护的实例元信息不能被整合包覆盖。
+        if matches!(relative, "version.json" | "instance.json") {
+            continue;
+        }
         let dest = safe_join(run_dir, relative)?;
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("创建覆盖文件目录失败：{e}"))?;
@@ -661,8 +1000,9 @@ fn extract_overrides(archive: &Path, run_dir: &Path, prefixes: &[&str]) -> Resul
             fs::File::create(&dest).map_err(|e| format!("写入 {} 失败：{e}", dest.display()))?;
         std::io::copy(&mut entry, &mut out)
             .map_err(|e| format!("解压 {} 失败：{e}", dest.display()))?;
+        copied += 1;
     }
-    Ok(())
+    Ok(copied)
 }
 
 fn safe_join(base: &Path, relative: &str) -> Result<PathBuf, String> {
@@ -699,7 +1039,6 @@ fn safe_component(raw: &str, fallback: &str) -> String {
     }
     name
 }
-
 
 /* ---------------- 实例导出 ---------------- */
 
@@ -790,13 +1129,12 @@ fn export_modpack_inner(
             let name = format!("overrides/{relative}");
             zip.start_file(name, opts)
                 .map_err(|e| format!("写入整合包条目 {relative} 失败：{e}"))?;
-            let mut input = fs::File::open(src)
-                .map_err(|e| format!("读取 {} 失败：{e}", src.display()))?;
+            let mut input =
+                fs::File::open(src).map_err(|e| format!("读取 {} 失败：{e}", src.display()))?;
             std::io::copy(&mut input, &mut zip)
                 .map_err(|e| format!("打包 {} 失败：{e}", src.display()))?;
         }
-        zip.finish()
-            .map_err(|e| format!("完成整合包失败：{e}"))?;
+        zip.finish().map_err(|e| format!("完成整合包失败：{e}"))?;
         fs::rename(&tmp, &dest).map_err(|e| format!("保存整合包失败：{e}"))?;
         Ok(())
     })();
@@ -872,7 +1210,10 @@ fn build_export_manifest(meta: &LocalVersion) -> serde_json::Value {
     })
 }
 
-fn collect_export_files(run_dir: &Path, include_saves: bool) -> Result<Vec<(PathBuf, String)>, String> {
+fn collect_export_files(
+    run_dir: &Path,
+    include_saves: bool,
+) -> Result<Vec<(PathBuf, String)>, String> {
     let mut files = Vec::new();
     for dir in EXPORT_DIRS {
         let root = run_dir.join(dir);
@@ -899,11 +1240,7 @@ fn collect_export_files(run_dir: &Path, include_saves: bool) -> Result<Vec<(Path
     Ok(files)
 }
 
-fn collect_dir(
-    dir: &Path,
-    prefix: &str,
-    out: &mut Vec<(PathBuf, String)>,
-) -> Result<(), String> {
+fn collect_dir(dir: &Path, prefix: &str, out: &mut Vec<(PathBuf, String)>) -> Result<(), String> {
     let mut entries = fs::read_dir(dir)
         .map_err(|e| format!("读取目录 {} 失败：{e}", dir.display()))?
         .collect::<Result<Vec<_>, _>>()
@@ -1055,7 +1392,10 @@ mod tests {
         };
         let dest = root.join("Test Pack.mrpack");
         let result = export_modpack_inner(&meta, &run, &dest, false).expect("导出应成功");
-        assert_eq!(result.file_count, 2, "默认只导出 mods/config，不含存档与日志");
+        assert_eq!(
+            result.file_count, 2,
+            "默认只导出 mods/config，不含存档与日志"
+        );
         assert!(dest.is_file());
 
         let file = std::fs::File::open(&dest).unwrap();
@@ -1071,7 +1411,10 @@ mod tests {
 
         let mut index = String::new();
         use std::io::Read as _;
-        zip.by_name("modrinth.index.json").unwrap().read_to_string(&mut index).unwrap();
+        zip.by_name("modrinth.index.json")
+            .unwrap()
+            .read_to_string(&mut index)
+            .unwrap();
         let json: serde_json::Value = serde_json::from_str(&index).unwrap();
         assert_eq!(json["dependencies"]["minecraft"], "1.20.1");
         assert_eq!(json["dependencies"]["forge"], "47.4.5");
@@ -1105,7 +1448,10 @@ mod tests {
         };
         let dest = run.join("inside.mrpack");
         let err = export_modpack_inner(&meta, &run, &dest, false).unwrap_err();
-        assert!(err.contains("实例自己的目录"), "应阻止导出到实例内部，实际：{err}");
+        assert!(
+            err.contains("实例自己的目录"),
+            "应阻止导出到实例内部，实际：{err}"
+        );
         assert!(!dest.exists());
     }
 
@@ -1145,4 +1491,134 @@ mod tests {
         assert!(manifest["dependencies"].get("forge").is_none());
     }
 
+    fn make_test_zip(path: &Path, files: &[(&str, &str)]) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, body) in files {
+            use std::io::Write as _;
+            zip.start_file(*name, opts).unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn multimc_pack_reads_components_and_copies_minecraft_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "mc-multimc-{}-{}",
+            std::process::id(),
+            crate::versions::chrono_like_now_reexport()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let archive = root.join("MultiMC Pack.zip");
+        make_test_zip(
+            &archive,
+            &[
+                (
+                    "mmc-pack.json",
+                    r#"{"formatVersion":1,"components":[{"uid":"net.minecraft","version":"1.20.1"},{"uid":"net.minecraftforge","version":"47.2.0"}]}"#,
+                ),
+                ("instance.cfg", "name=MultiMC 测试包\nInstanceType=OneSix\n"),
+                (".minecraft/mods/example.jar", "jar"),
+            ],
+        );
+        let plan = parse_pack(&archive).expect("MultiMC 包应能解析");
+        assert_eq!(plan.name, "MultiMC 测试包");
+        assert_eq!(plan.mc_version, "1.20.1");
+        assert_eq!(plan.loader, "Forge");
+        assert_eq!(plan.loader_version, "47.2.0");
+        assert_eq!(plan.content_prefixes, vec![".minecraft/"]);
+
+        let run = root.join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        let copied =
+            extract_pack_content(&archive, &run, &plan.content_prefixes, &plan.skip_content)
+                .unwrap();
+        assert_eq!(copied, 1);
+        assert!(run.join("mods/example.jar").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hmcl_pack_reads_pack_json_and_skips_pack_manifest() {
+        let root = std::env::temp_dir().join(format!(
+            "mc-hmcl-{}-{}",
+            std::process::id(),
+            crate::versions::chrono_like_now_reexport()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let archive = root.join("HMCL Pack.zip");
+        make_test_zip(
+            &archive,
+            &[
+                (
+                    "modpack.json",
+                    r#"{"name":"HMCL 测试包","version":"1.2.0","gameVersion":"1.20.1"}"#,
+                ),
+                (
+                    "minecraft/pack.json",
+                    r#"{"id":"1.20.1-forge-47.2.0","jar":"1.20.1","libraries":[{"name":"net.minecraftforge:forge:1.20.1-47.2.0"}]}"#,
+                ),
+                ("minecraft/mods/example.jar", "jar"),
+                ("minecraft/config/example.toml", "cfg"),
+            ],
+        );
+        let plan = parse_pack(&archive).expect("HMCL 包应能解析");
+        assert_eq!(plan.name, "HMCL 测试包");
+        assert_eq!(plan.version, "1.2.0");
+        assert_eq!(plan.mc_version, "1.20.1");
+        assert_eq!(plan.loader, "Forge");
+        assert_eq!(plan.loader_version, "47.2.0");
+        assert_eq!(plan.content_prefixes, vec!["minecraft/"]);
+        assert_eq!(plan.skip_content, vec!["pack.json"]);
+
+        let run = root.join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        let copied =
+            extract_pack_content(&archive, &run, &plan.content_prefixes, &plan.skip_content)
+                .unwrap();
+        assert_eq!(
+            copied, 2,
+            "只复制 mods/config，pack.json 不应落到实例根目录"
+        );
+        assert!(run.join("mods/example.jar").is_file());
+        assert!(run.join("config/example.toml").is_file());
+        assert!(!run.join("pack.json").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multimc_pack_rejects_optifine_even_with_forge() {
+        let root = std::env::temp_dir().join(format!(
+            "mc-multimc-optifine-{}-{}",
+            std::process::id(),
+            crate::versions::chrono_like_now_reexport()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let archive = root.join("OptiFine.zip");
+        make_test_zip(
+            &archive,
+            &[(
+                "mmc-pack.json",
+                r#"{"formatVersion":1,"components":[{"uid":"net.minecraft","version":"1.20.1"},{"uid":"net.minecraftforge","version":"47.2.0"},{"uid":"net.optifine","version":"HD_U_I5"}]}"#,
+            )],
+        );
+        let err = parse_pack(&archive).unwrap_err();
+        assert!(err.contains("OptiFine"), "应明确提示不支持 OptiFine，实际：{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hmcl_pack_rejects_optifine_only() {
+        let meta = r#"{"name":"OptiFine Pack","gameVersion":"1.20.1"}"#;
+        let pack =
+            r#"{"id":"1.20.1","libraries":[{"name":"net.optifine:OptiFine:1.20.1_HD_U_I5"}]}"#;
+        let err = parse_hmcl(meta, pack, Path::new("OptiFine.zip")).unwrap_err();
+        assert!(
+            err.contains("OptiFine"),
+            "应给出明确的不支持提示，实际：{err}"
+        );
+    }
 }

@@ -29,8 +29,8 @@ mod launch;
 mod loaders;
 mod logs;
 mod mirror;
-mod model;
 mod modcheck;
+mod model;
 mod modpack;
 mod options;
 mod paths;
@@ -112,8 +112,11 @@ pub fn run() {
             content::list_installed,
             content::delete_installed,
             content::list_instance_content,
+            content::import_instance_content,
             content::set_instance_content_enabled,
+            content::set_instance_content_enabled_batch,
             content::delete_instance_content,
+            content::delete_instance_content_batch,
             content::open_instance_content_dir,
             content::get_instance_dir,
             content::set_instance_isolation,

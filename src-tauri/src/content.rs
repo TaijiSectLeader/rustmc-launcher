@@ -24,6 +24,25 @@ pub struct InstanceContentItem {
     pub is_dir: bool,
 }
 
+/// 一次本地内容导入的结果。批量导入时单个文件失败不会中断其他文件。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentImportResult {
+    pub name: String,
+    pub path: String,
+    pub ok: bool,
+    pub message: String,
+}
+
+/// 批量启用 / 禁用 / 删除的单条结果。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentBatchResult {
+    pub name: String,
+    pub ok: bool,
+    pub message: String,
+}
+
 /// 实例实际使用的游戏目录信息，供实例设置和内容管理展示。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -49,8 +68,7 @@ fn instance_dir_info(meta: &crate::versions::InstanceMeta) -> InstanceDirInfo {
     InstanceDirInfo {
         path: path.display().to_string(),
         external: meta.is_external(),
-        isolated: !meta.is_external()
-            || path.as_os_str() != std::ffi::OsStr::new(&meta.game_root),
+        isolated: !meta.is_external() || path.as_os_str() != std::ffi::OsStr::new(&meta.game_root),
         can_toggle: meta.supports_isolation_switch(),
         version_dir,
     }
@@ -66,7 +84,10 @@ pub fn get_instance_dir(instance_id: String) -> Result<InstanceDirInfo, String> 
 
 /// 切换外部实例的版本隔离。本启动器自己的实例始终隔离，不允许关闭。
 #[tauri::command]
-pub fn set_instance_isolation(instance_id: String, isolated: bool) -> Result<InstanceDirInfo, String> {
+pub fn set_instance_isolation(
+    instance_id: String,
+    isolated: bool,
+) -> Result<InstanceDirInfo, String> {
     let mut meta = crate::versions::load_instance(&instance_id)
         .ok_or_else(|| format!("找不到实例：{instance_id}"))?;
     if !meta.is_external() {
@@ -957,7 +978,10 @@ async fn resolve_dependency_version(
         body.data
             .into_iter()
             .find(|f| {
-                mc_version.is_empty() || f.game_versions.iter().any(|v| v.eq_ignore_ascii_case(mc_version))
+                mc_version.is_empty()
+                    || f.game_versions
+                        .iter()
+                        .any(|v| v.eq_ignore_ascii_case(mc_version))
             })
             .map(|f| f.id.to_string())
             .ok_or_else(|| "该前置没有适配当前游戏版本的 CurseForge 文件".to_string())
@@ -977,7 +1001,9 @@ async fn resolve_dependency_version(
         list.into_iter()
             .find(|v| {
                 (mc_version.is_empty()
-                    || v.game_versions.iter().any(|g| g.eq_ignore_ascii_case(mc_version)))
+                    || v.game_versions
+                        .iter()
+                        .any(|g| g.eq_ignore_ascii_case(mc_version)))
                     && (wanted.is_empty()
                         || wanted == "vanilla"
                         || v.loaders.is_empty()
@@ -1044,7 +1070,9 @@ async fn auto_install_dependencies(
             let dep_vid = if !dep.version_id.is_empty() {
                 dep.version_id.clone()
             } else {
-                match resolve_dependency_version(client, &dep_pid, source, &mc_version, &loader).await {
+                match resolve_dependency_version(client, &dep_pid, source, &mc_version, &loader)
+                    .await
+                {
                     Ok(v) => v,
                     Err(e) => {
                         warnings.push(format!("{}: {e}", dep.name));
@@ -1075,14 +1103,7 @@ async fn auto_install_dependencies(
             if dest.exists() {
                 continue;
             }
-            emit_content_progress(
-                app,
-                "正在安装必需前置",
-                &file_name,
-                30,
-                0,
-                file.size,
-            );
+            emit_content_progress(app, "正在安装必需前置", &file_name, 30, 0, file.size);
             match fetch_content_with_progress(
                 client,
                 &file.url,
@@ -1113,7 +1134,11 @@ async fn auto_install_dependencies(
 }
 
 /// 把自动补前置的结果推给前端，主下载完成后提示用户。
-fn emit_dependency_result(app: Option<&tauri::AppHandle>, installed: &[String], warnings: &[String]) {
+fn emit_dependency_result(
+    app: Option<&tauri::AppHandle>,
+    installed: &[String],
+    warnings: &[String],
+) {
     use tauri::Emitter;
     if let Some(app) = app {
         let _ = app.emit(
@@ -1449,6 +1474,187 @@ pub fn delete_instance_content(
     } else {
         fs::remove_file(&target).map_err(|e| format!("删除失败：{e}"))
     }
+}
+
+/// 从本地文件导入内容到实例目录。
+///
+/// 支持一次拖入多个文件；每个文件独立校验、独立复制，单个失败只返回该条错误，
+/// 不会让整批导入中断。模组只接受 `.jar`，资源包 / 光影只接受 `.zip`。
+#[tauri::command]
+pub fn import_instance_content(
+    instance_id: String,
+    kind: String,
+    paths: Vec<String>,
+) -> Vec<ContentImportResult> {
+    let mut out = Vec::with_capacity(paths.len());
+    let allowed_ext: &[&str] = match kind.as_str() {
+        "mod" => &["jar"],
+        "resourcepack" | "shader" => &["zip"],
+        _ => {
+            return paths
+                .into_iter()
+                .map(|path| ContentImportResult {
+                    name: file_label(&path),
+                    path,
+                    ok: false,
+                    message: "这个内容分类不支持本地文件导入".into(),
+                })
+                .collect();
+        }
+    };
+
+    let dir = match instance_content_dir(&instance_id, &kind) {
+        Ok(dir) => dir,
+        Err(err) => {
+            return paths
+                .into_iter()
+                .map(|path| ContentImportResult {
+                    name: file_label(&path),
+                    path,
+                    ok: false,
+                    message: err.clone(),
+                })
+                .collect();
+        }
+    };
+    if let Err(err) = fs::create_dir_all(&dir) {
+        return paths
+            .into_iter()
+            .map(|path| ContentImportResult {
+                name: file_label(&path),
+                path,
+                ok: false,
+                message: format!("创建内容目录失败：{err}"),
+            })
+            .collect();
+    }
+
+    for path in paths {
+        let label = file_label(&path);
+        let src = PathBuf::from(&path);
+        let result = (|| -> Result<String, String> {
+            let meta = fs::metadata(&src).map_err(|e| format!("读取源文件失败：{e}"))?;
+            if !meta.is_file() {
+                return Err("只能导入文件，不能导入文件夹".into());
+            }
+            let ext = src
+                .extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            if !allowed_ext.iter().any(|allowed| ext == *allowed) {
+                let expected = allowed_ext
+                    .iter()
+                    .map(|e| format!(".{e}"))
+                    .collect::<Vec<_>>()
+                    .join(" / ");
+                return Err(format!("只接受 {expected} 文件"));
+            }
+            let raw_name = src
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .ok_or_else(|| "文件名无效".to_string())?;
+            let name = safe_file_name(&raw_name, "");
+            if name.is_empty() || name != raw_name {
+                return Err("文件名包含不支持的字符".into());
+            }
+            let dest = dir.join(&name);
+            if dest.exists() || dir.join(format!("{name}.disabled")).exists() {
+                return Err("同名文件已存在，请先删除或改名".into());
+            }
+            // 防止把实例目录里的文件拖回自己：复制到同一路径会失败或产生空文件。
+            if src
+                .canonicalize()
+                .ok()
+                .is_some_and(|src| src.parent() == dir.canonicalize().ok().as_deref())
+            {
+                return Err("文件已经在当前内容目录中".into());
+            }
+            fs::copy(&src, &dest).map_err(|e| format!("复制文件失败：{e}"))?;
+            Ok(dest.to_string_lossy().into_owned())
+        })();
+
+        match result {
+            Ok(dest) => out.push(ContentImportResult {
+                name: label,
+                path: dest,
+                ok: true,
+                message: "已导入".into(),
+            }),
+            Err(message) => out.push(ContentImportResult {
+                name: label,
+                path,
+                ok: false,
+                message,
+            }),
+        }
+    }
+    out
+}
+
+/// 批量启用 / 禁用模组。返回每个条目的处理结果。
+#[tauri::command]
+pub fn set_instance_content_enabled_batch(
+    instance_id: String,
+    kind: String,
+    names: Vec<String>,
+    enabled: bool,
+) -> Vec<ContentBatchResult> {
+    names
+        .into_iter()
+        .map(|name| {
+            match set_instance_content_enabled(
+                instance_id.clone(),
+                kind.clone(),
+                name.clone(),
+                enabled,
+            ) {
+                Ok(()) => ContentBatchResult {
+                    name,
+                    ok: true,
+                    message: if enabled { "已启用" } else { "已禁用" }.into(),
+                },
+                Err(message) => ContentBatchResult {
+                    name,
+                    ok: false,
+                    message,
+                },
+            }
+        })
+        .collect()
+}
+
+/// 批量删除内容。
+#[tauri::command]
+pub fn delete_instance_content_batch(
+    instance_id: String,
+    kind: String,
+    names: Vec<String>,
+) -> Vec<ContentBatchResult> {
+    names
+        .into_iter()
+        .map(|name| {
+            match delete_instance_content(instance_id.clone(), kind.clone(), name.clone()) {
+                Ok(()) => ContentBatchResult {
+                    name,
+                    ok: true,
+                    message: "已删除".into(),
+                },
+                Err(message) => ContentBatchResult {
+                    name,
+                    ok: false,
+                    message,
+                },
+            }
+        })
+        .collect()
+}
+
+fn file_label(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| path.to_string())
 }
 
 /// 下载指定内容并安装到当前实例的游戏目录。
@@ -1885,9 +2091,82 @@ mod tests {
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
-        assert!(names.iter().any(|n| n.contains("iris")), "应安装 Iris：{names:?}");
-        assert!(names.iter().any(|n| n.contains("sodium")), "应自动补 Sodium：{names:?}");
+        assert!(
+            names.iter().any(|n| n.contains("iris")),
+            "应安装 Iris：{names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n.contains("sodium")),
+            "应自动补 Sodium：{names:?}"
+        );
         let _ = fs::remove_dir_all(crate::versions::instance_dir(&id));
+    }
+
+    #[test]
+    fn import_and_batch_manage_local_mods() {
+        let id = format!("test-import-{}", std::process::id());
+        let meta = crate::versions::InstanceMeta {
+            local: crate::model::LocalVersion {
+                id: id.clone(),
+                name: id.clone(),
+                version_type: "release".into(),
+                mc_version: "1.20.1".into(),
+                loader: "Fabric".into(),
+                loader_version: "0.15".into(),
+                installed_at: crate::versions::chrono_like_now_reexport(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        crate::versions::save_instance(&meta).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "mc-content-import-{}-{}",
+            std::process::id(),
+            crate::versions::chrono_like_now_reexport()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let jar = root.join("example.jar");
+        fs::write(&jar, b"jar-bytes").unwrap();
+        let txt = root.join("readme.txt");
+        fs::write(&txt, b"no").unwrap();
+
+        let result = import_instance_content(
+            id.clone(),
+            "mod".into(),
+            vec![
+                jar.to_string_lossy().into_owned(),
+                txt.to_string_lossy().into_owned(),
+            ],
+        );
+        assert_eq!(result.len(), 2);
+        assert!(result[0].ok, "jar 应导入成功：{:?}", result[0]);
+        assert!(!result[1].ok, "非 jar 应被拒绝");
+        let mods = crate::versions::instance_dir(&id).join("mods");
+        assert!(mods.join("example.jar").is_file());
+
+        let duplicate = import_instance_content(
+            id.clone(),
+            "mod".into(),
+            vec![jar.to_string_lossy().into_owned()],
+        );
+        assert!(!duplicate[0].ok, "同名文件不应被静默覆盖");
+
+        let disabled = set_instance_content_enabled_batch(
+            id.clone(),
+            "mod".into(),
+            vec!["example.jar".into()],
+            false,
+        );
+        assert!(disabled[0].ok);
+        assert!(mods.join("example.jar.disabled").is_file());
+        assert!(!mods.join("example.jar").exists());
+
+        let deleted =
+            delete_instance_content_batch(id.clone(), "mod".into(), vec!["example.jar".into()]);
+        assert!(deleted[0].ok);
+        assert!(!mods.join("example.jar.disabled").exists());
+        let _ = fs::remove_dir_all(crate::versions::instance_dir(&id));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
