@@ -25,6 +25,7 @@
 3. `03-手动选雪天-保存成功.png`：把天气下拉改为“雪天”并点击“保存设置”，背景立即从晴天中午切换为 `snowy_noon.webp`，出现“设置已保存”提示。
 4. `04-阴天早上-启动页.png` ~ `06-阴天晚上-启动页.png`：自动天气返回 `cloudy` 时，分别用 `TZ` 模拟早上、下午、晚上，启动页依次加载 `cloudy_morning/afternoon/night.webp`。
 5. `bg-contact-sheet.png`：44 张背景全量接触表，按 11 类 × 4 时段排列，用于逐张核对题材与时段。
+6. `07-正式AppImage无FUSE运行.png`：下载 GitHub Actions 正式发布的 v0.5.0 AppImage，在无 FUSE 环境以 `APPIMAGE_EXTRACT_AND_RUN=1` 启动，标题栏为 v0.5.0，界面与背景正常。
 
 ## 说明
 
