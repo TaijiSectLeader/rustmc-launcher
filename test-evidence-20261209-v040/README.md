@@ -53,3 +53,10 @@ Finished `dev` profile ... (无 warning)
 node --check frontend/js/app.js
 通过
 ```
+
+## 无 FUSE 自更新实测
+
+- `05-更新提示-v0.3到v0.4.png`：把 v0.3.0 AppImage 复制到 `/tmp/update-test-v040.AppImage`，以 `APPIMAGE_EXTRACT_AND_RUN=1` 启动，检测到 v0.4.0 并弹出更新说明。
+- `07-更新下载中.png`：点击“更新并重启”，任务栏显示更新启动器下载进度。
+- `06-更新后自动重启-v0.4.png`：下载完成后原进程退出，新进程自动出现，标题栏为 v0.4.0，且不再弹更新提示。
+- 更新后目标文件大小 93,247,992 bytes，与 GitHub Release 的 AppImage 资产一致；测试机没有 FUSE，证明 `APPIMAGE_EXTRACT_AND_RUN=1` 重启路径有效。
