@@ -26,6 +26,7 @@
 4. `04-阴天早上-启动页.png` ~ `06-阴天晚上-启动页.png`：自动天气返回 `cloudy` 时，分别用 `TZ` 模拟早上、下午、晚上，启动页依次加载 `cloudy_morning/afternoon/night.webp`。
 5. `bg-contact-sheet.png`：44 张背景全量接触表，按 11 类 × 4 时段排列，用于逐张核对题材与时段。
 6. `07-正式AppImage无FUSE运行.png`：下载 GitHub Actions 正式发布的 v0.5.0 AppImage，在无 FUSE 环境以 `APPIMAGE_EXTRACT_AND_RUN=1` 启动，标题栏为 v0.5.0，界面与背景正常。
+7. `08-v0.4检测到v0.5更新.png`：运行 v0.4.0 AppImage，自动检查 GitHub Releases 后弹出“发现新版本 v0.5.0”，弹窗内显示 v0.5.0 更新说明，证明旧版自更新入口能识别新版本。
 
 ## 说明
 
