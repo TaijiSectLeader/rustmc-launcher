@@ -103,6 +103,7 @@ pub fn run() {
             content::open_content_download_dir,
             modpack::install_modpack,
             modpack::install_local_modpack,
+            modpack::export_modpack,
             logs::list_instance_logs,
             logs::read_instance_log,
             logs::delete_instance_log,

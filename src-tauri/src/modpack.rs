@@ -6,10 +6,10 @@
 //! “创建一个新实例”的完整流程，不需要用户先选实例。
 
 use futures::stream::{self, StreamExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use crate::model::LocalVersion;
@@ -700,6 +700,234 @@ fn safe_component(raw: &str, fallback: &str) -> String {
     name
 }
 
+
+/* ---------------- 实例导出 ---------------- */
+
+/// 导出结果，前端用于提示与任务栏。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportResult {
+    pub path: String,
+    pub file_count: usize,
+    pub bytes: u64,
+}
+
+/// 可导出的实例内容：只收整合包需要的目录，避免把存档、日志、截图一起打进去。
+/// `saves` 由用户勾选后再加入。
+const EXPORT_DIRS: &[&str] = &[
+    "mods",
+    "config",
+    "defaultconfigs",
+    "kubejs",
+    "scripts",
+    "resourcepacks",
+    "shaderpacks",
+    "packmenu",
+    "openloader",
+    "global_packs",
+];
+
+/// 把实例导出为 Modrinth `.mrpack`。
+///
+/// 采用 `overrides/` 携带全部文件、`files` 留空的方式：这样不需要知道每个
+/// 模组的平台 project/file ID，也能被 HMCL、Prism、Modrinth App 等支持
+/// `.mrpack` 的启动器导入。加载器版本写进 `dependencies`，导入方会先装对应
+/// 的 Minecraft 与 Forge/Fabric/Quilt/NeoForge。
+#[tauri::command]
+pub async fn export_modpack(
+    version_id: String,
+    dest: String,
+    include_saves: Option<bool>,
+) -> Result<ExportResult, String> {
+    let meta = crate::versions::load_instance(&version_id)
+        .ok_or_else(|| "实例不存在，无法导出".to_string())?;
+    let local = meta.local.clone();
+    let run_dir = meta.run_dir();
+    let dest = PathBuf::from(dest);
+    tauri::async_runtime::spawn_blocking(move || {
+        export_modpack_inner(&local, &run_dir, &dest, include_saves.unwrap_or(false))
+    })
+    .await
+    .map_err(|e| format!("导出任务失败：{e}"))?
+}
+
+fn export_modpack_inner(
+    meta: &LocalVersion,
+    run_dir: &Path,
+    dest: &Path,
+    include_saves: bool,
+) -> Result<ExportResult, String> {
+    if !run_dir.is_dir() {
+        return Err(format!("实例目录不存在：{}", run_dir.display()));
+    }
+    let dest = ensure_mrpack_extension(dest);
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| format!("创建导出目录失败：{e}"))?;
+    }
+    // 防止把导出包写回实例内部，之后又被下一次导出当成内容打包。
+    if path_is_inside(&dest, run_dir) {
+        return Err("不能把整合包导出到实例自己的目录里，请换一个位置".into());
+    }
+
+    let files = collect_export_files(run_dir, include_saves)?;
+    let manifest = build_export_manifest(meta);
+    let tmp = dest.with_extension("mrpack.part");
+    let result = (|| -> Result<(), String> {
+        let file = fs::File::create(&tmp).map_err(|e| format!("创建整合包失败：{e}"))?;
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .unix_permissions(0o644);
+        zip.start_file("modrinth.index.json", opts)
+            .map_err(|e| format!("写入整合包清单失败：{e}"))?;
+        let text = serde_json::to_string_pretty(&manifest)
+            .map_err(|e| format!("生成整合包清单失败：{e}"))?;
+        zip.write_all(text.as_bytes())
+            .map_err(|e| format!("写入整合包清单失败：{e}"))?;
+        for (src, relative) in &files {
+            let name = format!("overrides/{relative}");
+            zip.start_file(name, opts)
+                .map_err(|e| format!("写入整合包条目 {relative} 失败：{e}"))?;
+            let mut input = fs::File::open(src)
+                .map_err(|e| format!("读取 {} 失败：{e}", src.display()))?;
+            std::io::copy(&mut input, &mut zip)
+                .map_err(|e| format!("打包 {} 失败：{e}", src.display()))?;
+        }
+        zip.finish()
+            .map_err(|e| format!("完成整合包失败：{e}"))?;
+        fs::rename(&tmp, &dest).map_err(|e| format!("保存整合包失败：{e}"))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result?;
+    let bytes = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+    Ok(ExportResult {
+        path: dest.to_string_lossy().to_string(),
+        file_count: files.len(),
+        bytes,
+    })
+}
+
+fn ensure_mrpack_extension(path: &Path) -> PathBuf {
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext == "mrpack" {
+        path.to_path_buf()
+    } else {
+        path.with_extension("mrpack")
+    }
+}
+
+fn path_is_inside(path: &Path, base: &Path) -> bool {
+    // 目标文件通常还不存在，不能直接 canonicalize；用父目录 + 文件名判断。
+    let resolved = if path.exists() {
+        path.canonicalize().ok()
+    } else {
+        path.parent()
+            .and_then(|p| p.canonicalize().ok())
+            .map(|p| p.join(path.file_name().unwrap_or_default()))
+    };
+    let (Some(path), Ok(base)) = (resolved, base.canonicalize()) else {
+        return false;
+    };
+    path.starts_with(base)
+}
+
+/// 生成 `.mrpack` 的 `modrinth.index.json`。`files` 留空，内容全部走 overrides。
+fn build_export_manifest(meta: &LocalVersion) -> serde_json::Value {
+    let mut dependencies = serde_json::Map::new();
+    dependencies.insert(
+        "minecraft".into(),
+        serde_json::Value::String(meta.mc_version.clone()),
+    );
+    let key = match meta.loader.to_ascii_lowercase().as_str() {
+        "forge" => Some("forge"),
+        "neoforge" => Some("neoforge"),
+        "fabric" => Some("fabric-loader"),
+        "quilt" => Some("quilt-loader"),
+        _ => None,
+    };
+    if let Some(key) = key
+        && !meta.loader_version.trim().is_empty()
+    {
+        dependencies.insert(
+            key.into(),
+            serde_json::Value::String(meta.loader_version.clone()),
+        );
+    }
+    serde_json::json!({
+        "formatVersion": 1,
+        "game": "minecraft",
+        "versionId": "1.0.0",
+        "name": meta.name,
+        "summary": format!("由 MC 天气启动器导出的整合包 · MC {}", meta.mc_version),
+        "files": [],
+        "dependencies": serde_json::Value::Object(dependencies),
+    })
+}
+
+fn collect_export_files(run_dir: &Path, include_saves: bool) -> Result<Vec<(PathBuf, String)>, String> {
+    let mut files = Vec::new();
+    for dir in EXPORT_DIRS {
+        let root = run_dir.join(dir);
+        if root.is_dir() {
+            collect_dir(&root, dir, &mut files)?;
+        }
+    }
+    if include_saves {
+        let saves = run_dir.join("saves");
+        if saves.is_dir() {
+            collect_dir(&saves, "saves", &mut files)?;
+        }
+    }
+    for name in ["options.txt", "servers.dat"] {
+        let path = run_dir.join(name);
+        if path.is_file() {
+            files.push((path, name.to_string()));
+        }
+    }
+    files.sort_by(|a, b| a.1.cmp(&b.1));
+    if files.len() > 50_000 {
+        return Err("实例文件超过 50000 个，导出包可能过大，请先清理不需要的模组或资源包".into());
+    }
+    Ok(files)
+}
+
+fn collect_dir(
+    dir: &Path,
+    prefix: &str,
+    out: &mut Vec<(PathBuf, String)>,
+) -> Result<(), String> {
+    let mut entries = fs::read_dir(dir)
+        .map_err(|e| format!("读取目录 {} 失败：{e}", dir.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("读取目录 {} 失败：{e}", dir.display()))?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == ".DS_Store" || name == "Thumbs.db" || name.ends_with(".log") {
+            continue;
+        }
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
+        let relative = format!("{prefix}/{name}");
+        if file_type.is_dir() {
+            collect_dir(&path, &relative, out)?;
+        } else if file_type.is_file() {
+            out.push((path, relative));
+        }
+    }
+    Ok(())
+}
+
 /* ---------------- 实例命名 / 进度 ---------------- */
 
 fn unique_instance_id(name: &str, key: &str) -> String {
@@ -801,4 +1029,120 @@ mod tests {
         assert_eq!(plan.files.len(), 1);
         assert_eq!(plan.files[0].path, "mods/example.jar");
     }
+    #[test]
+    fn export_mrpack_writes_manifest_and_overrides() {
+        let root = std::env::temp_dir().join(format!(
+            "mc-export-{}-{}",
+            std::process::id(),
+            crate::versions::chrono_like_now_reexport()
+        ));
+        let run = root.join("instance");
+        std::fs::create_dir_all(run.join("mods")).unwrap();
+        std::fs::create_dir_all(run.join("config")).unwrap();
+        std::fs::create_dir_all(run.join("saves/world")).unwrap();
+        std::fs::create_dir_all(run.join("logs")).unwrap();
+        std::fs::write(run.join("mods/example.jar"), b"jar").unwrap();
+        std::fs::write(run.join("config/example.toml"), b"cfg").unwrap();
+        std::fs::write(run.join("saves/world/level.dat"), b"level").unwrap();
+        std::fs::write(run.join("logs/latest.log"), b"log").unwrap();
+
+        let meta = LocalVersion {
+            name: "导出测试包".into(),
+            mc_version: "1.20.1".into(),
+            loader: "Forge".into(),
+            loader_version: "47.4.5".into(),
+            ..Default::default()
+        };
+        let dest = root.join("Test Pack.mrpack");
+        let result = export_modpack_inner(&meta, &run, &dest, false).expect("导出应成功");
+        assert_eq!(result.file_count, 2, "默认只导出 mods/config，不含存档与日志");
+        assert!(dest.is_file());
+
+        let file = std::fs::File::open(&dest).unwrap();
+        let mut zip = zip::ZipArchive::new(file).unwrap();
+        let mut names = Vec::new();
+        for i in 0..zip.len() {
+            names.push(zip.by_index(i).unwrap().name().unwrap().to_string());
+        }
+        assert!(names.contains(&"modrinth.index.json".to_string()));
+        assert!(names.contains(&"overrides/mods/example.jar".to_string()));
+        assert!(!names.iter().any(|n| n.contains("saves/")));
+        assert!(!names.iter().any(|n| n.contains("logs/")));
+
+        let mut index = String::new();
+        use std::io::Read as _;
+        zip.by_name("modrinth.index.json").unwrap().read_to_string(&mut index).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&index).unwrap();
+        assert_eq!(json["dependencies"]["minecraft"], "1.20.1");
+        assert_eq!(json["dependencies"]["forge"], "47.4.5");
+        assert_eq!(json["formatVersion"], 1);
+        assert_eq!(json["files"].as_array().unwrap().len(), 0);
+
+        let with_saves = root.join("Test Pack with saves.mrpack");
+        export_modpack_inner(&meta, &run, &with_saves, true).expect("带存档导出应成功");
+        let file = std::fs::File::open(&with_saves).unwrap();
+        let mut zip = zip::ZipArchive::new(file).unwrap();
+        assert!(zip.by_name("overrides/saves/world/level.dat").is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn export_rejects_destination_inside_instance() {
+        let root = std::env::temp_dir().join(format!(
+            "mc-export-inside-{}-{}",
+            std::process::id(),
+            crate::versions::chrono_like_now_reexport()
+        ));
+        let run = root.join("instance");
+        std::fs::create_dir_all(run.join("mods")).unwrap();
+        std::fs::write(run.join("mods/example.jar"), b"jar").unwrap();
+        let meta = LocalVersion {
+            name: "导出测试包".into(),
+            mc_version: "1.20.1".into(),
+            loader: "Fabric".into(),
+            loader_version: "0.16.0".into(),
+            ..Default::default()
+        };
+        let dest = run.join("inside.mrpack");
+        let err = export_modpack_inner(&meta, &run, &dest, false).unwrap_err();
+        assert!(err.contains("实例自己的目录"), "应阻止导出到实例内部，实际：{err}");
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn export_adds_missing_mrpack_extension() {
+        let root = std::env::temp_dir().join(format!(
+            "mc-export-ext-{}-{}",
+            std::process::id(),
+            crate::versions::chrono_like_now_reexport()
+        ));
+        let run = root.join("instance");
+        std::fs::create_dir_all(run.join("mods")).unwrap();
+        let meta = LocalVersion {
+            name: "导出测试包".into(),
+            mc_version: "1.20.1".into(),
+            loader: "Vanilla".into(),
+            ..Default::default()
+        };
+        let result = export_modpack_inner(&meta, &run, &root.join("no-extension"), false)
+            .expect("导出应成功");
+        assert!(result.path.ends_with("no-extension.mrpack"));
+        assert!(root.join("no-extension.mrpack").is_file());
+    }
+
+    #[test]
+    fn export_manifest_maps_fabric_dependency() {
+        let meta = LocalVersion {
+            name: "Fabric Pack".into(),
+            mc_version: "1.21.1".into(),
+            loader: "Fabric".into(),
+            loader_version: "0.16.0".into(),
+            ..Default::default()
+        };
+        let manifest = build_export_manifest(&meta);
+        assert_eq!(manifest["dependencies"]["minecraft"], "1.21.1");
+        assert_eq!(manifest["dependencies"]["fabric-loader"], "0.16.0");
+        assert!(manifest["dependencies"].get("forge").is_none());
+    }
+
 }

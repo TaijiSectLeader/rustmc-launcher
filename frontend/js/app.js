@@ -472,6 +472,7 @@ function renderPlay(view) {
 
         <button class="btn secondary" id="btn-instance-mgr">实例管理</button>
         <button class="btn secondary" id="btn-instance-set">实例设置</button>
+        <button class="btn secondary" id="btn-export-modpack">导出整合包</button>
         <button class="btn secondary" id="btn-local-modpack">安装本地整合包</button>
         <button class="btn" id="btn-launch">▶ 启动游戏</button>
         <div class="launch-progress ${state.launchProgress.active ? '' : 'hidden'}" id="launch-progress">
@@ -517,6 +518,10 @@ function renderPlay(view) {
   hydrateAvatars(view);
   $('#btn-instance-mgr').onclick = openInstanceManager;
   $('#btn-instance-set').onclick = () => openInstanceSettings();
+  $('#btn-export-modpack').onclick = () => {
+    if (!state.selectedInstance) { toast('请先选择实例'); return; }
+    openExportModpackDialog(state.selectedInstance);
+  };
   $('#btn-local-modpack').onclick = installLocalModpackDialog;
   $('#btn-content-mgr').onclick = () => {
     if (!state.selectedInstance) { toast('请先选择实例'); return; }
@@ -559,6 +564,7 @@ async function openInstanceManager() {
         <button class="btn secondary btn-sm" data-manage="${esc(v.id)}">管理内容</button>
         <button class="btn secondary btn-sm" data-logs="${esc(v.id)}">日志</button>
         <button class="btn secondary btn-sm" data-settings="${esc(v.id)}">实例设置</button>
+        <button class="btn secondary btn-sm" data-export="${esc(v.id)}">导出整合包</button>
       </div>
     </div>`).join('');
 
@@ -603,6 +609,12 @@ async function openInstanceManager() {
   });
   mask.querySelectorAll('[data-settings]').forEach((btn) => {
     btn.onclick = () => openInstanceSettings(btn.dataset.settings);
+  });
+  mask.querySelectorAll('[data-export]').forEach((btn) => {
+    btn.onclick = () => {
+      closeModal();
+      openExportModpackDialog(btn.dataset.export);
+    };
   });
   mask.querySelector('#mgr-local-modpack').onclick = () => {
     closeModal();
@@ -2692,6 +2704,97 @@ async function downloadVersion(versionId, trigger = null) {
     if (trigger) { trigger.disabled = false; trigger.textContent = '下载'; }
     toast(msg, 8000);
   }
+}
+
+/* ---------------- 整合包导出 ---------------- */
+function safeExportName(raw) {
+  return String(raw || '整合包')
+    .replace(/[\\/:*?"<>|]/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 100) || '整合包';
+}
+
+async function pickModpackSavePath(defaultName) {
+  try {
+    const selected = await invoke('plugin:dialog|save', {
+      options: {
+        title: '导出整合包',
+        defaultPath: defaultName,
+        filters: [{ name: 'Modrinth 整合包', extensions: ['mrpack'] }],
+      },
+    });
+    if (typeof selected === 'string') return selected;
+    if (selected && typeof selected === 'object') return selected.path || selected.filePath || '';
+    return '';
+  } catch (err) {
+    const manual = window.prompt('无法打开保存对话框，请填写导出文件的完整路径：', defaultName);
+    return manual ? manual.trim() : '';
+  }
+}
+
+function openExportModpackDialog(instanceId) {
+  const v = state.localVersions.find((x) => x.id === instanceId);
+  if (!v) { toast('实例不存在'); return; }
+  if (document.getElementById('modal-mask')) closeModal();
+  const mask = document.createElement('div');
+  mask.id = 'modal-mask';
+  mask.className = 'modal-mask';
+  mask.innerHTML = `
+    <div class="modal-card" style="width:min(560px,92vw);">
+      <div class="modal-title">导出整合包 · ${esc(v.name)}</div>
+      <div class="modal-body">
+        <div class="field">
+          <label>导出格式</label>
+          <div class="diag-summary">Modrinth .mrpack</div>
+          <div class="dim">会被 HMCL、Prism、Modrinth App 等支持 .mrpack 的启动器识别。加载器版本会写进清单，导入时自动安装对应的 Minecraft、${esc(v.loader)}。</div>
+        </div>
+        <div class="field">
+          <label>包含内容</label>
+          <div class="dim">默认打包 mods、config、资源包、光影、脚本与 options.txt；不包含日志、崩溃报告和截图。</div>
+          <label class="check-row" style="margin-top:8px;">
+            <input type="checkbox" id="export-saves" />
+            <span>同时包含存档 saves（可能很大）</span>
+          </label>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn secondary" id="export-cancel">取消</button>
+        <button class="btn" id="export-go">选择位置并导出</button>
+      </div>
+    </div>`;
+  mask.addEventListener('click', (e) => { if (e.target === mask) closeModal(); });
+  document.body.appendChild(mask);
+  document.getElementById('export-cancel').onclick = closeModal;
+  document.getElementById('export-go').onclick = async () => {
+    const includeSaves = document.getElementById('export-saves').checked;
+    const suffix = `${v.mc_version || 'mc'}-${v.loader || 'vanilla'}${v.loader_version ? '-' + v.loader_version : ''}`;
+    const defaultName = `${safeExportName(v.name)}-${suffix}.mrpack`;
+    const dest = await pickModpackSavePath(defaultName);
+    if (!dest) return;
+    closeModal();
+    if (state.taskChannels['modpack-export']) {
+      toast('已有整合包正在导出，请等它完成');
+      return;
+    }
+    const taskId = startTask(`导出整合包 ${v.name}`, 'modpack-export', '正在打包实例文件…');
+    try {
+      const result = await call('export_modpack', { versionId: instanceId, dest, includeSaves });
+      const size = result.bytes >= 1024 * 1024
+        ? `${(result.bytes / 1024 / 1024).toFixed(1)} MB`
+        : `${Math.max(1, Math.round((result.bytes || 0) / 1024))} KB`;
+      updateTask(taskId, 100, `已打包 ${result.fileCount} 个文件，共 ${size}`, 'done');
+      delete state.taskChannels['modpack-export'];
+      if (state.activeTask === taskId) state.activeTask = null;
+      toast(`整合包已导出：${result.path}`, 9000);
+    } catch (err) {
+      const msg = typeof err === 'string' ? err : (err && err.message) || '导出失败';
+      updateTask(taskId, 0, msg, 'failed');
+      delete state.taskChannels['modpack-export'];
+      if (state.activeTask === taskId) state.activeTask = null;
+      toast(msg, 9000);
+    }
+  };
 }
 
 /* ---------------- 本地整合包安装 ---------------- */

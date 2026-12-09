@@ -531,7 +531,17 @@ new="$3"
 kind="$4"
 while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done
 case "$kind" in
-  appimage|binary)
+  appimage)
+    tmp="${target}.new.$$"
+    # 新版 AppImage 统一用 extract-and-run 重启：没有 FUSE 的 Linux（容器、
+    # 部分 Kali 精简环境）也能启动，有 FUSE 时只是多解压一次。
+    if cp "$new" "$tmp" 2>/dev/null; then
+      chmod +x "$tmp" && mv -f "$tmp" "$target" && APPIMAGE_EXTRACT_AND_RUN=1 "$target" >/dev/null 2>&1 &
+    elif command -v pkexec >/dev/null 2>&1; then
+      pkexec sh -c 'cp "$1" "$2" && chmod +x "$2" && APPIMAGE_EXTRACT_AND_RUN=1 "$2"' sh "$new" "$target" >/dev/null 2>&1 &
+    fi
+    ;;
+  binary)
     tmp="${target}.new.$$"
     if cp "$new" "$tmp" 2>/dev/null; then
       chmod +x "$tmp" && mv -f "$tmp" "$target" && "$target" >/dev/null 2>&1 &

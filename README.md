@@ -1,5 +1,11 @@
 # MC 天气启动器
 
+## 0.4.0 更新
+
+- 新增「导出整合包」：实例管理或启动页可直接把实例导出为 Modrinth `.mrpack`，写入 Minecraft 与 Forge/Fabric/Quilt/NeoForge 依赖，模组、配置、资源包、光影、脚本和 options.txt 放进 overrides；可选是否带上存档 saves，导出包可被 HMCL、Prism、Modrinth App 等启动器导入。
+- 修复 Linux AppImage 自更新在无 FUSE 环境下替换后无法自动重启的问题：更新脚本改用 `APPIMAGE_EXTRACT_AND_RUN=1` 重新拉起，容器、精简 Kali 等环境也能继续打开新版。
+- 导出默认不包含日志、崩溃报告、截图和存档，避免整合包意外变大或泄露个人世界。
+
 基于 **Tauri 2 + Rust 后端 + 原生 Web 前端** 的 Minecraft 第三方启动器。界面按手绘草图实现，按本地时段与天气切换动态背景。
 
 ## 0.3.0 更新
