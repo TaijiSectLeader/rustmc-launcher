@@ -22,6 +22,13 @@ pub struct InstanceContentItem {
     pub enabled: bool,
     pub size: u64,
     pub is_dir: bool,
+    /// 从平台安装时记录的项目 / 版本 / 来源；本地导入为空。
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub version_id: String,
+    #[serde(default)]
+    pub source: String,
 }
 
 /// 一次本地内容导入的结果。批量导入时单个文件失败不会中断其他文件。
@@ -41,6 +48,116 @@ pub struct ContentBatchResult {
     pub name: String,
     pub ok: bool,
     pub message: String,
+}
+
+/// 安装计划里的一项文件（主文件或前置）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentPlanItem {
+    pub project_id: String,
+    pub version_id: String,
+    pub file_name: String,
+    pub size: u64,
+    /// 目标文件已经存在且 SHA-1 校验通过，安装时会直接跳过。
+    pub installed: bool,
+    /// required / main / optional / incompatible。
+    pub role: String,
+}
+
+/// 安装前预览：不下载文件，只解析主文件、递归前置和明显冲突。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentInstallPlan {
+    pub main: ContentPlanItem,
+    pub dependencies: Vec<ContentPlanItem>,
+    pub warnings: Vec<String>,
+    pub conflicts: Vec<String>,
+    /// 有硬冲突时前端应禁止确认安装。
+    pub blocked: bool,
+    pub total_size: u64,
+    pub target_dir: String,
+}
+
+/// 已安装内容的来源元数据，用于更新检查；本地导入的文件没有这一项。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledContentMeta {
+    pub file_name: String,
+    pub project_id: String,
+    pub version_id: String,
+    pub source: String,
+    pub kind: String,
+    pub sha1: String,
+    pub installed_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentUpdateInfo {
+    pub name: String,
+    pub kind: String,
+    pub project_id: String,
+    pub current_version_id: String,
+    pub latest_version_id: String,
+    pub latest_name: String,
+    pub source: String,
+}
+
+fn meta_index_path(run_dir: &Path) -> PathBuf {
+    run_dir.join(".mcweather-content.json")
+}
+
+fn load_meta_index(run_dir: &Path) -> HashMap<String, InstalledContentMeta> {
+    fs::read_to_string(meta_index_path(run_dir))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn save_meta_index(run_dir: &Path, index: &HashMap<String, InstalledContentMeta>) {
+    if let Ok(text) = serde_json::to_string_pretty(index) {
+        let _ = fs::write(meta_index_path(run_dir), text);
+    }
+}
+
+fn meta_key(kind: &str, file_name: &str) -> String {
+    format!("{kind}:{file_name}")
+}
+
+fn record_content_meta(
+    run_dir: &Path,
+    kind: &str,
+    file_name: &str,
+    project_id: &str,
+    version_id: &str,
+    source: &str,
+    sha1: &str,
+) {
+    let mut index = load_meta_index(run_dir);
+    index.insert(
+        meta_key(kind, file_name),
+        InstalledContentMeta {
+            file_name: file_name.to_string(),
+            project_id: project_id.to_string(),
+            version_id: version_id.to_string(),
+            source: source.to_string(),
+            kind: kind.to_string(),
+            sha1: sha1.to_string(),
+            installed_at: crate::versions::chrono_like_now_reexport(),
+        },
+    );
+    save_meta_index(run_dir, &index);
+}
+
+fn remove_content_meta(instance_id: &str, kind: &str, file_name: &str) {
+    let Some(meta) = crate::versions::load_instance(instance_id) else {
+        return;
+    };
+    let run_dir = meta.run_dir();
+    let mut index = load_meta_index(&run_dir);
+    if index.remove(&meta_key(kind, file_name)).is_some() {
+        save_meta_index(&run_dir, &index);
+    }
 }
 
 /// 实例实际使用的游戏目录信息，供实例设置和内容管理展示。
@@ -145,6 +262,10 @@ struct Hit {
     project_type: String,
     #[serde(default)]
     categories: Vec<String>,
+    #[serde(default)]
+    versions: Vec<String>,
+    #[serde(default)]
+    date_modified: String,
 }
 
 // ---------------- CurseForge（MCIM 镜像）响应结构 ----------------
@@ -167,6 +288,19 @@ struct CfHit {
     authors: Vec<CfAuthor>,
     #[serde(default)]
     logo: Option<CfLogo>,
+    #[serde(rename = "dateModified", default)]
+    date_modified: String,
+    #[serde(rename = "latestFilesIndexes", default)]
+    latest_files_indexes: Vec<CfLatestFileIndex>,
+}
+
+/// CurseForge 搜索结果里的“最近文件”，用来给卡片补 MC 版本和加载器。
+#[derive(Debug, Deserialize, Default)]
+struct CfLatestFileIndex {
+    #[serde(rename = "gameVersion", default)]
+    game_version: String,
+    #[serde(rename = "modLoader", default)]
+    mod_loader: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -189,6 +323,7 @@ pub async fn search_content(
     loader: String,
     source: String,
     mc_version: Option<String>,
+    sort: Option<String>,
 ) -> Result<Vec<ContentEntry>, String> {
     let source = if source.is_empty() {
         "modrinth".to_string()
@@ -196,10 +331,11 @@ pub async fn search_content(
         source.to_lowercase()
     };
     let mc_version = mc_version.unwrap_or_default();
+    let sort = sort.unwrap_or_default();
 
     match source.as_str() {
-        "curseforge" | "cf" => search_curseforge(kind, query, &mc_version).await,
-        _ => search_modrinth(kind, query, loader, &mc_version).await,
+        "curseforge" | "cf" => search_curseforge(kind, query, &mc_version, &loader, &sort).await,
+        _ => search_modrinth(kind, query, loader, &mc_version, &sort).await,
     }
 }
 
@@ -209,6 +345,7 @@ async fn search_modrinth(
     query: String,
     loader: String,
     mc_version: &str,
+    sort: &str,
 ) -> Result<Vec<ContentEntry>, String> {
     // Modrinth 没有“世界/存档”这个项目类型，继续请求只会返回空列表。
     // 明确提示用户切到 CurseForge，避免误以为搜索坏了。
@@ -219,11 +356,18 @@ async fn search_modrinth(
     // 与 HMCL 的 DownloadListPage 一致：选定实例后按实例 MC 版本过滤，
     // 避免把其它版本的模组混进搜索结果；加载器兼容性留给版本列表标注。
     let facets = modrinth_facets(&kind, mc_version)?;
+    let index = match sort.to_ascii_lowercase().as_str() {
+        "downloads" => "downloads",
+        "newest" => "newest",
+        "updated" => "updated",
+        _ => "relevance",
+    };
     let resp = client
         .get(MODRINTH_SEARCH)
         .query(&[
             ("query", query.as_str()),
             ("facets", facets.as_str()),
+            ("index", index),
             ("limit", "30"),
         ])
         .send()
@@ -238,18 +382,38 @@ async fn search_modrinth(
     Ok(body
         .hits
         .into_iter()
-        .filter(|h| lf.is_empty() || h.categories.iter().any(|c| c == &lf))
-        .map(|h| ContentEntry {
-            project_id: h.project_id,
-            title: h.title,
-            author: h.author,
-            downloads: h.downloads,
-            icon_url: h.icon_url,
-            summary: h.summary,
-            kind: h.project_type,
-            loader: lf.clone(),
+        .filter(|h| lf.is_empty() || h.categories.iter().any(|c| c.eq_ignore_ascii_case(&lf)))
+        .map(|h| {
+            let loaders = known_loaders(&h.categories);
+            ContentEntry {
+                project_id: h.project_id,
+                title: h.title,
+                author: h.author,
+                downloads: h.downloads,
+                icon_url: h.icon_url,
+                summary: h.summary,
+                kind: h.project_type,
+                loader: loaders.join(", "),
+                compatible: is_compatible(&kind, &h.versions, &h.categories, mc_version, &lf),
+                game_versions: h.versions,
+                loaders,
+                updated: h.date_modified,
+            }
         })
         .collect())
+}
+
+/// 从 Modrinth 的 categories 里挑出加载器标签，去掉 adventure / decoration 之类分类。
+fn known_loaders(tags: &[String]) -> Vec<String> {
+    tags.iter()
+        .filter(|tag| {
+            matches!(
+                tag.to_ascii_lowercase().as_str(),
+                "fabric" | "forge" | "neoforge" | "quilt" | "liteloader" | "optifine"
+            )
+        })
+        .cloned()
+        .collect()
 }
 
 /// 按 HMCL 的 Modrinth 搜索参数构造 facets：项目类型 + 可选游戏版本。
@@ -266,17 +430,37 @@ async fn search_curseforge(
     kind: String,
     query: String,
     mc_version: &str,
+    loader: &str,
+    sort: &str,
 ) -> Result<Vec<ContentEntry>, String> {
     let client = reqwest::Client::new();
-    let mut queries: Vec<(&str, &str)> = vec![("gameId", CF_GAME_ID), ("pageSize", "30")];
+    let mut queries: Vec<(String, String)> = vec![
+        ("gameId".into(), CF_GAME_ID.into()),
+        ("pageSize".into(), "30".into()),
+    ];
     if !mc_version.is_empty() {
-        queries.push(("gameVersion", mc_version));
+        queries.push(("gameVersion".into(), mc_version.into()));
     }
     if let Some(cid) = cf_class_id(&kind) {
-        queries.push(("classId", cid));
+        queries.push(("classId".into(), cid.into()));
     }
     if !query.is_empty() {
-        queries.push(("searchFilter", query.as_str()));
+        queries.push(("searchFilter".into(), query));
+    }
+    if matches!(kind.as_str(), "mod" | "modpack")
+        && let Some(loader_type) = cf_loader_type(loader)
+    {
+        queries.push(("modLoaderType".into(), loader_type.to_string()));
+    }
+    let (sort_field, sort_order) = match sort.to_ascii_lowercase().as_str() {
+        "downloads" => ("6", "desc"),
+        "newest" => ("11", "desc"),
+        "updated" => ("3", "desc"),
+        _ => ("", ""),
+    };
+    if !sort_field.is_empty() {
+        queries.push(("sortField".into(), sort_field.into()));
+        queries.push(("sortOrder".into(), sort_order.into()));
     }
 
     let resp = client
@@ -293,21 +477,67 @@ async fn search_curseforge(
     Ok(body
         .data
         .into_iter()
-        .map(|h| ContentEntry {
-            project_id: h.id.to_string(),
-            title: h.name,
-            author: h
-                .authors
-                .first()
-                .map(|a| a.name.clone())
-                .unwrap_or_default(),
-            downloads: h.download_count,
-            icon_url: h.logo.map(|l| l.url).unwrap_or_default(),
-            summary: h.summary,
-            kind: kind.clone(),
-            loader: String::new(),
+        .map(|h| {
+            let mut game_versions = Vec::new();
+            let mut loaders = Vec::new();
+            for index in &h.latest_files_indexes {
+                if !index.game_version.is_empty()
+                    && !game_versions.iter().any(|v| v == &index.game_version)
+                {
+                    game_versions.push(index.game_version.clone());
+                }
+                if let Some(name) = cf_loader_name(index.mod_loader)
+                    && !loaders.iter().any(|v| v == name)
+                {
+                    loaders.push(name.to_string());
+                }
+            }
+            let compatible = if mc_version.is_empty() {
+                true
+            } else if game_versions.is_empty() {
+                // 搜索结果没有 latestFilesIndexes 时无法判断，先按可用处理，
+                // 具体以版本弹窗的 is_compatible 结果为准。
+                true
+            } else {
+                let mc_ok = game_versions.iter().any(|v| v == mc_version);
+                let loader_ok = loader.is_empty()
+                    || !matches!(kind.as_str(), "mod" | "modpack")
+                    || loaders.is_empty()
+                    || loaders.iter().any(|v| v.eq_ignore_ascii_case(loader));
+                mc_ok && loader_ok
+            };
+            ContentEntry {
+                project_id: h.id.to_string(),
+                title: h.name,
+                author: h
+                    .authors
+                    .first()
+                    .map(|a| a.name.clone())
+                    .unwrap_or_default(),
+                downloads: h.download_count,
+                icon_url: h.logo.map(|l| l.url).unwrap_or_default(),
+                summary: h.summary,
+                kind: kind.clone(),
+                loader: loaders.join(", "),
+                game_versions,
+                loaders,
+                updated: h.date_modified,
+                compatible,
+            }
         })
         .collect())
+}
+
+/// CurseForge `latestFilesIndexes.modLoader` → 展示名。
+fn cf_loader_name(value: i64) -> Option<&'static str> {
+    match value {
+        1 => Some("Forge"),
+        3 => Some("LiteLoader"),
+        4 => Some("Fabric"),
+        5 => Some("Quilt"),
+        6 => Some("NeoForge"),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -885,7 +1115,7 @@ fn curseforge_fallback_url(file_id: i64, file_name: &str) -> Option<String> {
 }
 
 /// 某个版本声明的必需前置（只取 required，不含可选/内置）。
-async fn required_dependencies(
+async fn version_dependencies(
     client: &reqwest::Client,
     project_id: &str,
     version_id: &str,
@@ -907,13 +1137,22 @@ async fn required_dependencies(
             .data
             .dependencies
             .into_iter()
-            .filter(|d| d.relation_type == 3 && d.mod_id > 0)
-            .map(|d| ContentDependency {
-                project_id: d.mod_id.to_string(),
-                version_id: String::new(),
-                name: format!("CurseForge 项目 {}", d.mod_id),
-                icon_url: String::new(),
-                kind: "required".into(),
+            .filter(|d| d.mod_id > 0)
+            .map(|d| {
+                let kind = match d.relation_type {
+                    1 => "embedded",
+                    2 => "optional",
+                    3 => "required",
+                    5 => "incompatible",
+                    _ => "optional",
+                };
+                ContentDependency {
+                    project_id: d.mod_id.to_string(),
+                    version_id: String::new(),
+                    name: format!("CurseForge 项目 {}", d.mod_id),
+                    icon_url: String::new(),
+                    kind: kind.into(),
+                }
             })
             .collect())
     } else {
@@ -930,7 +1169,7 @@ async fn required_dependencies(
             .map_err(|e| format!("Modrinth 前置信息解析失败：{e}"))?;
         Ok(v.dependencies
             .into_iter()
-            .filter(|d| d.dependency_type == "required")
+            .filter(|d| !d.dependency_type.is_empty())
             .filter_map(|d| {
                 let project_id = d.project_id.unwrap_or_default();
                 if project_id.is_empty() {
@@ -941,11 +1180,25 @@ async fn required_dependencies(
                     version_id: d.version_id.unwrap_or_default(),
                     name: d.file_name.unwrap_or_default(),
                     icon_url: String::new(),
-                    kind: "required".into(),
+                    kind: d.dependency_type,
                 })
             })
             .collect())
     }
+}
+
+/// 某个版本声明的必需前置（只取 required，不含可选/内置）。
+async fn required_dependencies(
+    client: &reqwest::Client,
+    project_id: &str,
+    version_id: &str,
+    source: &str,
+) -> Result<Vec<ContentDependency>, String> {
+    Ok(version_dependencies(client, project_id, version_id, source)
+        .await?
+        .into_iter()
+        .filter(|d| d.kind == "required")
+        .collect())
 }
 
 /// 只声明了项目、没有锁定版本时，按实例的 MC 版本 + 加载器选最新兼容文件。
@@ -1118,6 +1371,9 @@ async fn auto_install_dependencies(
             .await
             {
                 Ok(()) => {
+                    record_content_meta(
+                        &run_dir, "mod", &file_name, &dep_pid, &dep_vid, source, &file.sha1,
+                    );
                     let label = if dep.name.is_empty() {
                         file_name.clone()
                     } else {
@@ -1369,6 +1625,8 @@ pub fn list_instance_content(
     kind: String,
 ) -> Result<Vec<InstanceContentItem>, String> {
     let dir = instance_content_dir(&instance_id, &kind)?;
+    let run_dir = dir.parent().map(Path::to_path_buf).unwrap_or_default();
+    let index = load_meta_index(&run_dir);
     let mut out = Vec::new();
     let Ok(entries) = fs::read_dir(&dir) else {
         return Ok(out);
@@ -1390,12 +1648,19 @@ pub fn list_instance_content(
         } else {
             entry.metadata().map(|m| m.len()).unwrap_or(0)
         };
+        let meta = index
+            .get(&meta_key(&kind, &name))
+            .cloned()
+            .unwrap_or_default();
         out.push(InstanceContentItem {
             name,
             kind: kind.clone(),
             enabled,
             size,
             is_dir,
+            project_id: meta.project_id,
+            version_id: meta.version_id,
+            source: meta.source,
         });
     }
     out.sort_by_key(|a| a.name.to_lowercase());
@@ -1470,10 +1735,12 @@ pub fn delete_instance_content(
         }
     }
     if target.is_dir() {
-        fs::remove_dir_all(&target).map_err(|e| format!("删除失败：{e}"))
+        fs::remove_dir_all(&target).map_err(|e| format!("删除失败：{e}"))?;
     } else {
-        fs::remove_file(&target).map_err(|e| format!("删除失败：{e}"))
+        fs::remove_file(&target).map_err(|e| format!("删除失败：{e}"))?;
     }
+    remove_content_meta(&instance_id, &kind, &safe);
+    Ok(())
 }
 
 /// 从本地文件导入内容到实例目录。
@@ -1574,12 +1841,15 @@ pub fn import_instance_content(
         })();
 
         match result {
-            Ok(dest) => out.push(ContentImportResult {
-                name: label,
-                path: dest,
-                ok: true,
-                message: "已导入".into(),
-            }),
+            Ok(dest) => {
+                remove_content_meta(&instance_id, &kind, &label);
+                out.push(ContentImportResult {
+                    name: label,
+                    path: dest,
+                    ok: true,
+                    message: "已导入".into(),
+                })
+            }
             Err(message) => out.push(ContentImportResult {
                 name: label,
                 path,
@@ -1657,6 +1927,282 @@ fn file_label(path: &str) -> String {
         .unwrap_or_else(|| path.to_string())
 }
 
+/// 检查实例内已安装内容的可用更新。
+#[tauri::command]
+pub async fn check_content_updates(instance_id: String) -> Result<Vec<ContentUpdateInfo>, String> {
+    let meta = crate::versions::load_instance(&instance_id)
+        .ok_or_else(|| format!("找不到实例：{instance_id}"))?;
+    let run_dir = meta.run_dir();
+    let index = load_meta_index(&run_dir);
+    let client = content_client()?;
+    let mut out = Vec::new();
+    for item in index.values().take(40) {
+        if !matches!(item.kind.as_str(), "mod" | "resourcepack" | "shader")
+            || item.project_id.is_empty()
+            || item.source.is_empty()
+        {
+            continue;
+        }
+        let Ok(dir) = content_dir(&item.kind, &run_dir) else {
+            continue;
+        };
+        if !dir.join(&item.file_name).exists()
+            && !dir.join(format!("{}.disabled", item.file_name)).exists()
+        {
+            continue;
+        }
+        let versions = if item.source.eq_ignore_ascii_case("curseforge")
+            || item.source.eq_ignore_ascii_case("cf")
+        {
+            fetch_cf_versions(
+                &client,
+                &item.project_id,
+                &item.kind,
+                &meta.local.mc_version,
+                &meta.local.loader,
+            )
+            .await
+        } else {
+            fetch_modrinth_versions(
+                &client,
+                &item.project_id,
+                &item.kind,
+                &meta.local.mc_version,
+                &meta.local.loader,
+            )
+            .await
+        };
+        let Ok(mut versions) = versions else {
+            continue;
+        };
+        let latest = versions
+            .drain(..)
+            .find(|v| v.compatible && v.version_id != item.version_id);
+        if let Some(latest) = latest {
+            out.push(ContentUpdateInfo {
+                name: item.file_name.clone(),
+                kind: item.kind.clone(),
+                project_id: item.project_id.clone(),
+                current_version_id: item.version_id.clone(),
+                latest_version_id: latest.version_id,
+                latest_name: latest.name,
+                source: item.source.clone(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// 更新一个已安装内容：先下载新版本，成功后再删除旧文件，失败不会破坏旧版本。
+#[tauri::command]
+pub async fn update_instance_content(
+    instance_id: String,
+    kind: String,
+    project_id: String,
+    version_id: String,
+    source: String,
+    old_name: String,
+    app: tauri::AppHandle,
+) -> Result<String, String> {
+    let meta = crate::versions::load_instance(&instance_id)
+        .ok_or_else(|| format!("找不到实例：{instance_id}"))?;
+    let old_name = safe_file_name(&old_name, "");
+    let old_dir = content_dir(&kind, &meta.run_dir()).ok();
+    let new_path = download_content_inner(
+        project_id,
+        version_id,
+        kind.clone(),
+        source,
+        instance_id.clone(),
+        Some(&app),
+    )
+    .await?;
+    if let Some(dir) = old_dir
+        && !old_name.is_empty()
+    {
+        for candidate in [
+            dir.join(&old_name),
+            dir.join(format!("{old_name}.disabled")),
+        ] {
+            if candidate.exists() && candidate.to_string_lossy() != new_path {
+                let _ = fs::remove_file(&candidate);
+            }
+        }
+    }
+    remove_content_meta(&instance_id, &kind, &old_name);
+    Ok(new_path)
+}
+
+/// 解析安装计划：主文件 + 递归必需前置 + 明显冲突，不落盘。
+#[tauri::command]
+pub async fn plan_content_install(
+    project_id: String,
+    version_id: String,
+    kind: String,
+    source: String,
+    instance_id: String,
+) -> Result<ContentInstallPlan, String> {
+    plan_content_install_inner(project_id, version_id, kind, source, instance_id).await
+}
+
+pub async fn plan_content_install_inner(
+    project_id: String,
+    version_id: String,
+    kind: String,
+    source: String,
+    instance_id: String,
+) -> Result<ContentInstallPlan, String> {
+    let meta = crate::versions::load_instance(&instance_id)
+        .ok_or_else(|| format!("找不到实例：{instance_id}"))?;
+    let client = content_client()?;
+    let file = resolve_content_file(&client, &project_id, &version_id, &source).await?;
+    validate_content_url(&file.url, &source)?;
+    if file.size > 512 * 1024 * 1024 {
+        return Err("文件超过 512MB，已停止安装".into());
+    }
+    let run_dir = meta.run_dir();
+    let dir = content_dir(&kind, &run_dir)?;
+    fs::create_dir_all(&dir).map_err(|e| format!("创建内容目录失败：{e}"))?;
+    let file_name = safe_file_name(
+        &file.file_name,
+        &format!(
+            "{}-{}.jar",
+            safe_file_name(&project_id, "content"),
+            version_id
+        ),
+    );
+    let dest = dir.join(&file_name);
+    let main_installed = crate::download::file_ok(&dest, &file.sha1, file.size);
+    let mut total_size = if main_installed { 0 } else { file.size };
+    let main = ContentPlanItem {
+        project_id: project_id.clone(),
+        version_id: version_id.clone(),
+        file_name: file_name.clone(),
+        size: file.size,
+        installed: main_installed,
+        role: "main".into(),
+    };
+
+    let mut dependencies = Vec::new();
+    let mut warnings = Vec::new();
+    let mut conflicts = Vec::new();
+    if dest.exists() && !main_installed {
+        warnings.push(format!(
+            "{} 已存在但校验不一致，安装会覆盖这个文件",
+            file_name
+        ));
+    }
+
+    if kind == "mod" {
+        let mc_version = meta.local.mc_version.clone();
+        let loader = meta.local.loader.clone();
+        let mut visited: HashSet<String> = HashSet::new();
+        visited.insert(project_id.clone());
+        let mut queue: VecDeque<(String, String, usize)> =
+            VecDeque::from([(project_id.clone(), version_id.clone(), 0)]);
+        while let Some((pid, vid, depth)) = queue.pop_front() {
+            if depth >= 4 {
+                continue;
+            }
+            let deps = match version_dependencies(&client, &pid, &vid, &source).await {
+                Ok(deps) => deps,
+                Err(e) => {
+                    warnings.push(format!("{pid}: {e}"));
+                    continue;
+                }
+            };
+            for dep in deps {
+                if dep.kind == "incompatible" {
+                    conflicts.push(format!(
+                        "{} 声明与 {} 不兼容",
+                        if pid == project_id {
+                            "该模组"
+                        } else {
+                            pid.as_str()
+                        },
+                        if dep.name.is_empty() {
+                            dep.project_id.as_str()
+                        } else {
+                            dep.name.as_str()
+                        }
+                    ));
+                    continue;
+                }
+                if dep.kind != "required" {
+                    continue;
+                }
+                let dep_pid = dep.project_id.trim().to_string();
+                if dep_pid.is_empty() || !visited.insert(dep_pid.clone()) {
+                    continue;
+                }
+                let dep_vid = if !dep.version_id.is_empty() {
+                    dep.version_id.clone()
+                } else {
+                    match resolve_dependency_version(
+                        &client,
+                        &dep_pid,
+                        &source,
+                        &mc_version,
+                        &loader,
+                    )
+                    .await
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            warnings.push(format!("{}: {e}", dep.name));
+                            continue;
+                        }
+                    }
+                };
+                let dep_file =
+                    match resolve_content_file(&client, &dep_pid, &dep_vid, &source).await {
+                        Ok(f) => f,
+                        Err(e) => {
+                            warnings.push(format!("{}: {e}", dep.name));
+                            continue;
+                        }
+                    };
+                if let Err(e) = validate_content_url(&dep_file.url, &source) {
+                    warnings.push(format!("{}: {e}", dep.name));
+                    continue;
+                }
+                if dep_file.size > 256 * 1024 * 1024 {
+                    warnings.push(format!("{}: 前置文件超过 256MB，已跳过", dep.name));
+                    continue;
+                }
+                let dep_name = safe_file_name(
+                    &dep_file.file_name,
+                    &format!("{}-{}.jar", safe_file_name(&dep_pid, "dependency"), dep_vid),
+                );
+                let dep_dest = dir.join(&dep_name);
+                let installed = crate::download::file_ok(&dep_dest, &dep_file.sha1, dep_file.size);
+                if !installed {
+                    total_size = total_size.saturating_add(dep_file.size);
+                }
+                dependencies.push(ContentPlanItem {
+                    project_id: dep_pid.clone(),
+                    version_id: dep_vid.clone(),
+                    file_name: dep_name,
+                    size: dep_file.size,
+                    installed,
+                    role: "required".into(),
+                });
+                queue.push_back((dep_pid, dep_vid, depth + 1));
+            }
+        }
+    }
+
+    Ok(ContentInstallPlan {
+        main,
+        dependencies,
+        warnings,
+        blocked: !conflicts.is_empty(),
+        conflicts,
+        total_size,
+        target_dir: dir.display().to_string(),
+    })
+}
+
 /// 下载指定内容并安装到当前实例的游戏目录。
 ///
 /// 返回实际落盘路径；世界压缩包会解压到 `saves`，其余文件保持原样。
@@ -1732,6 +2278,17 @@ pub async fn download_content_inner(
         &file_name,
     )
     .await?;
+    if matches!(kind.as_str(), "mod" | "resourcepack" | "shader") {
+        record_content_meta(
+            &run_dir,
+            &kind,
+            &file_name,
+            &project_id,
+            &version_id,
+            &source,
+            &file.sha1,
+        );
+    }
     emit_content_progress(
         app,
         &format!("{}下载完成", kind_label(&kind)),
@@ -2003,6 +2560,7 @@ pub fn list_installed(kind: String) -> Vec<ContentEntry> {
                 summary: String::new(),
                 kind: kind.clone(),
                 loader: String::new(),
+                ..Default::default()
             });
         }
     }
@@ -2045,7 +2603,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "需要联网访问 CurseForge 镜像"]
     async fn cf_search_parses() {
-        let entries = search_curseforge("mod".into(), "".into(), "")
+        let entries = search_curseforge("mod".into(), "".into(), "", "", "")
             .await
             .expect("CF 搜索应成功");
         assert!(!entries.is_empty(), "CF 应返回模组条目");
@@ -2512,6 +3070,34 @@ mod tests {
         assert!(Path::new(&path).is_file(), "文件应落盘：{path}");
         assert!(path.contains("/mods/"), "模组应写入实例的 mods：{path}");
         let _ = fs::remove_dir_all(crate::versions::instance_dir(&id));
+    }
+
+    #[test]
+    fn content_meta_index_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "mc-meta-{}-{}",
+            std::process::id(),
+            crate::versions::chrono_like_now_reexport()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let key = "mod:example.jar".to_string();
+        let meta = InstalledContentMeta {
+            file_name: "example.jar".into(),
+            project_id: "abc123".into(),
+            version_id: "ver456".into(),
+            source: "modrinth".into(),
+            kind: "mod".into(),
+            sha1: "deadbeef".into(),
+            installed_at: "2026-12-10T00:00:00Z".into(),
+        };
+        let mut index = HashMap::new();
+        index.insert(key.clone(), meta);
+        save_meta_index(&dir, &index);
+        let loaded = load_meta_index(&dir);
+        assert_eq!(loaded.get(&key).unwrap().project_id, "abc123");
+        assert_eq!(loaded.get(&key).unwrap().version_id, "ver456");
+        assert_eq!(loaded.get(&key).unwrap().source, "modrinth");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

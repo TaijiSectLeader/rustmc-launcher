@@ -119,6 +119,18 @@ pub struct ContentEntry {
     /// mod / shader / resourcepack / world / modpack。
     pub kind: String,
     pub loader: String,
+    /// 搜索结果声明的游戏版本，用于卡片直接展示。
+    #[serde(default)]
+    pub game_versions: Vec<String>,
+    /// 搜索结果声明的加载器；CurseForge 缺失时为空。
+    #[serde(default)]
+    pub loaders: Vec<String>,
+    /// 最近更新时间；不同平台格式不同，前端只做展示。
+    #[serde(default)]
+    pub updated: String,
+    /// 是否与当前搜索条件（实例 MC 版本 + 加载器）匹配。
+    #[serde(default)]
+    pub compatible: bool,
 }
 
 /// 模组 / 整合包版本声明的依赖项。

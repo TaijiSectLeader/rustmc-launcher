@@ -16,13 +16,19 @@ const state = {
   dlCategory: 'game',
   dlSource: 'modrinth',
   dlMcVersion: '',
+  dlLoader: '',
+  dlSort: 'relevance',
   dlVersionTouched: false,
   dlVersionInstance: null,
+  dlLoaderInstance: null,
   entries: [],
   loading: false,
   loader: { mcVersion: '', versions: [], selected: '' },
   activeTask: null,
   taskChannels: {},
+  downloadQueue: [],
+  queueBusy: false,
+  taskJobs: {},
   // 依赖供给事件应归到哪个任务：game/loader/modpack/launch。
   provisionChannel: '',
   dockOpen: true,
@@ -341,6 +347,74 @@ function finishTask(channel, progress, detail, status = 'done', notify = '') {
   if (notify) toast(notify, 5000);
 }
 
+/* ---------------- 下载队列 ----------------
+ * 前端串行队列：Tauri 端同一时间只跑一个内容/整合包任务，但用户可以把多个
+ * 安装请求排进来。已开始的任务不能安全中断下载内核，取消只对“排队中”生效。
+ */
+function enqueueTask(name, channel, detail, runner) {
+  const id = addTask(name, channel);
+  updateTask(id, 0, detail || '排队中', 'queued');
+  state.taskJobs[id] = { name, channel, detail: detail || '排队中', runner };
+  state.downloadQueue.push({ id, channel, detail: detail || '排队中' });
+  renderTasks();
+  renderTaskDock();
+  pumpDownloadQueue();
+  return id;
+}
+
+async function pumpDownloadQueue() {
+  if (state.queueBusy || !state.downloadQueue.length) return;
+  const job = state.downloadQueue.shift();
+  if (!job) return;
+  const task = state.tasks.find((t) => t.id === job.id);
+  if (!task || task.status === 'failed') return;
+  state.queueBusy = true;
+  state.taskChannels[job.channel] = job.id;
+  state.activeTask = job.id;
+  updateTask(job.id, 1, job.detail, 'running');
+  try {
+    const saved = state.taskJobs[job.id];
+    if (!saved || typeof saved.runner !== 'function') throw new Error('任务已失效');
+    await saved.runner(job.id);
+  } catch (err) {
+    const msg = typeof err === 'string' ? err : (err && err.message) || '任务失败';
+    const current = state.tasks.find((t) => t.id === job.id);
+    if (current && current.status === 'running') updateTask(job.id, 0, msg, 'failed');
+  } finally {
+    if (state.taskChannels[job.channel] === job.id) delete state.taskChannels[job.channel];
+    if (state.activeTask === job.id) state.activeTask = null;
+    state.queueBusy = false;
+    pumpDownloadQueue();
+  }
+}
+
+function cancelQueuedTask(taskId) {
+  const index = state.downloadQueue.findIndex((j) => j.id === taskId);
+  if (index < 0) {
+    toast('这个任务已经开始，无法中断当前下载');
+    return;
+  }
+  state.downloadQueue.splice(index, 1);
+  updateTask(taskId, 0, '已取消', 'failed');
+  delete state.taskJobs[taskId];
+  toast('已取消排队任务');
+}
+
+function retryTask(taskId) {
+  const saved = state.taskJobs[taskId];
+  const task = state.tasks.find((t) => t.id === taskId);
+  if (!saved || !task) return;
+  task.status = 'queued';
+  task.progress = 0;
+  task.detail = saved.detail || '排队中';
+  task.finishedAt = 0;
+  state.downloadQueue.push({ id: taskId, channel: saved.channel, detail: task.detail });
+  renderTasks();
+  renderTaskDock();
+  pumpDownloadQueue();
+  toast('已重新加入队列');
+}
+
 function updateChannelTask(channel, pct, detail, status = 'running') {
   const id = state.taskChannels[channel];
   if (!id) return;
@@ -351,6 +425,7 @@ function updateChannelTask(channel, pct, detail, status = 'running') {
 function taskStatusText(t) {
   if (t.status === 'done') return '已完成';
   if (t.status === 'failed') return '失败';
+  if (t.status === 'queued') return '排队中';
   return `${t.progress}%`;
 }
 
@@ -770,6 +845,8 @@ async function openContentManager(instanceId, initialKind = 'mod') {
   const importExts = () => kind === 'mod' ? ['jar'] : (kind === 'resourcepack' || kind === 'shader') ? ['zip'] : [];
   const importable = () => importExts().length > 0;
   const selected = new Set();
+  // 已检查到的更新：key = kind:name，切换分类后仍保留。
+  const updates = new Map();
 
   const mask = document.createElement('div');
   mask.id = 'modal-mask';
@@ -787,6 +864,7 @@ async function openContentManager(instanceId, initialKind = 'mod') {
         </div>
         <div class="content-tools">
           <button class="btn secondary btn-sm" id="content-import">导入文件</button>
+          <button class="btn secondary btn-sm" id="content-check-updates">检查更新</button>
           <span class="dim" id="content-drop-tip">可拖拽 .jar 到这里；多选后支持批量操作</span>
           <span class="spacer"></span>
           <button class="btn secondary btn-sm" id="content-select-all">全选</button>
@@ -807,6 +885,7 @@ async function openContentManager(instanceId, initialKind = 'mod') {
   const list = mask.querySelector('#content-list');
   const summary = mask.querySelector('#content-summary');
   const importBtn = mask.querySelector('#content-import');
+  const checkUpdatesBtn = mask.querySelector('#content-check-updates');
   const dropTip = mask.querySelector('#content-drop-tip');
   const selectAllBtn = mask.querySelector('#content-select-all');
   const batchEnable = mask.querySelector('#content-batch-enable');
@@ -831,6 +910,7 @@ async function openContentManager(instanceId, initialKind = 'mod') {
     batchDisable.classList.toggle('hidden', !showModBatch);
     batchDelete.classList.toggle('hidden', isLog());
     importBtn.classList.toggle('hidden', !importable());
+    checkUpdatesBtn.classList.toggle('hidden', isLog());
     dropTip.classList.toggle('hidden', !importable());
     dropTip.textContent = kind === 'mod'
       ? '可拖拽 .jar 到这里；多选后支持批量启用/禁用/删除'
@@ -978,14 +1058,16 @@ async function openContentManager(instanceId, initialKind = 'mod') {
       summary.textContent = `${contentKindLabel(kind)}共 ${items.length} 个${kind === 'mod' ? `，已启用 ${enabledCount} 个` : ''}；禁用 / 删除会直接修改实例目录。`;
       list.innerHTML = items.map((it) => {
         const size = it.is_dir ? '文件夹' : `${(it.size / 1024 / 1024).toFixed(2)} MB`;
+        const update = updates.get(`${kind}:${it.name}`);
         return `
           <div class="mgr-row content-row">
             <input type="checkbox" class="content-check" data-check="${esc(it.name)}" aria-label="选择 ${esc(it.name)}" />
             <div class="mgr-info" style="min-width:0;">
-              <div class="instance-name" style="font-size:13px;">${esc(it.name)}${it.enabled ? '' : '<span class="badge-ext">已禁用</span>'}</div>
-              <div class="muted">${size}</div>
+              <div class="instance-name" style="font-size:13px;">${esc(it.name)}${it.enabled ? '' : '<span class="badge-ext">已禁用</span>'}${update ? '<span class="badge-ext">可更新</span>' : ''}</div>
+              <div class="muted">${size}${it.source ? ` · ${esc(it.source)}` : ''}</div>
             </div>
             <div class="mgr-actions">
+              ${update ? `<button class="btn btn-sm" data-update="${esc(it.name)}">更新</button>` : ''}
               ${kind === 'mod' ? `<button class="btn secondary btn-sm" data-toggle="${esc(it.name)}" data-to="${it.enabled ? '0' : '1'}">${it.enabled ? '禁用' : '启用'}</button>` : ''}
               <button class="btn secondary btn-sm" data-del="${esc(it.name)}">删除</button>
             </div>
@@ -1012,6 +1094,34 @@ async function openContentManager(instanceId, initialKind = 'mod') {
             btn.disabled = false;
             toast(typeof err === 'string' ? err : (err && err.message) || '操作失败', 6000);
           }
+        };
+      });
+      list.querySelectorAll('[data-update]').forEach((btn) => {
+        btn.onclick = () => {
+          const name = btn.dataset.update;
+          const info = updates.get(`${kind}:${name}`);
+          if (!info) return;
+          enqueueTask(`更新${contentKindLabel(kind)} ${name}`, 'content', '正在下载新版本…', async (taskId) => {
+            try {
+              await call('update_instance_content', {
+                instanceId,
+                kind,
+                projectId: info.projectId,
+                versionId: info.latestVersionId,
+                source: info.source,
+                oldName: name,
+              });
+              updates.delete(`${kind}:${name}`);
+              updateTask(taskId, 100, `已更新到 ${info.latestName || info.latestVersionId}`, 'done');
+              toast(`已更新：${name}`, 5000);
+              if (document.getElementById('content-list')) await load();
+            } catch (err) {
+              const msg = typeof err === 'string' ? err : (err && err.message) || '更新失败';
+              updateTask(taskId, 0, msg, 'failed');
+              toast(msg, 8000);
+              throw err;
+            }
+          });
         };
       });
       list.querySelectorAll('[data-del]').forEach((btn) => {
@@ -1085,13 +1195,31 @@ async function openContentManager(instanceId, initialKind = 'mod') {
   batchDisable.onclick = () => batchAction('enable', false);
   batchDelete.onclick = () => batchAction('delete', false);
   importBtn.onclick = pickContentFiles;
+  checkUpdatesBtn.onclick = async () => {
+    if (isLog()) return;
+    checkUpdatesBtn.disabled = true;
+    checkUpdatesBtn.textContent = '检查中…';
+    try {
+      const found = await call('check_content_updates', { instanceId });
+      updates.clear();
+      for (const item of found || []) updates.set(`${item.kind}:${item.name}`, item);
+      if (updates.size) toast(`发现 ${updates.size} 个可更新内容`, 5000);
+      else toast('当前内容都是最新版本', 5000);
+      await load();
+    } catch (err) {
+      toast(typeof err === 'string' ? err : (err && err.message) || '检查更新失败', 7000);
+    } finally {
+      checkUpdatesBtn.disabled = false;
+      checkUpdatesBtn.textContent = '检查更新';
+    }
+  };
 
   // 拖拽只作用于当前内容页；全局拖拽事件由 init 里的监听器分发到这里。
   mask.__dropHandler = async (paths) => {
     const all = (paths || []).filter(Boolean);
     if (all.some((p) => /\.mrpack$/i.test(p))) {
       closeModal();
-      await installLocalModpackPath(all.find((p) => /\.mrpack$/i.test(p)));
+      await previewLocalModpack(all.find((p) => /\.mrpack$/i.test(p)));
       return;
     }
     if (importable()) {
@@ -2477,6 +2605,16 @@ function renderDownload(view) {
             <option value="modrinth" ${state.dlSource === 'modrinth' ? 'selected' : ''}>Modrinth</option>
             <option value="curseforge" ${state.dlSource === 'curseforge' ? 'selected' : ''}>CurseForge</option>
           </select>
+          <select id="dl-loader" title="加载器（默认跟随当前实例）">
+            <option value="">全部加载器</option>
+            ${['Fabric', 'Forge', 'NeoForge', 'Quilt', 'LiteLoader', 'OptiFine'].map((l) => `<option value="${l}" ${state.dlLoader === l ? 'selected' : ''}>${l}</option>`).join('')}
+          </select>
+          <select id="dl-sort" title="排序">
+            <option value="relevance" ${state.dlSort === 'relevance' ? 'selected' : ''}>相关度</option>
+            <option value="downloads" ${state.dlSort === 'downloads' ? 'selected' : ''}>下载量</option>
+            <option value="newest" ${state.dlSort === 'newest' ? 'selected' : ''}>最新发布</option>
+            <option value="updated" ${state.dlSort === 'updated' ? 'selected' : ''}>最近更新</option>
+          </select>
           <select id="dl-type">
             <option value="">全部类型</option>
             <option value="release">正式版</option>
@@ -2503,6 +2641,27 @@ function renderDownload(view) {
     loadDownloadEntries();
   };
   $('#dl-search-btn').onclick = loadDownloadEntries;
+  $('#dl-search').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') loadDownloadEntries();
+  });
+  const loaderSel = $('#dl-loader');
+  const sortSel = $('#dl-sort');
+  // 加载器只对模组 / 整合包有意义；资源包、光影、世界不需要选加载器。
+  const showLoader = state.dlCategory === 'mod' || state.dlCategory === 'modpack';
+  if (loaderSel) loaderSel.style.display = showLoader ? '' : 'none';
+  if (sortSel) sortSel.style.display = state.dlCategory === 'game' ? 'none' : '';
+  if (loaderSel) {
+    loaderSel.onchange = () => {
+      state.dlLoader = loaderSel.value;
+      loadDownloadEntries();
+    };
+  }
+  if (sortSel) {
+    sortSel.onchange = () => {
+      state.dlSort = sortSel.value;
+      loadDownloadEntries();
+    };
+  }
   // 游戏分类不涉及内容来源；正式版 / 快照下拉只对游戏版本有意义。
   const sourceSel = $('#dl-source');
   if (state.dlCategory === 'game') sourceSel.style.display = 'none';
@@ -2527,8 +2686,11 @@ function renderDownload(view) {
       state.dlVersionInstance = state.selectedInstance || '';
       state.dlVersionTouched = false;
       state.dlMcVersion = (current && current.mc_version) || '';
+      state.dlLoader = (current && current.loader && current.loader !== 'Vanilla') ? current.loader : '';
+      state.dlLoaderInstance = state.selectedInstance || '';
     }
     versionFilter.value = state.dlMcVersion;
+    if (loaderSel) loaderSel.value = state.dlLoader || '';
     versionFilter.oninput = () => {
       state.dlVersionTouched = true;
       state.dlMcVersion = versionFilter.value.trim();
@@ -2542,6 +2704,28 @@ function renderDownload(view) {
   };
   searchInput.placeholder = labels[state.dlCategory] || '搜索…';
   loadDownloadEntries();
+}
+
+/* 常见中文叫法映射到英文搜索词。平台 API 对中文命中很差，
+   这里只处理几个高频别名，不做完整翻译词典。 */
+const CONTENT_QUERY_ALIASES = [
+  [/小地图/g, 'minimap'],
+  [/背包/g, 'inventory'],
+  [/机械动力/g, 'create'],
+  [/钠离子|钠/g, 'sodium'],
+  [/锂/g, 'lithium'],
+  [/苹果皮/g, 'apple skin'],
+  [/优化/g, 'optimization'],
+  [/光影/g, 'shader'],
+  [/模组菜单/g, 'mod menu'],
+];
+
+function localizeContentQuery(query) {
+  let out = String(query || '').trim();
+  for (const [pattern, replacement] of CONTENT_QUERY_ALIASES) {
+    out = out.replace(pattern, replacement);
+  }
+  return out.trim();
 }
 
 async function loadDownloadEntries() {
@@ -2563,14 +2747,15 @@ async function loadDownloadEntries() {
       state.loading = false;
       return;
     } else {
-      const kw = $('#dl-search').value.trim();
+      const kw = localizeContentQuery($('#dl-search').value);
       const mcVersion = (state.dlMcVersion || '').trim();
       state.entries = await call('search_content', {
         kind: state.dlCategory,
         query: kw,
-        loader: '',
+        loader: state.dlLoader || '',
         source: state.dlSource,
         mcVersion,
+        sort: state.dlSort || 'relevance',
       });
     }
     renderEntryList(list);
@@ -2581,6 +2766,14 @@ async function loadDownloadEntries() {
   state.loading = false;
 }
 
+function formatDownloadCount(value) {
+  const n = Number(value || 0);
+  if (!n) return '';
+  if (n >= 100000000) return `${(n / 100000000).toFixed(1)} 亿`;
+  if (n >= 10000) return `${(n / 10000).toFixed(1)} 万`;
+  return String(n);
+}
+
 function renderEntryList(list) {
   if (!state.entries.length) {
     list.innerHTML = `<div class="muted">没有匹配的条目。</div>`;
@@ -2588,17 +2781,13 @@ function renderEntryList(list) {
   }
   const contentKind = ['mod', 'modpack', 'shader', 'resourcepack', 'world'].includes(state.dlCategory);
   list.innerHTML = state.entries.map((e) => {
-    const title = esc(e.id || e.title);
-    const sub = esc(e.mc_version || e.entry_sub || e.author || e.release_time || '');
-    const tag = esc(e.version_type || e.kind || '');
-    // 原版版本没有图标，内容条目才有；图标加载失败时回落到方块占位。
+    const isGame = state.dlCategory === 'game';
+    const title = esc(isGame ? (e.id || e.title) : (e.title || e.project_id));
     const icon = e.icon_url
       ? `<img class="entry-icon" data-icon="${esc(e.icon_url)}" alt="" loading="lazy" />`
       : '<div class="cube"></div>';
     let action = '';
-    if (state.dlCategory === 'game') {
-      // 一个原版可以装多个加载器实例（Fabric / Forge / ...），
-      // 所以已安装时仍保留“新建安装”入口，和 HMCL 的安装向导一致。
+    if (isGame) {
       const installed = state.localVersions.some((v) => v.id === e.id || v.mc_version === e.id);
       action = `<div style="display:flex;align-items:center;gap:8px;">
         ${installed ? '<span class="entry-tag installed">已安装</span>' : ''}
@@ -2607,14 +2796,42 @@ function renderEntryList(list) {
     } else if (contentKind && e.project_id) {
       action = `<button class="btn secondary" style="width:auto;" data-content="${esc(e.project_id)}">下载</button>`;
     }
+    if (isGame) {
+      const sub = esc(e.mc_version || e.entry_sub || e.release_time || '');
+      const tag = esc(e.version_type || '');
+      return `
+        <div class="entry">
+          ${icon}
+          <div class="entry-main">
+            <div class="entry-title">${title}</div>
+            <div class="entry-sub">${sub}</div>
+          </div>
+          ${tag ? `<span class="entry-tag">${tag}</span>` : ''}
+          ${action}
+        </div>`;
+    }
+
+    const summary = esc((e.summary || '').slice(0, 150));
+    const downloads = formatDownloadCount(e.downloads);
+    const author = esc(e.author || '');
+    const meta = [downloads ? `下载 ${downloads}` : '', author ? `作者 ${author}` : '', e.updated ? `更新 ${String(e.updated).slice(0, 10)}` : '']
+      .filter(Boolean)
+      .join(' · ');
+    const versions = (e.game_versions || []).slice(0, 4).join(' / ');
+    const loaders = (e.loaders || []).slice(0, 4).join(' / ');
+    const support = [versions ? `MC ${versions}` : '', loaders || ''].filter(Boolean).join(' · ');
+    const compatBadge = (e.compatible === false && (state.dlMcVersion || state.dlLoader))
+      ? '<span class="entry-tag warn">可能不兼容</span>'
+      : '';
     return `
-      <div class="entry">
+      <div class="entry entry-rich">
         ${icon}
         <div class="entry-main">
-          <div class="entry-title">${title}</div>
-          <div class="entry-sub">${sub}</div>
+          <div class="entry-title">${title}${compatBadge}</div>
+          ${summary ? `<div class="entry-sub entry-desc">${summary}</div>` : ''}
+          <div class="entry-sub">${meta || (e.kind ? esc(e.kind) : '')}</div>
+          ${support ? `<div class="entry-support">${esc(support)}</div>` : ''}
         </div>
-        ${tag ? `<span class="entry-tag">${tag}</span>` : ''}
         ${action}
       </div>`;
   }).join('');
@@ -2771,107 +2988,167 @@ async function openContentVersions(entry, trigger) {
   });
 
   mask.querySelectorAll('[data-dl-local]').forEach((btn) => {
-    btn.onclick = async () => {
-      if (state.taskChannels.content) {
-        toast('已有内容正在下载，请等它完成');
-        return;
-      }
-      if (isModpack && state.taskChannels.modpack) {
-        toast('已有整合包正在安装，请等它完成');
-        return;
-      }
+    btn.onclick = () => {
       const versionId = btn.dataset.dlLocal;
       const kindText = contentKindLabel(kind);
       btn.disabled = true;
-      btn.textContent = '下载中…';
-      const taskId = startTask(`下载${kindText}到本地 ${entry.title || entry.project_id}`, 'content', '正在解析下载地址…');
+      btn.textContent = '已加入队列';
+      const taskId = enqueueTask(
+        `下载${kindText}到本地 ${entry.title || entry.project_id}`,
+        'content',
+        '正在解析下载地址…',
+        async (id) => {
+          try {
+            const path = await call('download_content_export', {
+              projectId: entry.project_id,
+              versionId,
+              kind,
+              source,
+            });
+            const name = String(path).split(/[\\/]/).pop();
+            updateTask(id, 100, `已保存到本地：${path}`, 'done');
+            toast(`${kindText}已保存到本地：${name}`, 6000);
+          } catch (err) {
+            const msg = typeof err === 'string' ? err : (err && err.message) || '下载失败';
+            updateTask(id, 0, msg, 'failed');
+            toast(msg, 8000);
+            throw err;
+          }
+        },
+      );
       close();
-      try {
-        const path = await call('download_content_export', {
-          projectId: entry.project_id,
-          versionId,
-          kind,
-          source,
-        });
-        const name = String(path).split(/[\\/]/).pop();
-        updateTask(taskId, 100, `已保存到本地：${path}`, 'done');
-        delete state.taskChannels.content;
-        if (state.activeTask === taskId) state.activeTask = null;
-        toast(`${kindText}已保存到本地：${name}`, 6000);
-      } catch (err) {
-        const msg = typeof err === 'string' ? err : (err && err.message) || '下载失败';
-        updateTask(taskId, 0, msg, 'failed');
-        delete state.taskChannels.content;
-        if (state.activeTask === taskId) state.activeTask = null;
-        toast(msg, 8000);
-      }
+      toast(`已加入下载队列：${kindText}`, 3500);
+      return taskId;
     };
   });
 
   mask.querySelectorAll('[data-dl-version]').forEach((btn) => {
     btn.onclick = async () => {
       const versionId = btn.dataset.dlVersion;
-      if (isModpack && state.taskChannels.modpack) {
-        toast('已有整合包正在安装，请等它完成');
-        return;
-      }
-      if (!isModpack && state.taskChannels.content) {
-        toast('已有内容正在下载，请等它完成');
-        return;
-      }
       btn.disabled = true;
-      btn.textContent = isModpack ? '安装中…' : '下载中…';
       if (isModpack) {
-        const taskId = startTask(`安装整合包 ${entry.title || entry.project_id}`, 'modpack', '正在下载并解析整合包…');
-        state.provisionChannel = 'modpack';
+        btn.textContent = '已加入队列';
+        enqueueTask(
+          `安装整合包 ${entry.title || entry.project_id}`,
+          'modpack',
+          '正在下载并解析整合包…',
+          async (id) => {
+            state.provisionChannel = 'modpack';
+            try {
+              const local = await call('install_modpack', {
+                projectId: entry.project_id,
+                versionId,
+                source,
+              });
+              state.localVersions = await call('list_local_versions');
+              state.selectedInstance = local.id;
+              updateTask(id, 100, '整合包安装完成，已加入启动页实例列表', 'done');
+              state.provisionChannel = '';
+              toast(`整合包已安装：${local.name}（可到启动页选择）`, 5000);
+              render();
+            } catch (err) {
+              const msg = typeof err === 'string' ? err : (err && err.message) || '安装失败';
+              updateTask(id, 0, msg, 'failed');
+              state.provisionChannel = '';
+              toast(msg, 8000);
+              throw err;
+            }
+          },
+        );
         close();
-        try {
-          const local = await call('install_modpack', {
-            projectId: entry.project_id,
-            versionId,
-            source,
-          });
-          state.localVersions = await call('list_local_versions');
-          state.selectedInstance = local.id;
-          updateTask(taskId, 100, '整合包安装完成，已加入启动页实例列表', 'done');
-          delete state.taskChannels.modpack;
-          state.provisionChannel = '';
-          if (state.activeTask === taskId) state.activeTask = null;
-          toast(`整合包已安装：${local.name}（可到启动页选择）`, 5000);
-        } catch (err) {
-          const msg = typeof err === 'string' ? err : (err && err.message) || '安装失败';
-          updateTask(taskId, 0, msg, 'failed');
-          delete state.taskChannels.modpack;
-          state.provisionChannel = '';
-          if (state.activeTask === taskId) state.activeTask = null;
-          toast(msg, 8000);
-        }
+        toast('已加入下载队列，可在右下角任务栏查看', 3500);
         return;
       }
+
+      btn.textContent = '解析前置…';
+      const version = versions.find((v) => v.version_id === versionId) || { version_id: versionId };
       const kindText = contentKindLabel(kind);
-      const taskId = startTask(`下载${kindText} ${entry.title || entry.project_id}`, 'content', `正在解析 ${kindText} 文件…`);
       close();
       try {
-        const path = await call('download_content', {
-          projectId: entry.project_id,
-          versionId,
-          kind,
-          source,
-          instanceId: inst.id,
+        await openContentInstallPlan(entry, version, kind, source, inst, () => {
+          enqueueTask(
+            `下载${kindText} ${entry.title || entry.project_id}`,
+            'content',
+            `正在解析 ${kindText} 文件…`,
+            async (id) => {
+              try {
+                const path = await call('download_content', {
+                  projectId: entry.project_id,
+                  versionId,
+                  kind,
+                  source,
+                  instanceId: inst.id,
+                });
+                const name = String(path).split(/[\\/]/).pop();
+                updateTask(id, 100, `已安装到实例：${name}`, 'done');
+                toast(`${kindText}下载完成：${name}`, 5000);
+              } catch (err) {
+                const msg = typeof err === 'string' ? err : (err && err.message) || '下载失败';
+                updateTask(id, 0, msg, 'failed');
+                toast(msg, 8000);
+                throw err;
+              }
+            },
+          );
         });
-        const name = String(path).split(/[\\/]/).pop();
-        updateTask(taskId, 100, `已安装到实例：${name}`, 'done');
-        delete state.taskChannels.content;
-        if (state.activeTask === taskId) state.activeTask = null;
-        toast(`${kindText}下载完成：${name}`, 5000);
       } catch (err) {
-        const msg = typeof err === 'string' ? err : (err && err.message) || '下载失败';
-        updateTask(taskId, 0, msg, 'failed');
-        delete state.taskChannels.content;
-        toast(msg, 8000);
+        const msg = typeof err === 'string' ? err : (err && err.message) || '解析安装计划失败';
+        toast(msg, 9000);
       }
     };
   });
+}
+
+async function openContentInstallPlan(entry, version, kind, source, inst, onConfirm) {
+  const plan = await call('plan_content_install', {
+    projectId: entry.project_id,
+    versionId: version.version_id,
+    kind,
+    source,
+    instanceId: inst.id,
+  });
+  const items = [plan.main, ...(plan.dependencies || [])].filter(Boolean);
+  const rows = items.map((it) => {
+    const role = it.role === 'main' ? '主文件' : '前置';
+    const stateText = it.installed ? '<span class="badge-ext">已存在，跳过</span>' : '';
+    return `
+      <div class="mgr-row" style="align-items:flex-start;">
+        <div class="mgr-info" style="min-width:0;">
+          <div class="instance-name" style="font-size:13px;">${role} · ${esc(it.fileName)}</div>
+          <div class="muted">${it.size ? formatBytes(it.size) : '大小未知'} · ${esc(it.projectId)}</div>
+        </div>
+        <div class="mgr-actions">${stateText}</div>
+      </div>`;
+  }).join('');
+  const warningHtml = (plan.warnings || []).map((w) => `<div class="dim" style="color:#f0a35e;">前置提示：${esc(w)}</div>`).join('');
+  const conflictHtml = (plan.conflicts || []).map((c) => `<div class="dim" style="color:#ff8d8d;">冲突：${esc(c)}</div>`).join('');
+  const mask = document.createElement('div');
+  mask.id = 'modal-mask';
+  mask.className = 'modal-mask';
+  mask.innerHTML = `
+    <div class="modal-card" style="width:min(720px,94vw);max-height:86vh;overflow:auto;">
+      <div class="modal-title">确认安装 · ${esc(entry.title || entry.project_id)}</div>
+      <div class="modal-body">
+        <div class="dim" style="margin-bottom:8px;">目标实例：<b>${esc(inst.name)}</b> · 来源：${source === 'curseforge' ? 'CurseForge' : 'Modrinth'}</div>
+        <div class="dim" style="margin-bottom:8px;">安装目录：<span class="path-line">${esc(plan.targetDir || '')}</span></div>
+        <div class="dim" style="margin-bottom:8px;">将下载 ${items.filter((it) => !it.installed).length} 个文件，合计约 ${formatBytes(plan.totalSize || 0)}；已存在的文件会跳过。</div>
+        ${conflictHtml}
+        ${warningHtml}
+        <div class="mgr-list" style="margin-top:10px;">${rows}</div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn secondary" id="plan-cancel">取消</button>
+        <button class="btn" id="plan-confirm" ${plan.blocked ? 'disabled' : ''}>${plan.blocked ? '存在冲突，无法安装' : '确认安装'}</button>
+      </div>
+    </div>`;
+  document.body.appendChild(mask);
+  mask.querySelector('#plan-cancel').onclick = closeModal;
+  mask.addEventListener('click', (e) => { if (e.target === mask) closeModal(); });
+  mask.querySelector('#plan-confirm').onclick = () => {
+    if (plan.blocked) return;
+    closeModal();
+    onConfirm();
+  };
 }
 
 async function downloadVersion(versionId, trigger = null) {
@@ -2915,13 +3192,17 @@ function safeExportName(raw) {
     .slice(0, 100) || '整合包';
 }
 
-async function pickModpackSavePath(defaultName) {
+async function pickModpackSavePath(defaultName, format = 'mrpack') {
+  const isCf = format === 'curseforge';
   try {
     const selected = await invoke('plugin:dialog|save', {
       options: {
         title: '导出整合包',
         defaultPath: defaultName,
-        filters: [{ name: 'Modrinth 整合包', extensions: ['mrpack'] }],
+        filters: [{
+          name: isCf ? 'CurseForge 整合包' : 'Modrinth 整合包',
+          extensions: [isCf ? 'zip' : 'mrpack'],
+        }],
       },
     });
     if (typeof selected === 'string') return selected;
@@ -2946,16 +3227,23 @@ function openExportModpackDialog(instanceId) {
       <div class="modal-body">
         <div class="field">
           <label>导出格式</label>
-          <div class="diag-summary">Modrinth .mrpack</div>
-          <div class="dim">会被 HMCL、Prism、Modrinth App 等支持 .mrpack 的启动器识别。加载器版本会写进清单，导入时自动安装对应的 Minecraft、${esc(v.loader)}。</div>
+          <select id="export-format">
+            <option value="mrpack">Modrinth .mrpack（推荐）</option>
+            <option value="curseforge">CurseForge .zip</option>
+          </select>
+          <div class="dim" id="export-format-tip">会被 HMCL、Prism、Modrinth App 等支持 .mrpack 的启动器识别。加载器版本会写进清单，导入时自动安装对应的 Minecraft、${esc(v.loader)}。</div>
         </div>
         <div class="field">
           <label>包含内容</label>
-          <div class="dim">默认打包 mods、config、资源包、光影、脚本与 options.txt；不包含日志、崩溃报告和截图。</div>
-          <label class="check-row" style="margin-top:8px;">
-            <input type="checkbox" id="export-saves" />
-            <span>同时包含存档 saves（可能很大）</span>
-          </label>
+          <div class="export-cats">
+            <label class="check-row"><input type="checkbox" data-export-cat="mods" checked /><span>模组 mods</span></label>
+            <label class="check-row"><input type="checkbox" data-export-cat="config" checked /><span>配置 config / 脚本</span></label>
+            <label class="check-row"><input type="checkbox" data-export-cat="resourcepacks" checked /><span>资源包</span></label>
+            <label class="check-row"><input type="checkbox" data-export-cat="shaderpacks" checked /><span>光影</span></label>
+            <label class="check-row"><input type="checkbox" data-export-cat="options" checked /><span>options.txt / servers.dat</span></label>
+            <label class="check-row"><input type="checkbox" data-export-cat="saves" /><span>存档 saves（可能很大）</span></label>
+          </div>
+          <div class="dim">日志、崩溃报告和截图不会被导出。</div>
         </div>
       </div>
       <div class="modal-actions">
@@ -2966,11 +3254,23 @@ function openExportModpackDialog(instanceId) {
   mask.addEventListener('click', (e) => { if (e.target === mask) closeModal(); });
   document.body.appendChild(mask);
   document.getElementById('export-cancel').onclick = closeModal;
+  const formatSelect = document.getElementById('export-format');
+  formatSelect.onchange = () => {
+    const cf = formatSelect.value === 'curseforge';
+    document.getElementById('export-format-tip').textContent = cf
+      ? '标准 CurseForge 整合包：manifest.json + overrides/，可被 CurseForge App、Prism、HMCL 等识别。'
+      : `会被 HMCL、Prism、Modrinth App 等支持 .mrpack 的启动器识别。加载器版本会写进清单，导入时自动安装对应的 Minecraft、${v.loader}。`;
+  };
   document.getElementById('export-go').onclick = async () => {
-    const includeSaves = document.getElementById('export-saves').checked;
+    const format = formatSelect.value;
+    const categories = [...document.querySelectorAll('[data-export-cat]:checked')]
+      .map((el) => el.dataset.exportCat);
+    if (!categories.length) { toast('至少选择一类要导出的内容'); return; }
+    const includeSaves = categories.includes('saves');
+    const ext = format === 'curseforge' ? 'zip' : 'mrpack';
     const suffix = `${v.mc_version || 'mc'}-${v.loader || 'vanilla'}${v.loader_version ? '-' + v.loader_version : ''}`;
-    const defaultName = `${safeExportName(v.name)}-${suffix}.mrpack`;
-    const dest = await pickModpackSavePath(defaultName);
+    const defaultName = `${safeExportName(v.name)}-${suffix}.${ext}`;
+    const dest = await pickModpackSavePath(defaultName, format);
     if (!dest) return;
     closeModal();
     if (state.taskChannels['modpack-export']) {
@@ -2979,7 +3279,9 @@ function openExportModpackDialog(instanceId) {
     }
     const taskId = startTask(`导出整合包 ${v.name}`, 'modpack-export', '正在打包实例文件…');
     try {
-      const result = await call('export_modpack', { versionId: instanceId, dest, includeSaves });
+      const result = await call('export_modpack', {
+        versionId: instanceId, dest, includeSaves, format, categories,
+      });
       const size = result.bytes >= 1024 * 1024
         ? `${(result.bytes / 1024 / 1024).toFixed(1)} MB`
         : `${Math.max(1, Math.round((result.bytes || 0) / 1024))} KB`;
@@ -3032,39 +3334,73 @@ async function pickLocalModpackFile() {
   }
 }
 
-async function installLocalModpackPath(path) {
+async function previewLocalModpack(path) {
   if (!path) return;
-  if (state.taskChannels.modpack) {
-    toast('已有整合包正在安装，请等它完成');
+  let info;
+  try {
+    info = await call('inspect_local_modpack', { path });
+  } catch (err) {
+    const msg = typeof err === 'string' ? err : (err && err.message) || '读取整合包失败';
+    toast(msg, 9000);
     return;
   }
+  const warnings = (info.warnings || []).map((w) => `<div class="dim" style="color:#f0a35e;">${esc(w)}</div>`).join('');
+  const mask = document.createElement('div');
+  mask.id = 'modal-mask';
+  mask.className = 'modal-mask';
+  mask.innerHTML = `
+    <div class="modal-card" style="width:min(680px,94vw);max-height:86vh;overflow:auto;">
+      <div class="modal-title">确认安装整合包 · ${esc(info.name)}</div>
+      <div class="modal-body">
+        <div class="mgr-list">
+          <div class="mgr-row"><div class="mgr-info"><div class="instance-name">${esc(info.name)} ${esc(info.version || '')}</div><div class="muted">MC ${esc(info.mcVersion || '未声明')} · ${esc(info.loader || 'Vanilla')}${info.loaderVersion ? ' ' + esc(info.loaderVersion) : ''}</div></div></div>
+          <div class="mgr-row"><div class="mgr-info"><div class="instance-name">文件清单</div><div class="muted">${info.fileCount} 个下载文件 · 约 ${formatBytes((info.totalSize || 0) + (info.archiveSize || 0))}（含整合包本体）</div></div></div>
+          <div class="mgr-row"><div class="mgr-info"><div class="instance-name">覆盖目录</div><div class="muted">${esc(info.contentDirs || '无覆盖文件')}</div></div></div>
+        </div>
+        ${warnings}
+        <div class="dim" style="margin-top:8px;">安装会新建一个实例，并自动下载对应 Minecraft、加载器和清单内文件。</div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn secondary" id="pack-preview-cancel">取消</button>
+        <button class="btn" id="pack-preview-install">确认安装</button>
+      </div>
+    </div>`;
+  document.body.appendChild(mask);
+  mask.querySelector('#pack-preview-cancel').onclick = closeModal;
+  mask.addEventListener('click', (e) => { if (e.target === mask) closeModal(); });
+  mask.querySelector('#pack-preview-install').onclick = () => {
+    closeModal();
+    installLocalModpackPath(path);
+  };
+}
+
+async function installLocalModpackPath(path) {
+  if (!path) return;
   const name = String(path).split(/[\\/]/).pop() || '本地整合包';
-  const taskId = startTask(`安装本地整合包 ${name}`, 'modpack', '正在读取整合包…');
-  state.provisionChannel = 'modpack';
-  try {
-    const local = await call('install_local_modpack', { path });
-    state.localVersions = await call('list_local_versions');
-    state.selectedInstance = local.id;
-    updateTask(taskId, 100, '整合包安装完成，已加入启动页实例列表', 'done');
-    delete state.taskChannels.modpack;
-    state.provisionChannel = '';
-    if (state.activeTask === taskId) state.activeTask = null;
-    toast(`整合包已安装：${local.name}（可到启动页选择）`, 5000);
-    render();
-  } catch (err) {
-    const msg = typeof err === 'string' ? err : (err && err.message) || '安装失败';
-    updateTask(taskId, 0, msg, 'failed');
-    delete state.taskChannels.modpack;
-    state.provisionChannel = '';
-    if (state.activeTask === taskId) state.activeTask = null;
-    toast(msg, 8000);
-  }
+  enqueueTask(`安装本地整合包 ${name}`, 'modpack', '正在读取整合包…', async (taskId) => {
+    state.provisionChannel = 'modpack';
+    try {
+      const local = await call('install_local_modpack', { path });
+      state.localVersions = await call('list_local_versions');
+      state.selectedInstance = local.id;
+      updateTask(taskId, 100, '整合包安装完成，已加入启动页实例列表', 'done');
+      state.provisionChannel = '';
+      toast(`整合包已安装：${local.name}（可到启动页选择）`, 5000);
+      render();
+    } catch (err) {
+      const msg = typeof err === 'string' ? err : (err && err.message) || '安装失败';
+      updateTask(taskId, 0, msg, 'failed');
+      state.provisionChannel = '';
+      toast(msg, 8000);
+      throw err;
+    }
+  });
 }
 
 async function installLocalModpackDialog() {
   const path = await pickLocalModpackFile();
   if (!path) return;
-  await installLocalModpackPath(path);
+  await previewLocalModpack(path);
 }
 
 /* HMCL 式游戏安装向导：原版 / 加载器在同一个弹窗里选，安装一次完成。 */
@@ -3794,10 +4130,13 @@ function renderTasks(view) {
     const clear = document.getElementById('task-clear-done');
     if (clear) {
       clear.onclick = () => {
-        state.tasks = state.tasks.filter((t) => t.status === 'running');
+        state.tasks = state.tasks.filter((t) => t.status === 'running' || t.status === 'queued');
         // 清掉指向已删除任务的通道，避免后续进度更新到空 id。
         for (const [channel, id] of Object.entries(state.taskChannels)) {
           if (!state.tasks.some((t) => t.id === id)) delete state.taskChannels[channel];
+        }
+        for (const id of Object.keys(state.taskJobs)) {
+          if (!state.tasks.some((t) => t.id === id)) delete state.taskJobs[id];
         }
         renderTasks();
         renderTaskDock();
@@ -3808,22 +4147,35 @@ function renderTasks(view) {
   if (!box) return;
   box.innerHTML = state.tasks.map((t) => {
     const elapsed = t.finishedAt ? t.finishedAt - t.createdAt : Date.now() - t.createdAt;
-    const status = t.status === 'done' ? '完成' : t.status === 'failed' ? '失败' : '进行中';
+    const status = t.status === 'done' ? '完成'
+      : t.status === 'failed' ? '失败'
+        : t.status === 'queued' ? '排队中' : '进行中';
     const byteLine = taskByteLine(t);
+    const action = t.status === 'queued'
+      ? `<button class="btn secondary btn-sm" data-cancel-task="${esc(t.id)}">取消</button>`
+      : t.status === 'failed'
+        ? `<button class="btn secondary btn-sm" data-retry-task="${esc(t.id)}">重试</button>`
+        : '';
     return `
     <div class="task ${t.status}">
       <div class="task-head">
         <span>${esc(t.name)}</span>
-        <span>${status} ${esc(t.progress)}%</span>
+        <span>${status} ${t.status === 'queued' ? '' : esc(t.progress) + '%'}</span>
       </div>
       <div class="progress"><i style="width:${esc(t.progress)}%"></i></div>
       <div class="task-detail">${esc(t.detail)}</div>
       <div class="task-foot">
         <span>${byteLine ? esc(byteLine) : ''}</span>
-        <span>${esc(formatDuration(elapsed))}</span>
+        <span>${action || esc(formatDuration(elapsed))}</span>
       </div>
     </div>`;
   }).join('') || '<div class="muted">暂无后台任务</div>';
+  box.querySelectorAll('[data-cancel-task]').forEach((btn) => {
+    btn.onclick = () => cancelQueuedTask(btn.dataset.cancelTask);
+  });
+  box.querySelectorAll('[data-retry-task]').forEach((btn) => {
+    btn.onclick = () => retryTask(btn.dataset.retryTask);
+  });
 }
 
 /* ---------------- 启动器自更新 ---------------- */
@@ -4005,7 +4357,7 @@ async function handleDroppedPaths(paths) {
       const pack = files.find((p) => /\.(mrpack|zip)$/i.test(p));
       if (pack) {
         closeModal();
-        await installLocalModpackPath(pack);
+        await previewLocalModpack(pack);
         return;
       }
     }
@@ -4018,7 +4370,7 @@ async function handleDroppedPaths(paths) {
     return;
   }
   if (packs.length > 1) toast('一次只安装一个整合包，已选择第一个', 5000);
-  await installLocalModpackPath(packs[0]);
+  await previewLocalModpack(packs[0]);
 }
 
 function setupNativeFileDrop() {

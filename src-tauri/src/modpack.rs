@@ -104,6 +104,62 @@ pub async fn install_modpack_inner(
     .await
 }
 
+/// 本地整合包预览信息：不创建实例、不下载文件，只读清单。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModpackInspect {
+    pub name: String,
+    pub version: String,
+    pub mc_version: String,
+    pub loader: String,
+    pub loader_version: String,
+    pub file_count: usize,
+    pub total_size: u64,
+    pub archive_size: u64,
+    pub content_dirs: String,
+    pub warnings: Vec<String>,
+}
+
+/// 预览本地整合包：解析格式、版本、加载器与文件数量，供安装前确认。
+#[tauri::command]
+pub fn inspect_local_modpack(path: String) -> Result<ModpackInspect, String> {
+    let src = PathBuf::from(&path);
+    if !src.is_file() {
+        return Err("整合包文件不存在".into());
+    }
+    let ext = src
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext != "mrpack" && ext != "zip" {
+        return Err(
+            "只支持 Modrinth .mrpack、CurseForge .zip、MultiMC / HMCL 导出的 .zip 整合包".into(),
+        );
+    }
+    let plan = parse_pack(&src)?;
+    let total_size = plan.files.iter().map(|f| f.size).sum();
+    let archive_size = fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+    let mut warnings = Vec::new();
+    if plan.files.is_empty() {
+        warnings.push("整合包没有声明需要下载的文件，只包含覆盖配置".into());
+    }
+    if plan.loader.eq_ignore_ascii_case("vanilla") {
+        warnings.push("这是原版整合包，不会安装 Forge / Fabric 等加载器".into());
+    }
+    Ok(ModpackInspect {
+        name: plan.name,
+        version: plan.version,
+        mc_version: plan.mc_version,
+        loader: plan.loader,
+        loader_version: plan.loader_version,
+        file_count: plan.files.len(),
+        total_size,
+        archive_size,
+        content_dirs: plan.content_prefixes.join(" / "),
+        warnings,
+    })
+}
+
 /// 从本地文件安装整合包。支持 Modrinth `.mrpack` 与 CurseForge `.zip`。
 #[tauri::command]
 pub async fn install_local_modpack(
@@ -1064,6 +1120,7 @@ const EXPORT_DIRS: &[&str] = &[
     "packmenu",
     "openloader",
     "global_packs",
+    "saves",
 ];
 
 /// 把实例导出为 Modrinth `.mrpack`。
@@ -1077,17 +1134,73 @@ pub async fn export_modpack(
     version_id: String,
     dest: String,
     include_saves: Option<bool>,
+    format: Option<String>,
+    categories: Option<Vec<String>>,
 ) -> Result<ExportResult, String> {
     let meta = crate::versions::load_instance(&version_id)
         .ok_or_else(|| "实例不存在，无法导出".to_string())?;
     let local = meta.local.clone();
     let run_dir = meta.run_dir();
     let dest = PathBuf::from(dest);
+    let format = format.unwrap_or_else(|| "mrpack".into()).to_lowercase();
+    if format != "mrpack" && format != "curseforge" {
+        return Err("只支持导出 Modrinth .mrpack 或 CurseForge .zip".into());
+    }
+    let include_saves = include_saves.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
-        export_modpack_inner(&local, &run_dir, &dest, include_saves.unwrap_or(false))
+        export_modpack_inner(
+            &local,
+            &run_dir,
+            &dest,
+            include_saves,
+            &format,
+            categories.as_deref(),
+        )
     })
     .await
     .map_err(|e| format!("导出任务失败：{e}"))?
+}
+
+fn normalize_export_categories(categories: Option<&[String]>, include_saves: bool) -> Vec<String> {
+    let mut out: Vec<String> = categories
+        .map(|list| {
+            list.iter()
+                .map(|c| c.trim().to_ascii_lowercase())
+                .filter(|c| !c.is_empty())
+                .collect()
+        })
+        .unwrap_or_else(|| {
+            ["mods", "config", "resourcepacks", "shaderpacks", "options"]
+                .into_iter()
+                .map(String::from)
+                .collect()
+        });
+    if include_saves && !out.iter().any(|c| c == "saves") {
+        out.push("saves".into());
+    }
+    out
+}
+
+fn export_file_allowed(relative: &str, categories: &[String]) -> bool {
+    let top = relative.split('/').next().unwrap_or(relative);
+    categories.iter().any(|category| match category.as_str() {
+        "mods" => top == "mods",
+        "config" => matches!(
+            top,
+            "config"
+                | "defaultconfigs"
+                | "kubejs"
+                | "scripts"
+                | "packmenu"
+                | "openloader"
+                | "global_packs"
+        ),
+        "resourcepacks" => top == "resourcepacks",
+        "shaderpacks" => top == "shaderpacks",
+        "saves" => top == "saves",
+        "options" => relative == "options.txt" || relative == "servers.dat",
+        _ => false,
+    })
 }
 
 fn export_modpack_inner(
@@ -1095,11 +1208,25 @@ fn export_modpack_inner(
     run_dir: &Path,
     dest: &Path,
     include_saves: bool,
+    format: &str,
+    categories: Option<&[String]>,
 ) -> Result<ExportResult, String> {
     if !run_dir.is_dir() {
         return Err(format!("实例目录不存在：{}", run_dir.display()));
     }
-    let dest = ensure_mrpack_extension(dest);
+    let (dest, manifest_name, manifest) = if format == "curseforge" {
+        (
+            ensure_extension(dest, "zip"),
+            "manifest.json",
+            build_cf_export_manifest(meta),
+        )
+    } else {
+        (
+            ensure_extension(dest, "mrpack"),
+            "modrinth.index.json",
+            build_export_manifest(meta),
+        )
+    };
     if let Some(parent) = dest.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -1110,16 +1237,22 @@ fn export_modpack_inner(
         return Err("不能把整合包导出到实例自己的目录里，请换一个位置".into());
     }
 
-    let files = collect_export_files(run_dir, include_saves)?;
-    let manifest = build_export_manifest(meta);
-    let tmp = dest.with_extension("mrpack.part");
+    let files = {
+        let categories = normalize_export_categories(categories, include_saves);
+        collect_export_files(run_dir, &categories)?
+    };
+    let tmp = dest.with_extension(if format == "curseforge" {
+        "zip.part"
+    } else {
+        "mrpack.part"
+    });
     let result = (|| -> Result<(), String> {
         let file = fs::File::create(&tmp).map_err(|e| format!("创建整合包失败：{e}"))?;
         let mut zip = zip::ZipWriter::new(file);
         let opts = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated)
             .unix_permissions(0o644);
-        zip.start_file("modrinth.index.json", opts)
+        zip.start_file(manifest_name, opts)
             .map_err(|e| format!("写入整合包清单失败：{e}"))?;
         let text = serde_json::to_string_pretty(&manifest)
             .map_err(|e| format!("生成整合包清单失败：{e}"))?;
@@ -1150,15 +1283,15 @@ fn export_modpack_inner(
     })
 }
 
-fn ensure_mrpack_extension(path: &Path) -> PathBuf {
+fn ensure_extension(path: &Path, extension: &str) -> PathBuf {
     let ext = path
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    if ext == "mrpack" {
+    if ext == extension {
         path.to_path_buf()
     } else {
-        path.with_extension("mrpack")
+        path.with_extension(extension)
     }
 }
 
@@ -1210,24 +1343,57 @@ fn build_export_manifest(meta: &LocalVersion) -> serde_json::Value {
     })
 }
 
+fn build_cf_export_manifest(meta: &LocalVersion) -> serde_json::Value {
+    let loader_id = if meta.loader.eq_ignore_ascii_case("vanilla")
+        || meta.loader.trim().is_empty()
+        || meta.loader_version.trim().is_empty()
+    {
+        String::new()
+    } else {
+        format!(
+            "{}-{}",
+            meta.loader.to_ascii_lowercase(),
+            meta.loader_version.trim()
+        )
+    };
+    let mod_loaders = if loader_id.is_empty() {
+        serde_json::json!([])
+    } else {
+        serde_json::json!([{ "id": loader_id, "primary": true }])
+    };
+    serde_json::json!({
+        "minecraft": {
+            "version": meta.mc_version,
+            "modLoaders": mod_loaders
+        },
+        "manifestType": "minecraftModpack",
+        "manifestVersion": 1,
+        "name": meta.name,
+        "version": "1.0.0",
+        "author": "MC 天气启动器",
+        "files": [],
+        "overrides": "overrides"
+    })
+}
+
 fn collect_export_files(
     run_dir: &Path,
-    include_saves: bool,
+    categories: &[String],
 ) -> Result<Vec<(PathBuf, String)>, String> {
     let mut files = Vec::new();
     for dir in EXPORT_DIRS {
+        if !export_file_allowed(dir, categories) {
+            continue;
+        }
         let root = run_dir.join(dir);
         if root.is_dir() {
             collect_dir(&root, dir, &mut files)?;
         }
     }
-    if include_saves {
-        let saves = run_dir.join("saves");
-        if saves.is_dir() {
-            collect_dir(&saves, "saves", &mut files)?;
-        }
-    }
     for name in ["options.txt", "servers.dat"] {
+        if !export_file_allowed(name, categories) {
+            continue;
+        }
         let path = run_dir.join(name);
         if path.is_file() {
             files.push((path, name.to_string()));
@@ -1391,7 +1557,8 @@ mod tests {
             ..Default::default()
         };
         let dest = root.join("Test Pack.mrpack");
-        let result = export_modpack_inner(&meta, &run, &dest, false).expect("导出应成功");
+        let result =
+            export_modpack_inner(&meta, &run, &dest, false, "mrpack", None).expect("导出应成功");
         assert_eq!(
             result.file_count, 2,
             "默认只导出 mods/config，不含存档与日志"
@@ -1422,7 +1589,8 @@ mod tests {
         assert_eq!(json["files"].as_array().unwrap().len(), 0);
 
         let with_saves = root.join("Test Pack with saves.mrpack");
-        export_modpack_inner(&meta, &run, &with_saves, true).expect("带存档导出应成功");
+        export_modpack_inner(&meta, &run, &with_saves, true, "mrpack", None)
+            .expect("带存档导出应成功");
         let file = std::fs::File::open(&with_saves).unwrap();
         let mut zip = zip::ZipArchive::new(file).unwrap();
         assert!(zip.by_name("overrides/saves/world/level.dat").is_ok());
@@ -1447,7 +1615,7 @@ mod tests {
             ..Default::default()
         };
         let dest = run.join("inside.mrpack");
-        let err = export_modpack_inner(&meta, &run, &dest, false).unwrap_err();
+        let err = export_modpack_inner(&meta, &run, &dest, false, "mrpack", None).unwrap_err();
         assert!(
             err.contains("实例自己的目录"),
             "应阻止导出到实例内部，实际：{err}"
@@ -1470,8 +1638,15 @@ mod tests {
             loader: "Vanilla".into(),
             ..Default::default()
         };
-        let result = export_modpack_inner(&meta, &run, &root.join("no-extension"), false)
-            .expect("导出应成功");
+        let result = export_modpack_inner(
+            &meta,
+            &run,
+            &root.join("no-extension"),
+            false,
+            "mrpack",
+            None,
+        )
+        .expect("导出应成功");
         assert!(result.path.ends_with("no-extension.mrpack"));
         assert!(root.join("no-extension.mrpack").is_file());
     }
@@ -1489,6 +1664,70 @@ mod tests {
         assert_eq!(manifest["dependencies"]["minecraft"], "1.21.1");
         assert_eq!(manifest["dependencies"]["fabric-loader"], "0.16.0");
         assert!(manifest["dependencies"].get("forge").is_none());
+    }
+
+    #[test]
+    fn cf_manifest_uses_curseforge_loader_id() {
+        let meta = LocalVersion {
+            name: "CF Pack".into(),
+            mc_version: "1.20.1".into(),
+            loader: "Forge".into(),
+            loader_version: "47.4.5".into(),
+            ..Default::default()
+        };
+        let manifest = build_cf_export_manifest(&meta);
+        assert_eq!(manifest["manifestType"], "minecraftModpack");
+        assert_eq!(manifest["minecraft"]["version"], "1.20.1");
+        assert_eq!(manifest["minecraft"]["modLoaders"][0]["id"], "forge-47.4.5");
+        assert_eq!(manifest["overrides"], "overrides");
+    }
+
+    #[test]
+    fn export_curseforge_zip_writes_manifest_and_filters_categories() {
+        let root = std::env::temp_dir().join(format!(
+            "mc-export-cf-{}-{}",
+            std::process::id(),
+            crate::versions::chrono_like_now_reexport()
+        ));
+        let run = root.join("instance");
+        std::fs::create_dir_all(run.join("mods")).unwrap();
+        std::fs::create_dir_all(run.join("config")).unwrap();
+        std::fs::create_dir_all(run.join("saves/world")).unwrap();
+        std::fs::write(run.join("mods/example.jar"), b"jar").unwrap();
+        std::fs::write(run.join("config/example.toml"), b"cfg").unwrap();
+        std::fs::write(run.join("saves/world/level.dat"), b"level").unwrap();
+        let meta = LocalVersion {
+            name: "CF 导出测试".into(),
+            mc_version: "1.20.1".into(),
+            loader: "Fabric".into(),
+            loader_version: "0.15.11".into(),
+            ..Default::default()
+        };
+        let dest = root.join("cf-pack");
+        let categories = vec!["mods".to_string()];
+        let result =
+            export_modpack_inner(&meta, &run, &dest, false, "curseforge", Some(&categories))
+                .expect("CurseForge 导出应成功");
+        assert!(result.path.ends_with("cf-pack.zip"));
+        assert_eq!(result.file_count, 1, "只勾选 mods 时不应带配置和存档");
+        let file = std::fs::File::open(&result.path).unwrap();
+        let mut zip = zip::ZipArchive::new(file).unwrap();
+        let mut names = Vec::new();
+        for i in 0..zip.len() {
+            names.push(zip.by_index(i).unwrap().name().unwrap().to_string());
+        }
+        assert!(names.contains(&"manifest.json".to_string()));
+        assert!(names.contains(&"overrides/mods/example.jar".to_string()));
+        assert!(!names.iter().any(|n| n.contains("config/")));
+        assert!(!names.iter().any(|n| n.contains("saves/")));
+        let mut text = String::new();
+        use std::io::Read as _;
+        zip.by_name("manifest.json")
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["minecraft"]["modLoaders"][0]["id"], "fabric-0.15.11");
     }
 
     fn make_test_zip(path: &Path, files: &[(&str, &str)]) {
@@ -1606,7 +1845,10 @@ mod tests {
             )],
         );
         let err = parse_pack(&archive).unwrap_err();
-        assert!(err.contains("OptiFine"), "应明确提示不支持 OptiFine，实际：{err}");
+        assert!(
+            err.contains("OptiFine"),
+            "应明确提示不支持 OptiFine，实际：{err}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
