@@ -19,13 +19,9 @@ jobs:
       matrix:
         include:
           - name: Apple Silicon
-            platform: macos-15
+            platform: macos-26-intel
             target: aarch64-apple-darwin
             artifact: macos-aarch64
-          - name: Intel
-            platform: macos-26-intel
-            target: x86_64-apple-darwin
-            artifact: macos-x64
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
