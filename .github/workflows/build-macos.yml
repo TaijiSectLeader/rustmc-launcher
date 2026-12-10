@@ -1,0 +1,74 @@
+name: build-macos
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要构建的 tag（默认 v0.7.1）"
+        required: false
+        default: "v0.7.1"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: 构建 macOS ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Apple Silicon
+            platform: macos-14
+            target: aarch64-apple-darwin
+            artifact: macos-aarch64
+          - name: Intel
+            platform: macos-13
+            target: x86_64-apple-darwin
+            artifact: macos-x64
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: 安装 Tauri CLI
+        run: npm install -g @tauri-apps/cli@^2
+
+      - name: 构建 dmg
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          for v in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            if [ -z "${!v}" ]; then unset "$v"; fi
+          done
+          tauri build --target ${{ matrix.target }}
+
+      - name: 归集产物
+        run: |
+          mkdir -p artifacts
+          find src-tauri/target -type f -name '*.dmg' -path '*release/bundle/*' -exec cp -v {} artifacts/ \;
+          ls -la artifacts
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: artifacts
+          if-no-files-found: error
