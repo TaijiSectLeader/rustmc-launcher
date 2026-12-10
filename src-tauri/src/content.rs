@@ -1305,6 +1305,10 @@ async fn auto_install_dependencies(
         VecDeque::from([(project_id.to_string(), version_id.to_string(), 0)]);
 
     while let Some((pid, vid, depth)) = queue.pop_front() {
+        if crate::cancel::cancelled() {
+            warnings.push(crate::cancel::CANCELED.to_string());
+            break;
+        }
         if depth >= 4 {
             continue;
         }
@@ -1382,7 +1386,12 @@ async fn auto_install_dependencies(
                     installed.push(label);
                     queue.push_back((dep_pid, dep_vid, depth + 1));
                 }
-                Err(e) => warnings.push(format!("{file_name}: {e}")),
+                Err(e) => {
+                    warnings.push(format!("{file_name}: {e}"));
+                    if crate::cancel::is_cancel_error(&e) {
+                        return (installed, warnings);
+                    }
+                }
             }
         }
     }
@@ -1995,6 +2004,7 @@ pub async fn check_content_updates(instance_id: String) -> Result<Vec<ContentUpd
 
 /// 更新一个已安装内容：先下载新版本，成功后再删除旧文件，失败不会破坏旧版本。
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn update_instance_content(
     instance_id: String,
     kind: String,
@@ -2002,7 +2012,32 @@ pub async fn update_instance_content(
     version_id: String,
     source: String,
     old_name: String,
+    task_id: Option<String>,
     app: tauri::AppHandle,
+) -> Result<String, String> {
+    crate::cancel::with_task(
+        task_id,
+        update_instance_content_inner(
+            instance_id,
+            kind,
+            project_id,
+            version_id,
+            source,
+            old_name,
+            Some(&app),
+        ),
+    )
+    .await
+}
+
+async fn update_instance_content_inner(
+    instance_id: String,
+    kind: String,
+    project_id: String,
+    version_id: String,
+    source: String,
+    old_name: String,
+    app: Option<&tauri::AppHandle>,
 ) -> Result<String, String> {
     let meta = crate::versions::load_instance(&instance_id)
         .ok_or_else(|| format!("找不到实例：{instance_id}"))?;
@@ -2014,7 +2049,7 @@ pub async fn update_instance_content(
         kind.clone(),
         source,
         instance_id.clone(),
-        Some(&app),
+        app,
     )
     .await?;
     if let Some(dir) = old_dir
@@ -2214,15 +2249,19 @@ pub async fn download_content(
     kind: String,
     source: String,
     instance_id: String,
+    task_id: Option<String>,
     app: tauri::AppHandle,
 ) -> Result<String, String> {
-    download_content_inner(
-        project_id,
-        version_id,
-        kind,
-        source,
-        instance_id,
-        Some(&app),
+    crate::cancel::with_task(
+        task_id,
+        download_content_inner(
+            project_id,
+            version_id,
+            kind,
+            source,
+            instance_id,
+            Some(&app),
+        ),
     )
     .await
 }
@@ -2257,6 +2296,7 @@ pub async fn download_content_inner(
         ),
     );
     let dest = dir.join(&file_name);
+    let already_installed = crate::download::file_ok(&dest, &file.sha1, file.size);
     emit_content_progress(
         app,
         &format!("正在下载{}", kind_label(&kind)),
@@ -2266,7 +2306,7 @@ pub async fn download_content_inner(
         file.size,
     );
     let threads = crate::config::load().file_threads();
-    fetch_content_with_progress(
+    let fetched = fetch_content_with_progress(
         &client,
         &file.url,
         &dest,
@@ -2277,7 +2317,19 @@ pub async fn download_content_inner(
         &format!("正在下载{}", kind_label(&kind)),
         &file_name,
     )
-    .await?;
+    .await;
+    if let Err(err) = fetched {
+        if !already_installed {
+            let _ = fs::remove_file(&dest);
+        }
+        return Err(err);
+    }
+    if let Err(err) = crate::cancel::check() {
+        if !already_installed {
+            let _ = fs::remove_file(&dest);
+        }
+        return Err(err);
+    }
     if matches!(kind.as_str(), "mod" | "resourcepack" | "shader") {
         record_content_meta(
             &run_dir,
@@ -2301,6 +2353,13 @@ pub async fn download_content_inner(
         let (installed, warnings) =
             auto_install_dependencies(&client, &meta, &project_id, &version_id, &source, app).await;
         emit_dependency_result(app, &installed, &warnings);
+        if let Err(err) = crate::cancel::check() {
+            if !already_installed {
+                let _ = fs::remove_file(&dest);
+                remove_content_meta(&instance_id, &kind, &file_name);
+            }
+            return Err(err);
+        }
     }
     if kind == "world" {
         return install_world_archive(&dest, &run_dir).map(|p| p.to_string_lossy().into_owned());
@@ -2356,6 +2415,9 @@ async fn fetch_content_with_progress(
         tokio::select! {
             res = &mut fetch => break res,
             _ = tokio::time::sleep(std::time::Duration::from_millis(350)) => {
+                if crate::cancel::cancelled() {
+                    break Err(crate::cancel::CANCELED.to_string());
+                }
                 let done = crate::download::partial_bytes(dest).min(size);
                 let pct = match done.saturating_mul(87).checked_div(size) {
                     Some(v) => 5 + v as u8,
@@ -2465,7 +2527,22 @@ pub async fn download_content_export(
     version_id: String,
     kind: String,
     source: String,
+    task_id: Option<String>,
     app: tauri::AppHandle,
+) -> Result<String, String> {
+    crate::cancel::with_task(
+        task_id,
+        download_content_export_inner(project_id, version_id, kind, source, Some(&app)),
+    )
+    .await
+}
+
+async fn download_content_export_inner(
+    project_id: String,
+    version_id: String,
+    kind: String,
+    source: String,
+    app: Option<&tauri::AppHandle>,
 ) -> Result<String, String> {
     let client = content_client()?;
     let file = resolve_content_file(&client, &project_id, &version_id, &source).await?;
@@ -2487,27 +2564,31 @@ pub async fn download_content_export(
     let dest = unique_dest(&dir, &file_name);
     let label = kind_label(&kind);
     emit_content_progress(
-        Some(&app),
+        app,
         &format!("正在下载{label}到本地"),
         &file_name,
         5,
         0,
         file.size,
     );
-    fetch_content_with_progress(
+    let fetched = fetch_content_with_progress(
         &client,
         &file.url,
         &dest,
         &file.sha1,
         file.size,
         crate::config::load().file_threads(),
-        Some(&app),
+        app,
         &format!("正在下载{label}到本地"),
         &file_name,
     )
-    .await?;
+    .await;
+    if let Err(err) = fetched {
+        let _ = fs::remove_file(&dest);
+        return Err(err);
+    }
     emit_content_progress(
-        Some(&app),
+        app,
         &format!("{label}已保存到本地"),
         &file_name,
         95,

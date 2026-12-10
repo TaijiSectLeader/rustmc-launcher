@@ -18,6 +18,7 @@ mod accounts;
 mod ai;
 mod authlib;
 mod avatar;
+mod cancel;
 mod config;
 mod content;
 mod diagnose;
@@ -102,6 +103,7 @@ pub fn run() {
             content::update_instance_content,
             content::download_content,
             content::download_content_export,
+            cancel::cancel_task,
             content::content_download_dir,
             content::open_content_download_dir,
             modpack::install_modpack,

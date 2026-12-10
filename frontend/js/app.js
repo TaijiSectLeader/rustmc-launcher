@@ -23,8 +23,11 @@ const state = {
   dlLoaderInstance: null,
   entries: [],
   loading: false,
+  dlSelected: new Set(),
+  dlBatchBusy: false,
   loader: { mcVersion: '', versions: [], selected: '' },
   activeTask: null,
+  activeJobId: null,
   taskChannels: {},
   downloadQueue: [],
   queueBusy: false,
@@ -320,7 +323,7 @@ function updateTask(id, progress, detail, status, bytes = null) {
   t.detail = detail;
   if (status) t.status = status;
   if (bytes) applyTaskBytes(t, bytes.done, bytes.total);
-  if (status === 'done' || status === 'failed') {
+  if (status === 'done' || status === 'failed' || status === 'cancelled') {
     t.finishedAt = Date.now();
     t.speed = 0;
   }
@@ -330,10 +333,12 @@ function updateTask(id, progress, detail, status, bytes = null) {
 
 // 后台任务：统一下载入口。任务在右下角任务栏持续显示，
 // 和 HMCL / PCL2 / Prism 一样不强制跳离当前页面，用户可以继续浏览。
-function startTask(name, channel, detail = '正在排队…') {
+function startTask(name, channel, detail = '正在排队…', cancelable = false) {
   const id = addTask(name, channel);
   state.taskChannels[channel] = id;
   state.activeTask = id;
+  const task = state.tasks.find((t) => t.id === id);
+  if (task) task.cancelable = cancelable;
   updateTask(id, 1, detail, 'running');
   toast(`已开始：${name}（右下角任务栏可查看进度）`, 4200);
   return id;
@@ -348,14 +353,65 @@ function finishTask(channel, progress, detail, status = 'done', notify = '') {
 }
 
 /* ---------------- 下载队列 ----------------
- * 前端串行队列：Tauri 端同一时间只跑一个内容/整合包任务，但用户可以把多个
- * 安装请求排进来。已开始的任务不能安全中断下载内核，取消只对“排队中”生效。
+ * 前端串行队列：任务用可序列化的描述（type + 参数）表示，排队中的任务写入
+ * localStorage，重启启动器后继续执行；正在执行的任务无法跨进程恢复，重启后
+ * 会标记为“上次退出时中断”，保留重试入口。
  */
-function enqueueTask(name, channel, detail, runner) {
+const QUEUE_STORAGE_KEY = 'mcw.downloadQueue.v1';
+
+function persistDownloadQueue() {
+  try {
+    const pending = state.downloadQueue.map((job) => {
+      const saved = state.taskJobs[job.id];
+      if (!saved || !saved.job) return null;
+      return {
+        id: job.id,
+        name: saved.name,
+        channel: saved.channel,
+        detail: saved.detail,
+        createdAt: saved.createdAt,
+        job: saved.job,
+      };
+    }).filter(Boolean);
+    let active = null;
+    if (state.activeJobId) {
+      const saved = state.taskJobs[state.activeJobId];
+      if (saved && saved.job) {
+        active = {
+          id: state.activeJobId,
+          name: saved.name,
+          channel: saved.channel,
+          detail: saved.detail,
+          createdAt: saved.createdAt,
+          job: saved.job,
+        };
+      }
+    }
+    if (!pending.length && !active) {
+      localStorage.removeItem(QUEUE_STORAGE_KEY);
+    } else {
+      localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify({ version: 1, pending, active }));
+    }
+  } catch (_) {
+    // 隐私模式 / 存储被禁用时队列仍可工作，只是不跨重启恢复。
+  }
+}
+
+function enqueueTask(name, channel, detail, job) {
+  if (!job || !job.type) throw new Error('任务缺少可执行描述');
   const id = addTask(name, channel);
+  const task = state.tasks.find((t) => t.id === id);
+  if (task) task.cancelable = true;
   updateTask(id, 0, detail || '排队中', 'queued');
-  state.taskJobs[id] = { name, channel, detail: detail || '排队中', runner };
+  state.taskJobs[id] = {
+    name,
+    channel,
+    detail: detail || '排队中',
+    createdAt: Date.now(),
+    job,
+  };
   state.downloadQueue.push({ id, channel, detail: detail || '排队中' });
+  persistDownloadQueue();
   renderTasks();
   renderTaskDock();
   pumpDownloadQueue();
@@ -367,23 +423,39 @@ async function pumpDownloadQueue() {
   const job = state.downloadQueue.shift();
   if (!job) return;
   const task = state.tasks.find((t) => t.id === job.id);
-  if (!task || task.status === 'failed') return;
+  if (!task || task.status === 'failed' || task.status === 'cancelled') {
+    pumpDownloadQueue();
+    return;
+  }
   state.queueBusy = true;
+  state.activeJobId = job.id;
   state.taskChannels[job.channel] = job.id;
   state.activeTask = job.id;
   updateTask(job.id, 1, job.detail, 'running');
+  persistDownloadQueue();
   try {
     const saved = state.taskJobs[job.id];
-    if (!saved || typeof saved.runner !== 'function') throw new Error('任务已失效');
-    await saved.runner(job.id);
+    if (!saved || !saved.job) throw new Error('任务已失效');
+    await runTaskJob(saved.job, job.id);
   } catch (err) {
     const msg = typeof err === 'string' ? err : (err && err.message) || '任务失败';
     const current = state.tasks.find((t) => t.id === job.id);
-    if (current && current.status === 'running') updateTask(job.id, 0, msg, 'failed');
+    if (current && current.status === 'running') {
+      if (isCancelError(msg)) {
+        updateTask(job.id, current.progress || 0, '已取消', 'cancelled');
+      } else {
+        updateTask(job.id, 0, msg, 'failed');
+        toast(`${job.detail ? job.detail + '：' : ''}${msg}`, 8000);
+      }
+    }
   } finally {
     if (state.taskChannels[job.channel] === job.id) delete state.taskChannels[job.channel];
     if (state.activeTask === job.id) state.activeTask = null;
+    if (state.activeJobId === job.id) state.activeJobId = null;
+    const current = state.tasks.find((t) => t.id === job.id);
+    if (current && current.status === 'done') delete state.taskJobs[job.id];
     state.queueBusy = false;
+    persistDownloadQueue();
     pumpDownloadQueue();
   }
 }
@@ -391,28 +463,225 @@ async function pumpDownloadQueue() {
 function cancelQueuedTask(taskId) {
   const index = state.downloadQueue.findIndex((j) => j.id === taskId);
   if (index < 0) {
-    toast('这个任务已经开始，无法中断当前下载');
+    toast('这个任务已经开始，请使用“取消”中断下载');
     return;
   }
   state.downloadQueue.splice(index, 1);
-  updateTask(taskId, 0, '已取消', 'failed');
+  updateTask(taskId, 0, '已取消', 'cancelled');
   delete state.taskJobs[taskId];
+  persistDownloadQueue();
   toast('已取消排队任务');
+}
+
+async function cancelTask(taskId) {
+  const task = state.tasks.find((t) => t.id === taskId);
+  if (!task) return;
+  if (task.status === 'queued') {
+    cancelQueuedTask(taskId);
+    return;
+  }
+  if (task.status !== 'running') return;
+  updateTask(taskId, task.progress || 0, '正在取消…', 'running');
+  try {
+    const accepted = await call('cancel_task', { taskId });
+    if (!accepted) toast('任务可能已经完成，无法取消', 5000);
+  } catch (err) {
+    const msg = typeof err === 'string' ? err : (err && err.message) || '取消失败';
+    toast(msg, 6000);
+  }
+}
+
+function isCancelError(err) {
+  const msg = typeof err === 'string' ? err : (err && err.message) || '';
+  return msg.includes('任务已取消') || msg.toLowerCase().includes('cancel');
 }
 
 function retryTask(taskId) {
   const saved = state.taskJobs[taskId];
   const task = state.tasks.find((t) => t.id === taskId);
-  if (!saved || !task) return;
+  if (!saved || !saved.job || !task) {
+    toast('这个任务缺少重试信息，请重新发起', 5000);
+    return;
+  }
   task.status = 'queued';
   task.progress = 0;
   task.detail = saved.detail || '排队中';
   task.finishedAt = 0;
+  task.cancelable = true;
   state.downloadQueue.push({ id: taskId, channel: saved.channel, detail: task.detail });
+  persistDownloadQueue();
   renderTasks();
   renderTaskDock();
   pumpDownloadQueue();
   toast('已重新加入队列');
+}
+
+/* 可序列化任务执行器：队列持久化后只保存 job 描述，重启时按描述重建执行流程。 */
+async function runTaskJob(job, taskId) {
+  switch (job.type) {
+    case 'content_update': {
+      await call('update_instance_content', {
+        instanceId: job.instanceId,
+        kind: job.kind,
+        projectId: job.projectId,
+        versionId: job.versionId,
+        source: job.source,
+        oldName: job.oldName,
+        taskId,
+      });
+      updateTask(taskId, 100, `已更新到 ${job.latestName || job.versionId}`, 'done');
+      toast(`已更新：${job.oldName}`, 5000);
+      const mask = document.querySelector(`#modal-mask[data-content-instance="${job.instanceId}"]`);
+      if (mask) {
+        mask.dispatchEvent(new CustomEvent('mcw-content-updated', {
+          detail: { instanceId: job.instanceId, kind: job.kind, name: job.oldName },
+        }));
+      }
+      break;
+    }
+    case 'content_export': {
+      const path = await call('download_content_export', {
+        projectId: job.projectId,
+        versionId: job.versionId,
+        kind: job.kind,
+        source: job.source,
+        taskId,
+      });
+      const name = String(path).split(/[\\/]/).pop();
+      updateTask(taskId, 100, `已保存到本地：${path}`, 'done');
+      toast(`${contentKindLabel(job.kind)}已保存到本地：${name}`, 6000);
+      break;
+    }
+    case 'content_install': {
+      const path = await call('download_content', {
+        projectId: job.projectId,
+        versionId: job.versionId,
+        kind: job.kind,
+        source: job.source,
+        instanceId: job.instanceId,
+        taskId,
+      });
+      const name = String(path).split(/[\\/]/).pop();
+      updateTask(taskId, 100, `已安装到实例：${name}`, 'done');
+      toast(`${contentKindLabel(job.kind)}下载完成：${name}`, 5000);
+      break;
+    }
+    case 'modpack_install': {
+      state.provisionChannel = 'modpack';
+      try {
+        const local = await call('install_modpack', {
+          projectId: job.projectId,
+          versionId: job.versionId,
+          source: job.source,
+          taskId,
+        });
+        state.localVersions = await call('list_local_versions');
+        state.selectedInstance = local.id;
+        updateTask(taskId, 100, '整合包安装完成，已加入启动页实例列表', 'done');
+        toast(`整合包已安装：${local.name}（可到启动页选择）`, 5000);
+        render();
+      } finally {
+        state.provisionChannel = '';
+      }
+      break;
+    }
+    case 'local_modpack_install': {
+      state.provisionChannel = 'modpack';
+      try {
+        const local = await call('install_local_modpack', { path: job.path, taskId });
+        state.localVersions = await call('list_local_versions');
+        state.selectedInstance = local.id;
+        updateTask(taskId, 100, '整合包安装完成，已加入启动页实例列表', 'done');
+        toast(`整合包已安装：${local.name}（可到启动页选择）`, 5000);
+        render();
+      } finally {
+        state.provisionChannel = '';
+      }
+      break;
+    }
+    default:
+      throw new Error(`未知任务类型：${job.type}`);
+  }
+}
+
+function restoreDownloadQueue() {
+  let saved = null;
+  try {
+    const raw = localStorage.getItem(QUEUE_STORAGE_KEY);
+    if (!raw) return;
+    saved = JSON.parse(raw);
+  } catch (_) {
+    return;
+  }
+  if (!saved || saved.version !== 1) return;
+  let restored = 0;
+  for (const item of saved.pending || []) {
+    if (!item || !item.id || !item.job) continue;
+    if (state.tasks.some((t) => t.id === item.id)) continue;
+    state.tasks.push({
+      id: item.id,
+      name: item.name || '下载任务',
+      channel: item.channel || 'content',
+      status: 'queued',
+      cancelable: true,
+      progress: 0,
+      detail: '排队中（已从上次退出恢复）',
+      createdAt: item.createdAt || Date.now(),
+      finishedAt: 0,
+      speed: 0,
+      bytesDone: 0,
+      bytesTotal: 0,
+      bytesBase: 0,
+      bytesPhaseTotal: 0,
+      bytesAt: 0,
+    });
+    state.taskJobs[item.id] = {
+      name: item.name || '下载任务',
+      channel: item.channel || 'content',
+      detail: item.detail || '排队中',
+      createdAt: item.createdAt || Date.now(),
+      job: item.job,
+    };
+    state.downloadQueue.push({ id: item.id, channel: item.channel || 'content', detail: item.detail || '排队中' });
+    restored += 1;
+  }
+  if (saved.active && saved.active.id && saved.active.job) {
+    const item = saved.active;
+    if (!state.tasks.some((t) => t.id === item.id)) {
+      state.tasks.push({
+        id: item.id,
+        name: item.name || '下载任务',
+        channel: item.channel || 'content',
+        status: 'failed',
+        progress: 0,
+        detail: '上次退出时任务中断，可点重试',
+        createdAt: item.createdAt || Date.now(),
+        finishedAt: Date.now(),
+        speed: 0,
+        bytesDone: 0,
+        bytesTotal: 0,
+        bytesBase: 0,
+        bytesPhaseTotal: 0,
+        bytesAt: 0,
+      });
+      state.taskJobs[item.id] = {
+        name: item.name || '下载任务',
+        channel: item.channel || 'content',
+        detail: item.detail || '排队中',
+        createdAt: item.createdAt || Date.now(),
+        job: item.job,
+      };
+    }
+  }
+  if (restored || state.tasks.length) {
+    persistDownloadQueue();
+    renderTasks();
+    renderTaskDock();
+  }
+  if (state.downloadQueue.length) {
+    toast(`已恢复 ${state.downloadQueue.length} 个排队任务`, 5000);
+    setTimeout(() => pumpDownloadQueue(), 300);
+  }
 }
 
 function updateChannelTask(channel, pct, detail, status = 'running') {
@@ -425,6 +694,7 @@ function updateChannelTask(channel, pct, detail, status = 'running') {
 function taskStatusText(t) {
   if (t.status === 'done') return '已完成';
   if (t.status === 'failed') return '失败';
+  if (t.status === 'cancelled') return '已取消';
   if (t.status === 'queued') return '排队中';
   return `${t.progress}%`;
 }
@@ -847,6 +1117,11 @@ async function openContentManager(instanceId, initialKind = 'mod') {
   const selected = new Set();
   // 已检查到的更新：key = kind:name，切换分类后仍保留。
   const updates = new Map();
+  mask.addEventListener('mcw-content-updated', (e) => {
+    const d = e.detail || {};
+    updates.delete(`${d.kind}:${d.name}`);
+    if (document.getElementById('content-list')) load();
+  });
 
   const mask = document.createElement('div');
   mask.id = 'modal-mask';
@@ -1101,26 +1376,15 @@ async function openContentManager(instanceId, initialKind = 'mod') {
           const name = btn.dataset.update;
           const info = updates.get(`${kind}:${name}`);
           if (!info) return;
-          enqueueTask(`更新${contentKindLabel(kind)} ${name}`, 'content', '正在下载新版本…', async (taskId) => {
-            try {
-              await call('update_instance_content', {
-                instanceId,
-                kind,
-                projectId: info.projectId,
-                versionId: info.latestVersionId,
-                source: info.source,
-                oldName: name,
-              });
-              updates.delete(`${kind}:${name}`);
-              updateTask(taskId, 100, `已更新到 ${info.latestName || info.latestVersionId}`, 'done');
-              toast(`已更新：${name}`, 5000);
-              if (document.getElementById('content-list')) await load();
-            } catch (err) {
-              const msg = typeof err === 'string' ? err : (err && err.message) || '更新失败';
-              updateTask(taskId, 0, msg, 'failed');
-              toast(msg, 8000);
-              throw err;
-            }
+          enqueueTask(`更新${contentKindLabel(kind)} ${name}`, 'content', '正在下载新版本…', {
+            type: 'content_update',
+            instanceId,
+            kind,
+            projectId: info.projectId,
+            versionId: info.latestVersionId,
+            source: info.source,
+            oldName: name,
+            latestName: info.latestName,
           });
         };
       });
@@ -2622,6 +2886,13 @@ function renderDownload(view) {
           </select>
           <button class="btn" id="dl-search-btn" style="width:auto;">搜索</button>
         </div>
+        <div class="dl-select-bar hidden" id="dl-select-bar">
+          <label class="dl-select-all"><input type="checkbox" id="dl-select-all" /> 全选本页</label>
+          <span id="dl-select-count">已选 0 项</span>
+          <span class="dim">批量安装会共用前置；重复文件只下载一次</span>
+          <button class="btn btn-sm" id="dl-batch-install" disabled>批量安装</button>
+          <button class="btn secondary btn-sm" id="dl-select-clear">清空</button>
+        </div>
         <div class="entry-list" id="dl-list"></div>
       </section>
     </div>`;
@@ -2630,6 +2901,7 @@ function renderDownload(view) {
     b.addEventListener('click', () => {
       state.dlCategory = b.dataset.cat;
       state.entries = [];
+      state.dlSelected.clear();
       // Modrinth 没有世界分类，切到世界时自动改用 CurseForge。
       if (state.dlCategory === 'world') state.dlSource = 'curseforge';
       renderDownload(view);
@@ -2703,6 +2975,30 @@ function renderDownload(view) {
     shader: '搜索光影…', resourcepack: '搜索资源包…', world: '搜索世界/存档…',
   };
   searchInput.placeholder = labels[state.dlCategory] || '搜索…';
+  const selectAll = $('#dl-select-all');
+  if (selectAll) {
+    selectAll.onchange = () => {
+      if (state.dlCategory === 'game') return;
+      state.dlSelected.clear();
+      if (selectAll.checked) {
+        for (const e of state.entries) {
+          if (e.project_id) state.dlSelected.add(e.project_id);
+        }
+      }
+      renderEntryList($('#dl-list'));
+      syncDlSelectionUi();
+    };
+  }
+  const clearSel = $('#dl-select-clear');
+  if (clearSel) {
+    clearSel.onclick = () => {
+      state.dlSelected.clear();
+      renderEntryList($('#dl-list'));
+      syncDlSelectionUi();
+    };
+  }
+  const batchBtn = $('#dl-batch-install');
+  if (batchBtn) batchBtn.onclick = batchInstallSelected;
   loadDownloadEntries();
 }
 
@@ -2731,6 +3027,8 @@ function localizeContentQuery(query) {
 async function loadDownloadEntries() {
   const list = $('#dl-list');
   if (!list) return;
+  state.dlSelected.clear();
+  syncDlSelectionUi();
   state.loading = true;
   list.innerHTML = `<div class="loading-text">正在加载…</div><div class="loading-bar"></div>`;
 
@@ -2823,8 +3121,13 @@ function renderEntryList(list) {
     const compatBadge = (e.compatible === false && (state.dlMcVersion || state.dlLoader))
       ? '<span class="entry-tag warn">可能不兼容</span>'
       : '';
+    const picked = contentKind && e.project_id && state.dlSelected.has(e.project_id);
+    const pick = contentKind && e.project_id
+      ? `<input type="checkbox" class="entry-check" data-pick="${esc(e.project_id)}" ${picked ? 'checked' : ''} aria-label="选择 ${title}" />`
+      : '';
     return `
-      <div class="entry entry-rich">
+      <div class="entry entry-rich ${picked ? 'selected' : ''}" data-row="${esc(e.project_id || '')}">
+        ${pick}
         ${icon}
         <div class="entry-main">
           <div class="entry-title">${title}${compatBadge}</div>
@@ -2865,6 +3168,215 @@ function renderEntryList(list) {
       if (entry) openContentVersions(entry, btn);
     };
   });
+
+  list.querySelectorAll('[data-pick]').forEach((cb) => {
+    cb.onchange = () => {
+      if (cb.checked) state.dlSelected.add(cb.dataset.pick);
+      else state.dlSelected.delete(cb.dataset.pick);
+      const row = cb.closest('.entry');
+      if (row) row.classList.toggle('selected', cb.checked);
+      syncDlSelectionUi();
+    };
+  });
+  syncDlSelectionUi();
+}
+
+function syncDlSelectionUi() {
+  const bar = $('#dl-select-bar');
+  if (!bar) return;
+  const selectable = state.dlCategory === 'game' ? [] : state.entries.filter((e) => e.project_id);
+  const count = selectable.filter((e) => state.dlSelected.has(e.project_id)).length;
+  bar.classList.toggle('hidden', state.dlCategory === 'game' || !selectable.length);
+  const countEl = $('#dl-select-count');
+  if (countEl) countEl.textContent = `已选 ${count} 项`;
+  const all = $('#dl-select-all');
+  if (all) {
+    all.checked = selectable.length > 0 && count === selectable.length;
+    all.indeterminate = count > 0 && count < selectable.length;
+  }
+  const btn = $('#dl-batch-install');
+  if (btn) {
+    btn.disabled = count === 0 || state.dlBatchBusy;
+    btn.textContent = state.dlBatchBusy ? '解析中…' : '批量安装';
+  }
+}
+
+function batchSummary(results) {
+  const files = new Map();
+  const conflicts = [];
+  let totalSize = 0;
+  let blocked = false;
+  for (const result of results) {
+    if (!result.plan) continue;
+    if (result.plan.blocked) blocked = true;
+    const items = [result.plan.main, ...(result.plan.dependencies || [])].filter(Boolean);
+    for (const it of items) {
+      const key = it.projectId || it.fileName;
+      const prev = files.get(key);
+      if (prev && prev.versionId && it.versionId && prev.versionId !== it.versionId) {
+        conflicts.push(`「${it.fileName}」在不同条目中需要 ${prev.versionId} 与 ${it.versionId} 两个版本`);
+        blocked = true;
+        continue;
+      }
+      if (!prev) {
+        files.set(key, { ...it, owners: [result.entry.title || result.entry.project_id] });
+        if (!it.installed) totalSize += Number(it.size) || 0;
+      } else if (!prev.owners.includes(result.entry.title || result.entry.project_id)) {
+        prev.owners.push(result.entry.title || result.entry.project_id);
+      }
+    }
+  }
+  return {
+    files: [...files.values()],
+    conflicts,
+    blocked,
+    totalSize,
+    fileCount: [...files.values()].filter((it) => !it.installed).length,
+  };
+}
+
+async function batchInstallSelected() {
+  if (state.dlBatchBusy) return;
+  const kind = state.dlCategory;
+  const isModpack = kind === 'modpack';
+  const entries = state.entries.filter((e) => e.project_id && state.dlSelected.has(e.project_id));
+  if (!entries.length) return;
+  const inst = isModpack ? null : state.localVersions.find((v) => v.id === state.selectedInstance);
+  if (!isModpack && !inst) {
+    toast('批量安装前请先在启动页选择一个实例', 6000);
+    return;
+  }
+  const source = state.dlSource;
+  const btn = $('#dl-batch-install');
+  state.dlBatchBusy = true;
+  syncDlSelectionUi();
+  const results = [];
+  const errors = [];
+  try {
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      if (btn) btn.textContent = `解析 ${i + 1}/${entries.length}…`;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      try {
+        const versions = await call('content_versions', {
+          projectId: entry.project_id,
+          source,
+          kind,
+          mcVersion: isModpack || !inst ? '' : (inst.mc_version || ''),
+          loader: isModpack || !inst ? '' : (inst.loader || ''),
+        });
+        if (!versions.length) throw new Error('没有可下载的版本');
+        const version = versions.find((v) => v.compatible) || versions[0];
+        if (isModpack) {
+          results.push({ entry, version, kind, plan: null, compatible: true });
+          continue;
+        }
+        const plan = await call('plan_content_install', {
+          projectId: entry.project_id,
+          versionId: version.version_id,
+          kind,
+          source,
+          instanceId: inst.id,
+        });
+        results.push({ entry, version, kind, plan, compatible: version.compatible !== false });
+      } catch (err) {
+        const msg = typeof err === 'string' ? err : (err && err.message) || '解析失败';
+        errors.push(`${entry.title || entry.project_id}：${msg}`);
+      }
+    }
+  } finally {
+    state.dlBatchBusy = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '批量安装';
+    }
+  }
+  if (!results.length) {
+    syncDlSelectionUi();
+    toast(errors[0] || '没有可安装的条目', 9000);
+    return;
+  }
+  showBatchInstallPlan(results, errors, { inst, source, isModpack });
+  syncDlSelectionUi();
+}
+
+function showBatchInstallPlan(results, errors, context) {
+  const summary = batchSummary(results);
+  const sourceLabel = context.source === 'curseforge' ? 'CurseForge' : 'Modrinth';
+  const rows = results.map((r) => {
+    const title = esc(r.entry.title || r.entry.project_id);
+    const plan = r.plan;
+    const items = plan ? [plan.main, ...(plan.dependencies || [])].filter(Boolean) : [];
+    const need = items.filter((it) => !it.installed);
+    const detail = plan
+      ? `${need.length} 个文件 · ${formatBytes(need.reduce((sum, it) => sum + (Number(it.size) || 0), 0))}${plan.targetDir ? ` · ${esc(plan.targetDir)}` : ''}`
+      : '整合包会新建一个实例，自动安装游戏、加载器和清单文件';
+    const compat = r.compatible === false ? '<span class="entry-tag warn">可能不兼容</span>' : '';
+    const blocked = plan && plan.blocked ? `<div class="dim" style="color:#ff8d8d;">${esc((plan.conflicts || []).join('；') || '存在冲突')}</div>` : '';
+    return `
+      <div class="mgr-row" style="align-items:flex-start;">
+        <div class="mgr-info" style="min-width:0;">
+          <div class="instance-name" style="font-size:13px;">${title} ${compat} <span class="dim">${esc(r.version.name || r.version.version_id || '')}</span></div>
+          <div class="muted">${detail}</div>
+          ${blocked}
+        </div>
+      </div>`;
+  }).join('');
+  const errorHtml = errors.length
+    ? `<div class="dim" style="color:#f0a35e;margin-top:8px;">以下条目解析失败，将跳过：<br>${errors.map(esc).join('<br>')}</div>`
+    : '';
+  const conflictHtml = summary.conflicts.length
+    ? `<div class="dim" style="color:#ff8d8d;margin-top:8px;">${summary.conflicts.map(esc).join('<br>')}</div>`
+    : '';
+  const target = context.isModpack
+    ? '目标：每个整合包新建实例'
+    : `目标实例：<b>${esc(context.inst.name)}</b>（MC ${esc(context.inst.mc_version)} · ${esc(context.inst.loader)}）`;
+  const mask = document.createElement('div');
+  mask.id = 'modal-mask';
+  mask.className = 'modal-mask';
+  mask.innerHTML = `
+    <div class="modal-card" style="width:min(760px,94vw);max-height:86vh;overflow:auto;">
+      <div class="modal-title">批量安装 · ${results.length} 项</div>
+      <div class="modal-body">
+        <div class="dim" style="margin-bottom:8px;">${target} · 来源：${sourceLabel}</div>
+        <div class="dim" style="margin-bottom:8px;">
+          ${context.isModpack
+            ? `将依次安装 ${results.length} 个整合包，每个整合包会新建一个实例。`
+            : `合并后共 ${summary.fileCount} 个文件待下载，约 ${formatBytes(summary.totalSize)}；相同前置和已存在文件不会重复下载。`}
+        </div>
+        ${conflictHtml}
+        <div class="mgr-list">${rows}</div>
+        ${errorHtml}
+      </div>
+      <div class="modal-actions">
+        <button class="btn secondary" id="batch-cancel">取消</button>
+        <button class="btn" id="batch-confirm" ${summary.blocked ? 'disabled' : ''}>${summary.blocked ? '存在冲突，无法批量安装' : `确认安装 ${results.length} 项`}</button>
+      </div>
+    </div>`;
+  document.body.appendChild(mask);
+  mask.querySelector('#batch-cancel').onclick = closeModal;
+  mask.addEventListener('click', (e) => { if (e.target === mask) closeModal(); });
+  mask.querySelector('#batch-confirm').onclick = () => {
+    if (summary.blocked) return;
+    closeModal();
+    let queued = 0;
+    for (const r of results) {
+      const isPack = r.kind === 'modpack';
+      const job = isPack
+        ? { type: 'modpack_install', projectId: r.entry.project_id, versionId: r.version.version_id, source: context.source }
+        : { type: 'content_install', projectId: r.entry.project_id, versionId: r.version.version_id, kind: r.kind, source: context.source, instanceId: context.inst.id };
+      enqueueTask(
+        `${isPack ? '安装整合包' : `下载${contentKindLabel(r.kind)}`} ${r.entry.title || r.entry.project_id}`,
+        isPack ? 'modpack' : 'content',
+        '批量任务，等待前一个完成…',
+        job,
+      );
+      queued += 1;
+    }
+    state.dlSelected.clear();
+    syncDlSelectionUi();
+    toast(`已加入 ${queued} 个安装任务，可在任务页查看进度`, 6000);
+  };
 }
 
 // 选择版本并安装。模组/资源包安装到当前选中实例；整合包不要求先选实例，
@@ -2997,23 +3509,12 @@ async function openContentVersions(entry, trigger) {
         `下载${kindText}到本地 ${entry.title || entry.project_id}`,
         'content',
         '正在解析下载地址…',
-        async (id) => {
-          try {
-            const path = await call('download_content_export', {
-              projectId: entry.project_id,
-              versionId,
-              kind,
-              source,
-            });
-            const name = String(path).split(/[\\/]/).pop();
-            updateTask(id, 100, `已保存到本地：${path}`, 'done');
-            toast(`${kindText}已保存到本地：${name}`, 6000);
-          } catch (err) {
-            const msg = typeof err === 'string' ? err : (err && err.message) || '下载失败';
-            updateTask(id, 0, msg, 'failed');
-            toast(msg, 8000);
-            throw err;
-          }
+        {
+          type: 'content_export',
+          projectId: entry.project_id,
+          versionId,
+          kind,
+          source,
         },
       );
       close();
@@ -3032,27 +3533,11 @@ async function openContentVersions(entry, trigger) {
           `安装整合包 ${entry.title || entry.project_id}`,
           'modpack',
           '正在下载并解析整合包…',
-          async (id) => {
-            state.provisionChannel = 'modpack';
-            try {
-              const local = await call('install_modpack', {
-                projectId: entry.project_id,
-                versionId,
-                source,
-              });
-              state.localVersions = await call('list_local_versions');
-              state.selectedInstance = local.id;
-              updateTask(id, 100, '整合包安装完成，已加入启动页实例列表', 'done');
-              state.provisionChannel = '';
-              toast(`整合包已安装：${local.name}（可到启动页选择）`, 5000);
-              render();
-            } catch (err) {
-              const msg = typeof err === 'string' ? err : (err && err.message) || '安装失败';
-              updateTask(id, 0, msg, 'failed');
-              state.provisionChannel = '';
-              toast(msg, 8000);
-              throw err;
-            }
+          {
+            type: 'modpack_install',
+            projectId: entry.project_id,
+            versionId,
+            source,
           },
         );
         close();
@@ -3070,24 +3555,13 @@ async function openContentVersions(entry, trigger) {
             `下载${kindText} ${entry.title || entry.project_id}`,
             'content',
             `正在解析 ${kindText} 文件…`,
-            async (id) => {
-              try {
-                const path = await call('download_content', {
-                  projectId: entry.project_id,
-                  versionId,
-                  kind,
-                  source,
-                  instanceId: inst.id,
-                });
-                const name = String(path).split(/[\\/]/).pop();
-                updateTask(id, 100, `已安装到实例：${name}`, 'done');
-                toast(`${kindText}下载完成：${name}`, 5000);
-              } catch (err) {
-                const msg = typeof err === 'string' ? err : (err && err.message) || '下载失败';
-                updateTask(id, 0, msg, 'failed');
-                toast(msg, 8000);
-                throw err;
-              }
+            {
+              type: 'content_install',
+              projectId: entry.project_id,
+              versionId,
+              kind,
+              source,
+              instanceId: inst.id,
             },
           );
         });
@@ -3377,23 +3851,9 @@ async function previewLocalModpack(path) {
 async function installLocalModpackPath(path) {
   if (!path) return;
   const name = String(path).split(/[\\/]/).pop() || '本地整合包';
-  enqueueTask(`安装本地整合包 ${name}`, 'modpack', '正在读取整合包…', async (taskId) => {
-    state.provisionChannel = 'modpack';
-    try {
-      const local = await call('install_local_modpack', { path });
-      state.localVersions = await call('list_local_versions');
-      state.selectedInstance = local.id;
-      updateTask(taskId, 100, '整合包安装完成，已加入启动页实例列表', 'done');
-      state.provisionChannel = '';
-      toast(`整合包已安装：${local.name}（可到启动页选择）`, 5000);
-      render();
-    } catch (err) {
-      const msg = typeof err === 'string' ? err : (err && err.message) || '安装失败';
-      updateTask(taskId, 0, msg, 'failed');
-      state.provisionChannel = '';
-      toast(msg, 8000);
-      throw err;
-    }
+  enqueueTask(`安装本地整合包 ${name}`, 'modpack', '正在读取整合包…', {
+    type: 'local_modpack_install',
+    path,
   });
 }
 
@@ -4019,11 +4479,11 @@ async function runLauncherCommand(raw) {
       const title = entry.title || query;
       const verb = toLocal ? '下载到本地' : '下载';
       const taskTitle = toLocal ? `下载${contentMatch[1]}到本地 ${title}` : `下载${contentMatch[1]} ${title}`;
-      const taskId = startTask(taskTitle, 'content', '正在解析下载地址…');
+      const taskId = startTask(taskTitle, 'content', '正在解析下载地址…', true);
       const params = { projectId: entry.project_id, versionId: ver.version_id, kind, source: 'modrinth' };
       const request = toLocal
-        ? call('download_content_export', params)
-        : call('download_content', { ...params, instanceId: inst.id });
+        ? call('download_content_export', { ...params, taskId })
+        : call('download_content', { ...params, instanceId: inst.id, taskId });
       request.then((result) => {
         const detail = toLocal ? `已保存到本地：${result}` : `已安装到 ${inst.name}`;
         updateTask(taskId, 100, detail, 'done');
@@ -4149,11 +4609,13 @@ function renderTasks(view) {
     const elapsed = t.finishedAt ? t.finishedAt - t.createdAt : Date.now() - t.createdAt;
     const status = t.status === 'done' ? '完成'
       : t.status === 'failed' ? '失败'
-        : t.status === 'queued' ? '排队中' : '进行中';
+        : t.status === 'cancelled' ? '已取消'
+          : t.status === 'queued' ? '排队中' : '进行中';
     const byteLine = taskByteLine(t);
-    const action = t.status === 'queued'
-      ? `<button class="btn secondary btn-sm" data-cancel-task="${esc(t.id)}">取消</button>`
-      : t.status === 'failed'
+    const canCancel = t.status === 'queued' || (t.status === 'running' && t.cancelable);
+    const action = canCancel
+      ? `<button class="btn secondary btn-sm" data-cancel-task="${esc(t.id)}">${t.status === 'running' ? '取消' : '取消排队'}</button>`
+      : (t.status === 'failed' || t.status === 'cancelled')
         ? `<button class="btn secondary btn-sm" data-retry-task="${esc(t.id)}">重试</button>`
         : '';
     return `
@@ -4171,7 +4633,7 @@ function renderTasks(view) {
     </div>`;
   }).join('') || '<div class="muted">暂无后台任务</div>';
   box.querySelectorAll('[data-cancel-task]').forEach((btn) => {
-    btn.onclick = () => cancelQueuedTask(btn.dataset.cancelTask);
+    btn.onclick = () => cancelTask(btn.dataset.cancelTask);
   });
   box.querySelectorAll('[data-retry-task]').forEach((btn) => {
     btn.onclick = () => retryTask(btn.dataset.retryTask);
@@ -4515,6 +4977,7 @@ async function init() {
   // 每分钟重新检测天气与时段，满足“背景每分钟刷新”的要求。
   setInterval(applyBackground, 60_000);
   render();
+  restoreDownloadQueue();
   // 启动后延迟检查，先让主界面渲染出来；无新版时完全静默。
   setTimeout(() => checkLauncherUpdate(false), 1200);
 }

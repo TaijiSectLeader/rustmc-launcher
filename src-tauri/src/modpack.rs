@@ -48,8 +48,13 @@ pub async fn install_modpack(
     project_id: String,
     version_id: String,
     source: String,
+    task_id: Option<String>,
 ) -> Result<LocalVersion, String> {
-    install_modpack_inner(&project_id, &version_id, &source, Some(&app)).await
+    crate::cancel::with_task(
+        task_id,
+        install_modpack_inner(&project_id, &version_id, &source, Some(&app)),
+    )
+    .await
 }
 
 pub async fn install_modpack_inner(
@@ -165,8 +170,13 @@ pub fn inspect_local_modpack(path: String) -> Result<ModpackInspect, String> {
 pub async fn install_local_modpack(
     app: tauri::AppHandle,
     path: String,
+    task_id: Option<String>,
 ) -> Result<LocalVersion, String> {
-    install_local_modpack_inner(&path, Some(&app)).await
+    crate::cancel::with_task(
+        task_id,
+        install_local_modpack_inner(&path, Some(&app)),
+    )
+    .await
 }
 
 pub async fn install_local_modpack_inner(
@@ -239,12 +249,14 @@ async fn install_pack_plan(
     let run_dir = crate::versions::instance_dir(&instance_id);
     // 安装中途失败时删除刚创建的半成品实例，避免启动页留下无法启动的条目。
     let outcome: Result<LocalVersion, String> = async {
+        crate::cancel::check()?;
         // 与 HMCL 一致：整合包需要的 Java 也由启动器准备，避免安装完成后
         // 因缺少 Java 21/25 而无法直接启动。已有精确版本时不会重复下载。
         if let Some(major) = crate::java::required_major(&plan.mc_version) {
             emit(app, "正在检查 Java 运行时", 0, 1, &format!("Java {major}"));
             crate::loaders::ensure_java(major).await?;
         }
+        crate::cancel::check()?;
         emit(
             app,
             &format!("正在安装 {} {}", plan.mc_version, plan.loader),
@@ -253,6 +265,7 @@ async fn install_pack_plan(
             &plan.name,
         );
         install_loader_for_plan(&plan, &instance_id, app).await?;
+        crate::cancel::check()?;
         fs::create_dir_all(&run_dir).map_err(|e| format!("创建实例目录失败：{e}"))?;
 
         // 4. 下载整合包内的所有模组 / 资源 / 配置。
@@ -280,6 +293,7 @@ async fn install_pack_plan(
                 })
                 .buffer_unordered(4);
             while let Some(result) = jobs.next().await {
+                crate::cancel::check()?;
                 let label = result?;
                 done += 1;
                 emit(app, "正在下载整合包文件", done, total, &label);
@@ -288,6 +302,7 @@ async fn install_pack_plan(
 
         // 5. 解压整合包内容（配置、模组、默认按键等）：Modrinth / CurseForge
         //    使用 overrides/，MultiMC 使用 .minecraft/，HMCL 使用 minecraft/。
+        crate::cancel::check()?;
         emit(app, "正在应用整合包覆盖文件", 0, 1, "");
         let extracted = extract_pack_content(
             archive,
@@ -295,6 +310,7 @@ async fn install_pack_plan(
             &plan.content_prefixes,
             &plan.skip_content,
         )?;
+        crate::cancel::check()?;
 
         // 6. 把实例显示名改成整合包名，并写一份整合包元信息，便于以后识别。
         let mut meta = crate::versions::load_instance(&instance_id)

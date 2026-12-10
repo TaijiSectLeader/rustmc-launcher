@@ -82,12 +82,14 @@ pub fn file_ok(path: &Path, expected_sha1: &str, expected_size: u64) -> bool {
 ///
 /// 用 `Range: bytes=0-0` 而不是 HEAD：部分 CDN 对 HEAD 返回 403/405。
 pub async fn probe(client: &reqwest::Client, url: &str) -> Result<RemoteMeta, String> {
+    crate::cancel::check()?;
     let resp = client
         .get(url)
         .header(reqwest::header::RANGE, "bytes=0-0")
         .send()
         .await
         .map_err(|e| format!("探测失败 {url}：{e}"))?;
+    crate::cancel::check()?;
 
     let status = resp.status();
     if status == reqwest::StatusCode::PARTIAL_CONTENT {
@@ -119,6 +121,7 @@ async fn download_stream_once(
     url: &str,
     part: &Path,
 ) -> Result<(), String> {
+    crate::cancel::check()?;
     let resp = client
         .get(url)
         .send()
@@ -130,10 +133,12 @@ async fn download_stream_once(
     let mut file = fs::File::create(part).map_err(|e| format!("创建临时文件失败：{e}"))?;
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
+        crate::cancel::check()?;
         let chunk = chunk.map_err(|e| format!("读取失败 {url}：{e}"))?;
         file.write_all(&chunk)
             .map_err(|e| format!("写入失败：{e}"))?;
     }
+    crate::cancel::check()?;
     file.flush().map_err(|e| e.to_string())
 }
 
@@ -142,11 +147,18 @@ async fn download_stream_once(
 async fn download_stream(client: &reqwest::Client, url: &str, part: &Path) -> Result<(), String> {
     let mut last_err = String::new();
     for attempt in 0..3 {
+        if crate::cancel::cancelled() {
+            let _ = fs::remove_file(part);
+            return Err(crate::cancel::CANCELED.to_string());
+        }
         match download_stream_once(client, url, part).await {
             Ok(()) => return Ok(()),
             Err(e) => {
                 last_err = e;
                 let _ = fs::remove_file(part);
+                if crate::cancel::is_cancel_error(&last_err) {
+                    return Err(last_err);
+                }
                 if attempt < 2 {
                     tokio::time::sleep(std::time::Duration::from_millis(500 * (attempt + 1))).await;
                 }
@@ -167,7 +179,12 @@ async fn download_segment(
     let want = end - start + 1;
     let mut last_err = String::new();
     for attempt in 0..3 {
+        if crate::cancel::cancelled() {
+            let _ = fs::remove_file(&part);
+            return Err(crate::cancel::CANCELED.to_string());
+        }
         let result = async {
+            crate::cancel::check()?;
             let resp = client
                 .get(url)
                 .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
@@ -181,11 +198,13 @@ async fn download_segment(
             let mut written = 0u64;
             let mut stream = resp.bytes_stream();
             while let Some(chunk) = stream.next().await {
+                crate::cancel::check()?;
                 let chunk = chunk.map_err(|e| format!("分片读取失败：{e}"))?;
                 written += chunk.len() as u64;
                 file.write_all(&chunk)
                     .map_err(|e| format!("分片写入失败：{e}"))?;
             }
+            crate::cancel::check()?;
             file.flush().map_err(|e| e.to_string())?;
             if written != want {
                 return Err(format!("分片长度不符：期望 {want} 实际 {written}"));
@@ -198,6 +217,9 @@ async fn download_segment(
             Err(e) => {
                 last_err = e;
                 let _ = fs::remove_file(&part);
+                if crate::cancel::is_cancel_error(&last_err) {
+                    return Err(last_err);
+                }
                 // 简单退避，避免瞬时故障直接失败。
                 tokio::time::sleep(std::time::Duration::from_millis(300 * (attempt + 1))).await;
             }
@@ -211,6 +233,7 @@ fn merge_parts(parts: &[PathBuf], dest: &Path) -> Result<(), String> {
     let mut out = fs::File::create(dest).map_err(|e| format!("创建合并文件失败：{e}"))?;
     let mut buf = vec![0u8; 256 * 1024];
     for part in parts {
+        crate::cancel::check()?;
         let mut f = fs::File::open(part).map_err(|e| format!("打开分片失败：{e}"))?;
         loop {
             let n = f.read(&mut buf).map_err(|e| e.to_string())?;
@@ -225,6 +248,7 @@ fn merge_parts(parts: &[PathBuf], dest: &Path) -> Result<(), String> {
 
 /// 校验并原子落盘。
 fn finalize(tmp: &Path, dest: &Path, sha1: &str, size: u64) -> Result<(), String> {
+    crate::cancel::check()?;
     let meta = fs::metadata(tmp).map_err(|e| format!("读取临时文件失败：{e}"))?;
     if size > 0 && meta.len() != size {
         let _ = fs::remove_file(tmp);
@@ -281,6 +305,7 @@ pub async fn fetch_to_file(
     expected_size: u64,
     threads: usize,
 ) -> Result<(), String> {
+    crate::cancel::check()?;
     if file_ok(dest, expected_sha1, expected_size) {
         return Ok(());
     }
@@ -332,7 +357,21 @@ pub async fn fetch_to_file(
     .buffer_unordered(clamp_threads(threads));
 
     while let Some(result) = stream.next().await {
-        result?;
+        if let Err(err) = result {
+            for (_, part) in &parts {
+                let _ = fs::remove_file(part);
+            }
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+    }
+
+    if let Err(err) = crate::cancel::check() {
+        for (_, part) in &parts {
+            let _ = fs::remove_file(part);
+        }
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
 
     let ordered: Vec<PathBuf> = {
@@ -344,7 +383,10 @@ pub async fn fetch_to_file(
     for p in &ordered {
         let _ = fs::remove_file(p);
     }
-    result?;
+    if let Err(err) = result {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
     finalize(&tmp, dest, expected_sha1, size)
 }
 
@@ -359,9 +401,17 @@ pub async fn fetch_to_file_any(
 ) -> Result<(), String> {
     let mut last_err = String::new();
     for url in urls {
+        if crate::cancel::cancelled() {
+            return Err(crate::cancel::CANCELED.to_string());
+        }
         match fetch_to_file(client, url, dest, expected_sha1, expected_size, threads).await {
             Ok(()) => return Ok(()),
-            Err(e) => last_err = e,
+            Err(e) => {
+                if crate::cancel::is_cancel_error(&e) {
+                    return Err(e);
+                }
+                last_err = e;
+            }
         }
     }
     if last_err.is_empty() {
@@ -447,5 +497,19 @@ mod tests {
         assert_eq!(clamp_threads(0), 1);
         assert_eq!(clamp_threads(64), 64);
         assert_eq!(clamp_threads(1000), MAX_THREADS);
+    }
+
+    #[tokio::test]
+    async fn fetch_stops_before_network_when_task_is_cancelled() {
+        let client = reqwest::Client::new();
+        let dest = std::env::temp_dir().join("mcw_cancel_test.jar");
+        let err = crate::cancel::with_task(Some("cancel-test".into()), async {
+            assert!(crate::cancel::cancel("cancel-test"));
+            fetch_to_file(&client, "https://example.invalid/a.jar", &dest, "", 0, 1).await
+        })
+        .await
+        .unwrap_err();
+        assert!(crate::cancel::is_cancel_error(&err), "应返回取消错误：{err}");
+        assert!(!dest.exists());
     }
 }
