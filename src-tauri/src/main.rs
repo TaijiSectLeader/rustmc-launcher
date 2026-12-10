@@ -100,6 +100,7 @@ pub fn run() {
             content::content_versions,
             content::plan_content_install,
             content::check_content_updates,
+            content::content_update_changelog,
             content::update_instance_content,
             content::download_content,
             content::download_content_export,

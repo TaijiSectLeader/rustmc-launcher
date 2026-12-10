@@ -1353,7 +1353,7 @@ fn build_export_manifest(meta: &LocalVersion) -> serde_json::Value {
         "game": "minecraft",
         "versionId": "1.0.0",
         "name": meta.name,
-        "summary": format!("由 MC 天气启动器导出的整合包 · MC {}", meta.mc_version),
+        "summary": format!("由 MC Weather Launcher 导出的整合包 · MC {}", meta.mc_version),
         "files": [],
         "dependencies": serde_json::Value::Object(dependencies),
     })
@@ -1386,7 +1386,7 @@ fn build_cf_export_manifest(meta: &LocalVersion) -> serde_json::Value {
         "manifestVersion": 1,
         "name": meta.name,
         "version": "1.0.0",
-        "author": "MC 天气启动器",
+        "author": "MC Weather Launcher",
         "files": [],
         "overrides": "overrides"
     })

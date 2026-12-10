@@ -563,6 +563,21 @@ body::before {
 }
 .content-tools .btn { min-width: 0; }
 .content-tools .dim { line-height: 1.5; }
+
+/* 内容更新：只在手动「检查更新」发现可更新项后出现，绝不在后台自动更新。 */
+.content-update-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid rgba(39, 214, 230, 0.35);
+  border-radius: 8px;
+  background: rgba(39, 214, 230, 0.06);
+}
+.content-update-bar .spacer { flex: 1; }
+.update-diff { color: #8fe7f0; font-size: 12px; margin-top: 2px; }
 .content-row { align-items: center; }
 .content-row .mgr-info { flex: 1; }
 .content-check {

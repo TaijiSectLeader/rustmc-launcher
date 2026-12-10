@@ -180,6 +180,9 @@ pub struct ContentVersion {
     /// 是否与当前实例的 MC 版本 / 加载器匹配。
     #[serde(default)]
     pub compatible: bool,
+    /// 平台提供的版本更新说明（可能是 Markdown / HTML）；没有则为空。
+    #[serde(default)]
+    pub changelog: String,
 }
 
 /// 加载器可用版本。

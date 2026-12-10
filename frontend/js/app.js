@@ -115,6 +115,43 @@ function toast(msg, duration = 2600) {
   toast._timer = setTimeout(() => t.classList.add('hidden'), duration);
 }
 
+// 应用内确认框。原生 window.confirm 在 WebKitGTK 下会先显示、却立刻返回 true，
+// 导致“二次确认”形同虚设，所以统一用这个 Promise 版本等用户真正点按钮。
+function askConfirm(title, message, confirmText = '继续') {
+  return new Promise((resolve) => {
+    const overlay = document.createElement('div');
+    overlay.className = 'modal-mask';
+    overlay.innerHTML = `
+      <div class="modal-card" style="width:min(560px,92vw);">
+        <div class="modal-title">${esc(title)}</div>
+        <div class="modal-body">
+          <div style="white-space:pre-wrap;line-height:1.7;">${esc(message)}</div>
+        </div>
+        <div class="modal-actions">
+          <button class="btn secondary" data-confirm="no">取消</button>
+          <button class="btn" data-confirm="yes">${esc(confirmText)}</button>
+        </div>
+      </div>`;
+    document.body.appendChild(overlay);
+    const finish = (value) => {
+      document.removeEventListener('keydown', onKey);
+      overlay.remove();
+      resolve(value);
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') finish(false);
+      if (e.key === 'Enter') finish(true);
+    };
+    document.addEventListener('keydown', onKey);
+    overlay.querySelector('[data-confirm="no"]').onclick = () => finish(false);
+    overlay.querySelector('[data-confirm="yes"]').onclick = () => finish(true);
+    overlay.addEventListener('click', (e) => {
+      if (e.target === overlay) finish(false);
+    });
+    overlay.querySelector('[data-confirm="yes"]').focus();
+  });
+}
+
 async function call(cmd, args = {}) {
   try {
     return await invoke(cmd, args);
@@ -1117,11 +1154,6 @@ async function openContentManager(instanceId, initialKind = 'mod') {
   const selected = new Set();
   // 已检查到的更新：key = kind:name，切换分类后仍保留。
   const updates = new Map();
-  mask.addEventListener('mcw-content-updated', (e) => {
-    const d = e.detail || {};
-    updates.delete(`${d.kind}:${d.name}`);
-    if (document.getElementById('content-list')) load();
-  });
 
   const mask = document.createElement('div');
   mask.id = 'modal-mask';
@@ -1148,6 +1180,13 @@ async function openContentManager(instanceId, initialKind = 'mod') {
           <button class="btn secondary btn-sm" id="content-batch-delete">批量删除</button>
           <span class="dim" id="content-sel-count"></span>
         </div>
+        <div class="content-update-bar hidden" id="content-update-bar">
+          <span class="dim" id="content-update-count"></span>
+          <span class="spacer"></span>
+          <button class="btn secondary btn-sm" id="content-select-updates">全选可更新</button>
+          <button class="btn secondary btn-sm" id="content-update-selected">更新选中</button>
+          <button class="btn btn-sm" id="content-update-all">一键更新全部</button>
+        </div>
         <div class="dim path-line" id="content-path" title="">正在解析实例目录…</div>
         <div class="dim" id="content-summary" style="margin-bottom:8px;">正在读取…</div>
         <div class="entry-list" id="content-list" style="overflow:auto;flex:1;min-height:120px;"></div>
@@ -1156,6 +1195,11 @@ async function openContentManager(instanceId, initialKind = 'mod') {
       <div class="content-drop-hint hidden" id="content-drop-hint">松开鼠标以导入文件</div>
     </div>`;
   document.body.appendChild(mask);
+  mask.addEventListener('mcw-content-updated', (e) => {
+    const d = e.detail || {};
+    updates.delete(`${d.kind}:${d.name}`);
+    if (document.getElementById('content-list')) load();
+  });
 
   const list = mask.querySelector('#content-list');
   const summary = mask.querySelector('#content-summary');
@@ -1167,8 +1211,104 @@ async function openContentManager(instanceId, initialKind = 'mod') {
   const batchDisable = mask.querySelector('#content-batch-disable');
   const batchDelete = mask.querySelector('#content-batch-delete');
   const selCount = mask.querySelector('#content-sel-count');
+  const updateBar = mask.querySelector('#content-update-bar');
+  const updateCount = mask.querySelector('#content-update-count');
+  const selectUpdatesBtn = mask.querySelector('#content-select-updates');
+  const updateSelectedBtn = mask.querySelector('#content-update-selected');
+  const updateAllBtn = mask.querySelector('#content-update-all');
   const dropHint = mask.querySelector('#content-drop-hint');
   let batchBusy = false;
+  let updateBusy = false;
+
+  const updatesForKind = () => [...updates.values()].filter((u) => u.kind === kind);
+  const updateNameSet = () => new Set(updatesForKind().map((u) => u.name));
+  const selectedUpdates = () => {
+    const names = updateNameSet();
+    return [...selected]
+      .filter((name) => names.has(name))
+      .map((name) => updates.get(`${kind}:${name}`))
+      .filter(Boolean);
+  };
+  const enqueueContentUpdate = (info) => {
+    enqueueTask(`更新${contentKindLabel(info.kind)} ${info.name}`, 'content', '正在下载新版本…', {
+      type: 'content_update',
+      instanceId,
+      kind: info.kind,
+      projectId: info.projectId,
+      versionId: info.latestVersionId,
+      source: info.source,
+      oldName: info.name,
+      latestName: info.latestName,
+    });
+  };
+  const updateHint = (info) => {
+    const parts = [`${info.currentName || info.currentVersionId} → ${info.latestName}`];
+    if (info.latestDate) parts.push(info.latestDate.slice(0, 10));
+    if (info.latestReleaseType) parts.push(info.latestReleaseType);
+    return parts.join(' · ');
+  };
+
+  const showContentNotes = async (info) => {
+    const overlay = document.createElement('div');
+    overlay.id = 'content-notes-mask';
+    overlay.className = 'modal-mask';
+    overlay.innerHTML = `
+      <div class="modal-card update-card" style="width:min(620px,94vw);">
+        <div class="modal-title">${esc(info.name)} · 更新说明</div>
+        <div class="modal-body">
+          <div class="update-meta">
+            <span>当前：${esc(info.currentName || info.currentVersionId)}</span>
+            <span>新版本：${esc(info.latestName)}</span>
+            ${info.latestDate ? `<span>发布时间：${esc(info.latestDate.slice(0, 10))}</span>` : ''}
+          </div>
+          <div class="update-notes" id="content-notes-body">正在读取更新说明…</div>
+        </div>
+        <div class="modal-actions"><button class="btn secondary" id="content-notes-close">关闭</button></div>
+      </div>`;
+    document.body.appendChild(overlay);
+    const close = () => overlay.remove();
+    overlay.querySelector('#content-notes-close').onclick = close;
+    overlay.addEventListener('click', (e) => { if (e.target === overlay) close(); });
+    const body = overlay.querySelector('#content-notes-body');
+    try {
+      let notes = info.latestChangelog || '';
+      if (!notes.trim()) {
+        notes = await call('content_update_changelog', {
+          projectId: info.projectId,
+          versionId: info.latestVersionId,
+          source: info.source,
+        });
+      }
+      body.innerHTML = notes.trim()
+        ? releaseNotesHtml(notes)
+        : '<span class="muted">这个版本没有提供更新说明，可以到项目页面查看。</span>';
+    } catch (err) {
+      body.innerHTML = `<span class="muted">${esc(typeof err === 'string' ? err : (err && err.message) || '读取更新说明失败')}</span>`;
+    }
+  };
+
+  const confirmAndUpdate = async (list, label) => {
+    const targets = (list || []).filter(Boolean);
+    if (!targets.length || updateBusy) return;
+    updateBusy = true;
+    const lines = targets.slice(0, 6).map((u) => `· ${u.name}：${updateHint(u)}`).join('\n');
+    const more = targets.length > 6 ? `\n…另有 ${targets.length - 6} 项` : '';
+    const ok = await askConfirm(
+      '确认更新',
+      `将${label} ${targets.length} 个内容：\n\n${lines}${more}\n\n` +
+      '更新会先下载新文件，成功后才删除旧版本；下载或校验失败会保留旧版本。继续吗？',
+      '继续更新'
+    );
+    if (!ok) {
+      updateBusy = false;
+      return;
+    }
+    for (const info of targets) enqueueContentUpdate(info);
+    updateBusy = false;
+    selected.clear();
+    updateSelectionUi();
+    toast(`已加入 ${targets.length} 个更新任务，可在任务页查看进度`, 6000);
+  };
 
   const updateSelectionUi = () => {
     const checks = list.querySelectorAll('[data-check]');
@@ -1192,6 +1332,20 @@ async function openContentManager(instanceId, initialKind = 'mod') {
       : kind === 'resourcepack' || kind === 'shader'
         ? '可拖拽 .zip 到这里；多选后支持批量删除'
         : '这个分类不支持本地文件导入';
+
+    const available = isLog() ? [] : updatesForKind();
+    const names = new Set(available.map((u) => u.name));
+    const chosen = [...selected].filter((name) => names.has(name));
+    updateBar.classList.toggle('hidden', !available.length);
+    updateCount.textContent = available.length ? `可更新 ${available.length} 项` : '';
+    selectUpdatesBtn.classList.toggle('hidden', !available.length);
+    selectUpdatesBtn.textContent = available.length && chosen.length === available.length
+      ? '取消选更新'
+      : '全选可更新';
+    updateSelectedBtn.textContent = chosen.length ? `更新选中 (${chosen.length})` : '更新选中';
+    updateSelectedBtn.disabled = batchBusy || !chosen.length;
+    updateAllBtn.textContent = available.length ? `一键更新全部 (${available.length})` : '一键更新全部';
+    updateAllBtn.disabled = batchBusy || !available.length;
   };
 
   const openDir = () => {
@@ -1249,7 +1403,7 @@ async function openContentManager(instanceId, initialKind = 'mod') {
       });
       list.querySelectorAll('[data-del-log]').forEach((btn) => {
         btn.onclick = async () => {
-          if (!window.confirm(`确定删除「${btn.dataset.delLog}」吗？此操作不可恢复。`)) return;
+          if (!(await askConfirm('删除日志', `确定删除「${btn.dataset.delLog}」吗？此操作不可恢复。`, '删除'))) return;
           btn.disabled = true;
           try {
             await call('delete_instance_log', {
@@ -1340,9 +1494,11 @@ async function openContentManager(instanceId, initialKind = 'mod') {
             <div class="mgr-info" style="min-width:0;">
               <div class="instance-name" style="font-size:13px;">${esc(it.name)}${it.enabled ? '' : '<span class="badge-ext">已禁用</span>'}${update ? '<span class="badge-ext">可更新</span>' : ''}</div>
               <div class="muted">${size}${it.source ? ` · ${esc(it.source)}` : ''}</div>
+              ${update ? `<div class="muted update-diff">${esc(updateHint(update))}</div>` : ''}
             </div>
             <div class="mgr-actions">
               ${update ? `<button class="btn btn-sm" data-update="${esc(it.name)}">更新</button>` : ''}
+              ${update ? `<button class="btn secondary btn-sm" data-notes="${esc(it.name)}">说明</button>` : ''}
               ${kind === 'mod' ? `<button class="btn secondary btn-sm" data-toggle="${esc(it.name)}" data-to="${it.enabled ? '0' : '1'}">${it.enabled ? '禁用' : '启用'}</button>` : ''}
               <button class="btn secondary btn-sm" data-del="${esc(it.name)}">删除</button>
             </div>
@@ -1376,21 +1532,18 @@ async function openContentManager(instanceId, initialKind = 'mod') {
           const name = btn.dataset.update;
           const info = updates.get(`${kind}:${name}`);
           if (!info) return;
-          enqueueTask(`更新${contentKindLabel(kind)} ${name}`, 'content', '正在下载新版本…', {
-            type: 'content_update',
-            instanceId,
-            kind,
-            projectId: info.projectId,
-            versionId: info.latestVersionId,
-            source: info.source,
-            oldName: name,
-            latestName: info.latestName,
-          });
+          enqueueContentUpdate(info);
+        };
+      });
+      list.querySelectorAll('[data-notes]').forEach((btn) => {
+        btn.onclick = () => {
+          const info = updates.get(`${kind}:${btn.dataset.notes}`);
+          if (info) showContentNotes(info);
         };
       });
       list.querySelectorAll('[data-del]').forEach((btn) => {
         btn.onclick = async () => {
-          if (!window.confirm(`确定删除「${btn.dataset.del}」吗？此操作不可恢复。`)) return;
+          if (!(await askConfirm('删除内容', `确定删除「${btn.dataset.del}」吗？此操作不可恢复。`, '删除'))) return;
           btn.disabled = true;
           try {
             await call('delete_instance_content', { instanceId, kind, name: btn.dataset.del });
@@ -1412,7 +1565,7 @@ async function openContentManager(instanceId, initialKind = 'mod') {
   const batchAction = async (action, enabled) => {
     const names = [...selected];
     if (!names.length || batchBusy) return;
-    if (action === 'delete' && !window.confirm(`确定删除选中的 ${names.length} 个${contentKindLabel(kind)}吗？此操作不可恢复。`)) return;
+    if (action === 'delete' && !(await askConfirm('批量删除', `确定删除选中的 ${names.length} 个${contentKindLabel(kind)}吗？此操作不可恢复。`, '删除'))) return;
     batchBusy = true;
     updateSelectionUi();
     try {
@@ -1455,6 +1608,21 @@ async function openContentManager(instanceId, initialKind = 'mod') {
     checks.forEach((cb) => { cb.checked = !all; });
     updateSelectionUi();
   };
+  selectUpdatesBtn.onclick = () => {
+    const names = updatesForKind().map((u) => u.name);
+    if (!names.length) return;
+    const all = names.every((name) => selected.has(name));
+    names.forEach((name) => {
+      if (all) selected.delete(name);
+      else selected.add(name);
+    });
+    list.querySelectorAll('[data-check]').forEach((cb) => {
+      cb.checked = selected.has(cb.dataset.check);
+    });
+    updateSelectionUi();
+  };
+  updateSelectedBtn.onclick = () => confirmAndUpdate(selectedUpdates(), '更新选中的');
+  updateAllBtn.onclick = () => confirmAndUpdate(updatesForKind(), '一键更新全部');
   batchEnable.onclick = () => batchAction('enable', true);
   batchDisable.onclick = () => batchAction('enable', false);
   batchDelete.onclick = () => batchAction('delete', false);

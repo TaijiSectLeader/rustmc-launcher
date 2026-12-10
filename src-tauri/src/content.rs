@@ -98,8 +98,12 @@ pub struct ContentUpdateInfo {
     pub kind: String,
     pub project_id: String,
     pub current_version_id: String,
+    /// 当前版本在平台上的显示名；查不到时回退为版本 ID。
+    pub current_name: String,
     pub latest_version_id: String,
     pub latest_name: String,
+    pub latest_date: String,
+    pub latest_release_type: String,
     pub source: String,
 }
 
@@ -560,6 +564,8 @@ struct ModrinthVersion {
     dependencies: Vec<ModrinthDependency>,
     #[serde(default)]
     files: Vec<ModrinthFile>,
+    #[serde(default)]
+    changelog: String,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -600,6 +606,12 @@ struct CfFileResponse {
 }
 
 #[derive(Debug, Deserialize)]
+struct CfChangelogResponse {
+    #[serde(default)]
+    data: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct CfFile {
     id: i64,
     #[serde(rename = "displayName", default)]
@@ -620,6 +632,8 @@ struct CfFile {
     dependencies: Vec<CfDependency>,
     #[serde(default)]
     hashes: Vec<CfHash>,
+    #[serde(default)]
+    changelog: String,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -698,6 +712,7 @@ fn map_modrinth_version(
             })
             .collect(),
         compatible: is_compatible(kind, &v.game_versions, &v.loaders, mc_version, loader),
+        changelog: v.changelog,
     })
 }
 
@@ -816,6 +831,7 @@ fn map_cf_file(v: CfFile, kind: &str, mc_version: &str, loader: &str) -> Option<
             })
             .collect(),
         compatible: is_compatible(kind, &v.game_versions, &project_loaders, mc_version, loader),
+        changelog: v.changelog,
     })
 }
 
@@ -1936,6 +1952,26 @@ fn file_label(path: &str) -> String {
         .unwrap_or_else(|| path.to_string())
 }
 
+/// 在所有兼容版本里挑出“比当前版本更新”的最新版本。
+///
+/// 不能只取列表里第一个与当前 ID 不同的版本：Modrinth / CurseForge 返回的
+/// 顺序不保证是严格时间倒序，当前版本恰好是最新时，第一个不同项往往是旧版。
+/// 这里用发布日期比较，避免把“更新”做成降级。
+fn latest_newer_version(versions: &[ContentVersion], current_id: &str) -> Option<ContentVersion> {
+    // 找不到当前版本时不要猜：平台可能只返回最近 50 个文件，盲目取“最新”
+    // 可能在旧版本上触发降级。宁可这次不提示，也不装错版本。
+    let current_date = versions
+        .iter()
+        .find(|v| v.version_id == current_id)
+        .map(|v| v.date.as_str())?;
+    versions
+        .iter()
+        .filter(|v| v.compatible && v.version_id != current_id)
+        .filter(|v| v.date.as_str() > current_date)
+        .max_by(|a, b| a.date.cmp(&b.date))
+        .cloned()
+}
+
 /// 检查实例内已安装内容的可用更新。
 #[tauri::command]
 pub async fn check_content_updates(instance_id: String) -> Result<Vec<ContentUpdateInfo>, String> {
@@ -1945,7 +1981,7 @@ pub async fn check_content_updates(instance_id: String) -> Result<Vec<ContentUpd
     let index = load_meta_index(&run_dir);
     let client = content_client()?;
     let mut out = Vec::new();
-    for item in index.values().take(40) {
+    for item in index.values() {
         if !matches!(item.kind.as_str(), "mod" | "resourcepack" | "shader")
             || item.project_id.is_empty()
             || item.source.is_empty()
@@ -1981,25 +2017,110 @@ pub async fn check_content_updates(instance_id: String) -> Result<Vec<ContentUpd
             )
             .await
         };
-        let Ok(mut versions) = versions else {
+        let Ok(versions) = versions else {
             continue;
         };
-        let latest = versions
-            .drain(..)
-            .find(|v| v.compatible && v.version_id != item.version_id);
+        let current_name = versions
+            .iter()
+            .find(|v| v.version_id == item.version_id)
+            .map(|v| v.name.clone())
+            .unwrap_or_else(|| item.version_id.clone());
+        let latest = latest_newer_version(&versions, &item.version_id);
         if let Some(latest) = latest {
             out.push(ContentUpdateInfo {
                 name: item.file_name.clone(),
                 kind: item.kind.clone(),
                 project_id: item.project_id.clone(),
                 current_version_id: item.version_id.clone(),
+                current_name,
                 latest_version_id: latest.version_id,
                 latest_name: latest.name,
+                latest_date: latest.date,
+                latest_release_type: latest.release_type,
                 source: item.source.clone(),
             });
         }
     }
     Ok(out)
+}
+
+/// 读取某个版本的更新说明。Modrinth 直接返回 Markdown；CurseForge 的
+/// changelog 是 HTML，这里去掉标签后按纯文本展示，避免前端注入。
+#[tauri::command]
+pub async fn content_update_changelog(
+    project_id: String,
+    version_id: String,
+    source: String,
+) -> Result<String, String> {
+    let client = content_client()?;
+    if source.eq_ignore_ascii_case("curseforge") || source.eq_ignore_ascii_case("cf") {
+        let url = format!("{CF_BASE}/mods/{project_id}/files/{version_id}/changelog");
+        let resp = client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| format!("CurseForge 更新说明请求失败：{e}"))?;
+        // 当前 MCIM 镜像没有实现 changelog 子接口，返回 404 时按“没有说明”处理，
+        // 不要让用户看到一个报错弹窗。
+        if !resp.status().is_success() {
+            return Ok(String::new());
+        }
+        let body: CfChangelogResponse = resp
+            .json()
+            .await
+            .map_err(|e| format!("CurseForge 更新说明解析失败：{e}"))?;
+        return Ok(strip_html_basic(&body.data));
+    }
+    let url = format!("https://api.modrinth.com/v2/version/{version_id}");
+    let version: ModrinthVersion = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("Modrinth 更新说明请求失败：{e}"))?
+        .error_for_status()
+        .map_err(|e| format!("Modrinth 更新说明请求失败：{e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("Modrinth 更新说明解析失败：{e}"))?;
+    Ok(version.changelog)
+}
+
+/// 去掉 CurseForge changelog 里的 HTML 标签，保留段落和列表换行。
+fn strip_html_basic(input: &str) -> String {
+    let mut text = input.to_string();
+    for (from, to) in [
+        ("<br />", "\n"),
+        ("<br/>", "\n"),
+        ("<br>", "\n"),
+        ("</p>", "\n"),
+        ("</li>", "\n"),
+        ("<li>", "• "),
+        ("</div>", "\n"),
+    ] {
+        text = text.replace(from, to);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut depth = 0usize;
+    for ch in text.chars() {
+        match ch {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
 }
 
 /// 更新一个已安装内容：先下载新版本，成功后再删除旧文件，失败不会破坏旧版本。
@@ -2680,6 +2801,37 @@ pub fn import_local(kind: String, path: String) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn html_changelog_is_stripped() {
+        let text = strip_html_basic(
+            "<p>修复崩溃 &amp; 优化性能</p><ul><li>兼容 1.21</li><li>更新依赖</li></ul>",
+        );
+        assert!(text.contains("修复崩溃 & 优化性能"));
+        assert!(text.contains("• 兼容 1.21"));
+        assert!(!text.contains('<'));
+    }
+
+    #[test]
+    fn update_picker_never_downgrades() {
+        let version = |id: &str, date: &str, compatible: bool| ContentVersion {
+            version_id: id.into(),
+            date: date.into(),
+            compatible,
+            ..Default::default()
+        };
+        let versions = vec![
+            version("new", "2026-12-05T00:00:00Z", true),
+            version("old", "2026-12-01T00:00:00Z", true),
+            version("incompatible", "2026-12-10T00:00:00Z", false),
+        ];
+        assert_eq!(
+            latest_newer_version(&versions, "old").unwrap().version_id,
+            "new"
+        );
+        assert!(latest_newer_version(&versions, "new").is_none());
+        assert!(latest_newer_version(&versions, "missing").is_none());
+    }
 
     #[tokio::test]
     #[ignore = "需要联网访问 CurseForge 镜像"]
