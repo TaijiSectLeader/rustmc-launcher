@@ -26,9 +26,11 @@
 
 ## 产物
 
-- `MC Weather Launcher_0.7.0_amd64.AppImage`
-- `mc-weather-launcher_0.7.0_amd64.deb`
-- `mc-weather-launcher`（Linux 裸二进制）
-- Windows `setup.exe` / `.msi`、macOS x64 / aarch64 `.dmg` 由 GitHub Actions 构建。
+- `MC.Weather.Launcher_0.7.0_amd64.AppImage`
+- `MC.Weather.Launcher_0.7.0_amd64.deb`
+- `mc-weather-launcher_0.7.0_linux-x86_64`（Linux 裸二进制）
+- `MC.Weather.Launcher_0.7.0_x64-setup.exe` / `MC.Weather.Launcher_0.7.0_x64_en-US.msi`（Windows）
+- `MC.Weather.Launcher_0.7.0_x64.dmg` / `MC.Weather.Launcher_0.7.0_aarch64.dmg`（macOS）
 
+全部平台由 GitHub Actions 的 v0.7.0 tag 构建，Linux AppImage 已在 Xvfb 下实测启动并显示 1240×780。
 完整校验值见发布页 `SHA256SUMS-0.7.0.txt`。
