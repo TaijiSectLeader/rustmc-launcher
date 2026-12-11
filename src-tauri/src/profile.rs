@@ -188,7 +188,7 @@ fn decode_png(png_base64: &str) -> Result<Vec<u8>, String> {
         .decode(payload.as_bytes())
         .map_err(|e| format!("皮肤 Base64 解码失败：{e}"))?;
     if bytes.len() > MAX_SKIN_BYTES {
-        return Err("皮肤文件不能超过 4 MB".into());
+        return Err("皮肤文件不能超过 24 KB".into());
     }
     Ok(bytes)
 }
