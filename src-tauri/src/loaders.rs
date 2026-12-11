@@ -464,7 +464,7 @@ pub(crate) fn safe_instance_id(raw: &str, fallback: &str) -> String {
 /// OptiFine 安装器自带 `optifine.Patcher`：用原版客户端 jar 做输入，
 /// 输出一个包含补丁类与 OptiFine 类的库 jar。启动时走 launchwrapper +
 /// `--tweakClass optifine.OptiFineTweaker`，与官方安装器的结果一致。
-async fn install_optifine(
+pub(crate) async fn install_optifine(
     mc_version: &str,
     optifine_version: &str,
     instance_id: Option<&str>,
@@ -511,14 +511,23 @@ async fn download_optifine_installer(
     ))
 }
 
-async fn install_optifine_into_staging(
+struct OptifinePatch {
+    patched_path: PathBuf,
+    installer_path: PathBuf,
+    lib_version: String,
+    vanilla_id: String,
+    vanilla_jar: PathBuf,
+    installer_url: String,
+}
+
+/// 下载 OptiFine 安装器并运行 `optifine.Patcher`，产出可供 Forge 当模组、
+/// 或供原版 launchwrapper 使用的补丁 jar。
+async fn prepare_optifine_patch(
     mc_version: &str,
     optifine_version: &str,
-    instance_id: Option<&str>,
-    display_name: Option<&str>,
     app: Option<&tauri::AppHandle>,
     staging: &Path,
-) -> Result<LocalVersion, String> {
+) -> Result<OptifinePatch, String> {
     let (kind, patch) = optifine_parts(optifine_version)
         .ok_or_else(|| format!("OptiFine 版本格式不正确：{optifine_version}"))?;
     let required = crate::java::required_major(mc_version).unwrap_or(17);
@@ -605,6 +614,78 @@ async fn install_optifine_into_staging(
             read_tail(&log_path, 1800)
         ));
     }
+    Ok(OptifinePatch {
+        patched_path,
+        installer_path,
+        lib_version,
+        vanilla_id: vanilla.local.id,
+        vanilla_jar,
+        installer_url,
+    })
+}
+
+/// 把 OptiFine 补丁 jar 作为普通模组装进 Forge 实例的 mods 目录。
+///
+/// Forge 版 OptiFine 的补丁 jar 本身带 `META-INF/mods.toml` 和
+/// `OptiFineForgeTweaker`，放进 mods 后由 Forge 加载，不能再叠加
+/// launchwrapper tweaker，否则会和 Forge 的启动链冲突。
+pub(crate) async fn install_optifine_mod(
+    mc_version: &str,
+    optifine_version: &str,
+    instance_id: &str,
+    app: Option<&tauri::AppHandle>,
+) -> Result<(), String> {
+    let staging = crate::paths::root_dir()
+        .join("cache")
+        .join(format!("optifine-mod-{}", unique_suffix()));
+    let result = async {
+        let patch = prepare_optifine_patch(mc_version, optifine_version, app, &staging).await?;
+        let mods = versions::instance_dir(instance_id).join("mods");
+        fs::create_dir_all(&mods).map_err(|e| format!("创建模组目录失败：{e}"))?;
+        // 只清掉同名前缀的旧 OptiFine，避免升级后两个版本同时被 Forge 加载。
+        if let Ok(entries) = fs::read_dir(&mods) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.to_ascii_lowercase().starts_with("optifine-")
+                    && name.to_ascii_lowercase().ends_with(".jar")
+                {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+        let dest = mods.join(format!("OptiFine-{}.jar", patch.lib_version));
+        fs::copy(&patch.patched_path, &dest)
+            .map_err(|e| format!("复制 OptiFine 到 mods 失败：{e}"))?;
+        emit_loader(
+            app,
+            "OptiFine 模组已加入整合包",
+            &format!("OptiFine {optifine_version}"),
+        );
+        Ok(())
+    }
+    .await;
+    let _ = fs::remove_dir_all(&staging);
+    result
+}
+
+async fn install_optifine_into_staging(
+    mc_version: &str,
+    optifine_version: &str,
+    instance_id: Option<&str>,
+    display_name: Option<&str>,
+    app: Option<&tauri::AppHandle>,
+    staging: &Path,
+) -> Result<LocalVersion, String> {
+    let OptifinePatch {
+        patched_path,
+        installer_path,
+        lib_version,
+        vanilla_id,
+        vanilla_jar,
+        installer_url,
+    } = prepare_optifine_patch(mc_version, optifine_version, app, staging).await?;
+    let lib_rel = format!("optifine/OptiFine/{lib_version}/OptiFine-{lib_version}.jar");
+    let lib_root = crate::paths::libraries_dir();
 
     let mut libraries = vec![optifine_local_library(
         &format!("optifine:OptiFine:{lib_version}"),
@@ -665,7 +746,7 @@ async fn install_optifine_into_staging(
     )
     .map_err(|e| format!("写入 OptiFine 版本 JSON 失败：{e}"))?;
 
-    let jar_name = format!("{}.jar", vanilla.local.id);
+    let jar_name = format!("{vanilla_id}.jar");
     fs::copy(&vanilla_jar, dir.join(&jar_name)).map_err(|e| format!("复制原版客户端失败：{e}"))?;
 
     let meta = InstanceMeta {
@@ -1328,6 +1409,69 @@ mod tests {
                 assert!(std::path::Path::new(entry).exists(), "缺少依赖：{entry}");
             }
             println!("OptiFine {version} 安装完成，classpath 正常");
+        });
+    }
+
+    /// 端到端安装 Forge + OptiFine：Forge 实例 + mods 里的 OptiFine 补丁 jar，
+    /// 并实际启动一次，确认 Forge 能加载 OptiFine。
+    #[test]
+    #[ignore = "需要联网安装 Forge 与 OptiFine，并需要图形环境启动游戏"]
+    fn e2e_install_forge_with_optifine() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let id = format!("e2e-forge-optifine-{}", unique_suffix());
+            install_loader_named(
+                "forge",
+                "1.20.1",
+                "47.2.19",
+                Some(&id),
+                Some("E2E Forge OptiFine"),
+                None,
+            )
+            .await
+            .expect("Forge 安装失败");
+            install_optifine_mod("1.20.1", "HD_U_I6", &id, None)
+                .await
+                .expect("OptiFine 模组安装失败");
+
+            let jar = versions::instance_dir(&id)
+                .join("mods")
+                .join("OptiFine-1.20.1_HD_U_I6.jar");
+            assert!(jar.is_file(), "mods 里没有 OptiFine jar：{}", jar.display());
+            let file = fs::File::open(&jar).unwrap();
+            let mut archive = zip::ZipArchive::new(file).unwrap();
+            assert!(
+                archive.by_name("META-INF/mods.toml").is_ok(),
+                "OptiFine jar 没有 Forge mods.toml"
+            );
+
+            let uuid = crate::accounts::offline_uuid("Steve");
+            let prov = crate::provision::provision(&id, "Steve", &uuid, None)
+                .await
+                .expect("Forge + OptiFine 依赖供给失败");
+            let java = crate::java::download_jre_inner(17).await.expect("JRE 17 下载失败");
+            let dir = versions::instance_dir(&id);
+            let mut cmd = crate::launch::build_command(&java, &prov, 1024, 2048, "", None);
+            cmd.current_dir(&dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = cmd.spawn().expect("启动进程失败");
+            std::thread::sleep(std::time::Duration::from_secs(75));
+            let running = child.try_wait().ok().flatten().is_none();
+            let _ = child.kill();
+            let _ = child.wait();
+
+            let log = std::fs::read_to_string(dir.join("logs/latest.log")).unwrap_or_default();
+            println!("进程仍在运行：{running}");
+            for line in log.lines().take(40) {
+                println!("[log] {line}");
+            }
+            assert!(running, "Forge + OptiFine 实例启动后立即退出");
+            assert!(
+                log.to_lowercase().contains("optifine"),
+                "日志里没有 OptiFine，Forge 未加载 mods 中的补丁 jar"
+            );
         });
     }
 

@@ -21,6 +21,9 @@ struct PackPlan {
     mc_version: String,
     loader: String,
     loader_version: String,
+    /// MultiMC / HMCL 导出包里单独声明的 OptiFine 版本。
+    /// Forge 组合包会把它作为模组放进 mods；纯 OptiFine 包则走独立安装。
+    optifine_version: Option<String>,
     files: Vec<PackFile>,
     /// 需要解压到实例根目录的压缩包前缀（Modrinth: overrides/；
     /// MultiMC: .minecraft/；HMCL: minecraft/）。
@@ -312,23 +315,48 @@ async fn install_pack_plan(
         )?;
         crate::cancel::check()?;
 
+        // Forge + OptiFine：必须等整合包覆盖文件解压完再放 OptiFine，
+        // 否则包内自带的 OptiFine 会在解压时覆盖或并存，导致重复加载。
+        if plan.loader.eq_ignore_ascii_case("forge")
+            && let Some(optifine) = &plan.optifine_version
+        {
+            crate::loaders::install_optifine_mod(
+                &plan.mc_version,
+                optifine,
+                &instance_id,
+                app,
+            )
+            .await?;
+        }
+
         // 6. 把实例显示名改成整合包名，并写一份整合包元信息，便于以后识别。
         let mut meta = crate::versions::load_instance(&instance_id)
             .ok_or_else(|| "整合包实例登记失败：找不到 instance.json".to_string())?;
         meta.local.name = plan.name.clone();
         meta.local.version_type = "release".into();
-        meta.local.loader = plan.loader.clone();
-        meta.local.loader_version = plan.loader_version.clone();
+        let optifine_only = plan.loader.eq_ignore_ascii_case("vanilla")
+            && plan.optifine_version.is_some();
+        meta.local.loader = if optifine_only {
+            "OptiFine".to_string()
+        } else {
+            plan.loader.clone()
+        };
+        meta.local.loader_version = if optifine_only {
+            plan.optifine_version.clone().unwrap_or_default()
+        } else {
+            plan.loader_version.clone()
+        };
         crate::versions::save_instance(&meta)?;
         let info = serde_json::json!({
-            "name": plan.name,
-            "version": plan.version,
+            "name": plan.name.clone(),
+            "version": plan.version.clone(),
             "project_id": project_id,
             "version_id": version_id,
             "source": source,
-            "minecraft": plan.mc_version,
-            "loader": plan.loader,
-            "loader_version": plan.loader_version,
+            "minecraft": plan.mc_version.clone(),
+            "loader": meta.local.loader.clone(),
+            "loader_version": meta.local.loader_version.clone(),
+            "optifine_version": plan.optifine_version.clone(),
             "files": plan.files.len() + extracted,
         });
         let _ = fs::write(
@@ -353,9 +381,19 @@ async fn install_loader_for_plan(
     app: Option<&tauri::AppHandle>,
 ) -> Result<LocalVersion, String> {
     if plan.loader.eq_ignore_ascii_case("vanilla") {
+        if let Some(optifine) = &plan.optifine_version {
+            return crate::loaders::install_optifine(
+                &plan.mc_version,
+                optifine,
+                Some(instance_id),
+                Some(&plan.name),
+                app,
+            )
+            .await;
+        }
         return install_vanilla_instance(plan, instance_id, app).await;
     }
-    crate::loaders::install_loader_named(
+    let local = crate::loaders::install_loader_named(
         &plan.loader,
         &plan.mc_version,
         &plan.loader_version,
@@ -363,7 +401,16 @@ async fn install_loader_for_plan(
         Some(&plan.name),
         app,
     )
-    .await
+    .await?;
+    if let Some(optifine) = &plan.optifine_version
+        && !plan.loader.eq_ignore_ascii_case("forge")
+    {
+        return Err(format!(
+            "整合包同时声明了 {} 和 OptiFine {optifine}；当前只支持 Forge / 原版 + OptiFine。",
+            plan.loader
+        ));
+    }
+    Ok(local)
 }
 
 /// 原版整合包：复制原版版本 JSON / jar，建立独立实例。
@@ -460,7 +507,7 @@ fn parse_multimc(zip: &mut zip::ZipArchive<fs::File>, archive: &Path) -> Result<
         .ok_or_else(|| "MultiMC 整合包没有声明 net.minecraft 组件".to_string())?;
 
     let mut loaders: Vec<(String, String)> = Vec::new();
-    let mut optifine = false;
+    let mut optifine: Option<String> = None;
     for component in &pack.components {
         let uid = component.uid.to_ascii_lowercase();
         let version = component.version.trim();
@@ -486,7 +533,10 @@ fn parse_multimc(zip: &mut zip::ZipArchive<fs::File>, archive: &Path) -> Result<
                 loaders.push((loader.to_string(), loader_version));
             }
         } else if uid == "net.optifine" || uid == "optifine" {
-            optifine = true;
+            if version.is_empty() {
+                return Err("MultiMC 整合包的 net.optifine 组件没有版本号".into());
+            }
+            optifine = Some(normalize_optifine_version(version, &mc_version));
         }
     }
 
@@ -504,9 +554,7 @@ fn parse_multimc(zip: &mut zip::ZipArchive<fs::File>, archive: &Path) -> Result<
         .into_iter()
         .next()
         .unwrap_or_else(|| ("Vanilla".to_string(), String::new()));
-    if optifine {
-        return Err("这个 MultiMC 整合包包含 OptiFine 组件；当前版本暂不支持安装 OptiFine，请先在 MultiMC 中移除 OptiFine 后重新导出。".into());
-    }
+    validate_optifine_combo(&loader, &optifine)?;
 
     let name = read_zip_text(zip, "instance.cfg", 1024 * 1024)
         .ok()
@@ -524,6 +572,7 @@ fn parse_multimc(zip: &mut zip::ZipArchive<fs::File>, archive: &Path) -> Result<
         mc_version,
         loader,
         loader_version,
+        optifine_version: optifine,
         files: Vec::new(),
         content_prefixes: vec![if zip_has_prefix(zip, ".minecraft/") {
             ".minecraft/"
@@ -569,7 +618,7 @@ fn parse_hmcl(meta_text: &str, pack_text: &str, archive: &Path) -> Result<PackPl
         return Err("HMCL 整合包没有声明 Minecraft 版本（modpack.json.gameVersion 与 minecraft/pack.json 都为空）".into());
     }
 
-    let (loader, loader_version) = detect_hmcl_loader(&pack, &mc_version)?;
+    let (loader, loader_version, optifine) = detect_hmcl_loader(&pack, &mc_version)?;
     let name = if meta.name.trim().is_empty() {
         archive_stem(archive)
     } else {
@@ -582,6 +631,7 @@ fn parse_hmcl(meta_text: &str, pack_text: &str, archive: &Path) -> Result<PackPl
         mc_version,
         loader,
         loader_version,
+        optifine_version: optifine,
         files: Vec::new(),
         content_prefixes: vec!["minecraft/"],
         skip_content: vec!["pack.json"],
@@ -603,9 +653,9 @@ struct HmclMeta {
 fn detect_hmcl_loader(
     pack: &serde_json::Value,
     mc_version: &str,
-) -> Result<(String, String), String> {
+) -> Result<(String, String, Option<String>), String> {
     let mut found: Vec<(String, String)> = Vec::new();
-    let mut optifine = false;
+    let mut optifine: Option<String> = None;
 
     if let Some(libraries) = pack.get("libraries").and_then(|v| v.as_array()) {
         for library in libraries {
@@ -637,15 +687,15 @@ fn detect_hmcl_loader(
             } else if group.eq_ignore_ascii_case("optifine")
                 || artifact.eq_ignore_ascii_case("OptiFine")
             {
-                optifine = true;
+                optifine = Some(normalize_optifine_version(version, mc_version));
             }
         }
     }
 
-    // 部分 HMCL 版本把组件写在 patches 里，libraries 可能被精简。
-    if found.is_empty()
-        && let Some(patches) = pack.get("patches").and_then(|v| v.as_array())
-    {
+    // 部分 HMCL 版本把组件写在 patches 里，libraries 可能被精简；
+    // 也有整合包把 Forge 放 libraries、OptiFine 放 patches，因此不能只在
+    // found 为空时扫描 patches。
+    if let Some(patches) = pack.get("patches").and_then(|v| v.as_array()) {
         for patch in patches {
             let Some(id) = patch.get("id").and_then(|v| v.as_str()) else {
                 continue;
@@ -673,7 +723,11 @@ fn detect_hmcl_loader(
                     ));
                 }
             } else if id.starts_with("net.optifine") || id.starts_with("optifine") {
-                optifine = true;
+                let version = patch.get("version").and_then(|v| v.as_str()).unwrap_or("");
+                if version.is_empty() {
+                    return Err("HMCL 整合包的 OptiFine patch 没有版本号".into());
+                }
+                optifine = Some(normalize_optifine_version(version, mc_version));
             }
         }
     }
@@ -688,13 +742,13 @@ fn detect_hmcl_loader(
                 .join(" + ")
         ));
     }
-    if optifine {
-        return Err("这个 HMCL 整合包包含 OptiFine 组件；当前版本暂不支持安装 OptiFine，请先在 HMCL 中移除 OptiFine 后重新导出。".into());
-    }
-    if found.is_empty() {
-        return Ok(("Vanilla".to_string(), String::new()));
-    }
-    Ok(found.remove(0))
+    let (loader, loader_version) = if found.is_empty() {
+        ("Vanilla".to_string(), String::new())
+    } else {
+        found.remove(0)
+    };
+    validate_optifine_combo(&loader, &optifine)?;
+    Ok((loader, loader_version, optifine))
 }
 
 fn normalize_loader_version(loader: &str, version: &str, mc_version: &str) -> String {
@@ -706,6 +760,42 @@ fn normalize_loader_version(loader: &str, version: &str, mc_version: &str) -> St
     } else {
         version.to_string()
     }
+}
+
+/// MultiMC / HMCL 可能把 OptiFine 版本写成 `1.20.1_HD_U_I6`、
+/// `1.20.1-HD_U_I6` 或直接 `HD_U_I6`，统一成 BMCLAPI 需要的短版本。
+fn normalize_optifine_version(version: &str, mc_version: &str) -> String {
+    let mut value = version.trim();
+    for prefix in [format!("{mc_version}_"), format!("{mc_version}-")] {
+        if let Some(rest) = value.strip_prefix(&prefix) {
+            value = rest;
+            break;
+        }
+    }
+    value.to_string()
+}
+
+/// OptiFine 只能以两种方式与整合包组合：
+/// - Forge：OptiFine 作为普通模组放进 mods；
+/// - 原版：使用 OptiFine 自己的 launchwrapper profile。
+///
+/// Fabric / Quilt 需要 OptiFabric 兼容层，NeoForge 没有可用组合，直接拒绝，
+/// 避免装出一个启动必崩的实例。
+fn validate_optifine_combo(loader: &str, optifine: &Option<String>) -> Result<(), String> {
+    let Some(version) = optifine else {
+        return Ok(());
+    };
+    if loader.eq_ignore_ascii_case("forge") || loader.eq_ignore_ascii_case("vanilla") {
+        return Ok(());
+    }
+    if loader.eq_ignore_ascii_case("neoforge") {
+        return Err(format!(
+            "整合包同时声明了 NeoForge 和 OptiFine {version}；OptiFine 不支持 NeoForge，请改用 Forge 版整合包或移除 OptiFine。"
+        ));
+    }
+    Err(format!(
+        "整合包同时声明了 {loader} 和 OptiFine {version}；Fabric / Quilt 需要 OptiFabric 兼容层，当前版本只支持 Forge / 原版 + OptiFine。请改用 Forge 版整合包，或移除 OptiFine 后安装 Iris / Embeddium。"
+    ))
 }
 
 fn archive_stem(archive: &Path) -> String {
@@ -860,6 +950,7 @@ fn parse_modrinth(text: &str) -> Result<PackPlan, String> {
         mc_version,
         loader,
         loader_version,
+        optifine_version: None,
         files,
         content_prefixes: vec!["overrides/", "client-overrides/"],
         skip_content: Vec::new(),
@@ -960,6 +1051,7 @@ fn parse_curseforge(text: &str) -> Result<PackPlan, String> {
         mc_version: manifest.minecraft.version,
         loader: loader.to_string(),
         loader_version: loader_version.to_string(),
+        optifine_version: None,
         files,
         content_prefixes: vec!["overrides/"],
         skip_content: Vec::new(),
@@ -1845,7 +1937,7 @@ mod tests {
     }
 
     #[test]
-    fn multimc_pack_rejects_optifine_even_with_forge() {
+    fn multimc_pack_accepts_forge_with_optifine() {
         let root = std::env::temp_dir().join(format!(
             "mc-multimc-optifine-{}-{}",
             std::process::id(),
@@ -1860,23 +1952,59 @@ mod tests {
                 r#"{"formatVersion":1,"components":[{"uid":"net.minecraft","version":"1.20.1"},{"uid":"net.minecraftforge","version":"47.2.0"},{"uid":"net.optifine","version":"HD_U_I5"}]}"#,
             )],
         );
+        let plan = parse_pack(&archive).expect("Forge + OptiFine 应能解析");
+        assert_eq!(plan.loader, "Forge");
+        assert_eq!(plan.optifine_version.as_deref(), Some("HD_U_I5"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hmcl_pack_accepts_optifine_only() {
+        let meta = r#"{"name":"OptiFine Pack","gameVersion":"1.20.1"}"#;
+        let pack =
+            r#"{"id":"1.20.1","libraries":[{"name":"net.optifine:OptiFine:1.20.1_HD_U_I5"}]}"#;
+        let plan = parse_hmcl(meta, pack, Path::new("OptiFine.zip")).expect("纯 OptiFine 应能解析");
+        assert_eq!(plan.loader, "Vanilla");
+        assert_eq!(plan.optifine_version.as_deref(), Some("HD_U_I5"));
+    }
+
+    #[test]
+    fn multimc_pack_rejects_fabric_with_optifine() {
+        let root = std::env::temp_dir().join(format!(
+            "mc-multimc-optifine-fabric-{}-{}",
+            std::process::id(),
+            crate::versions::chrono_like_now_reexport()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let archive = root.join("OptiFine-Fabric.zip");
+        make_test_zip(
+            &archive,
+            &[(
+                "mmc-pack.json",
+                r#"{"formatVersion":1,"components":[{"uid":"net.minecraft","version":"1.20.1"},{"uid":"net.fabricmc.fabric-loader","version":"0.15.11"},{"uid":"net.optifine","version":"1.20.1_HD_U_I5"}]}"#,
+            )],
+        );
         let err = parse_pack(&archive).unwrap_err();
         assert!(
-            err.contains("OptiFine"),
-            "应明确提示不支持 OptiFine，实际：{err}"
+            err.contains("OptiFabric"),
+            "应明确说明 Fabric 需要 OptiFabric，实际：{err}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn hmcl_pack_rejects_optifine_only() {
-        let meta = r#"{"name":"OptiFine Pack","gameVersion":"1.20.1"}"#;
-        let pack =
-            r#"{"id":"1.20.1","libraries":[{"name":"net.optifine:OptiFine:1.20.1_HD_U_I5"}]}"#;
-        let err = parse_hmcl(meta, pack, Path::new("OptiFine.zip")).unwrap_err();
-        assert!(
-            err.contains("OptiFine"),
-            "应给出明确的不支持提示，实际：{err}"
+    fn optifine_version_strips_minecraft_prefix() {
+        assert_eq!(
+            normalize_optifine_version("1.20.1_HD_U_I5", "1.20.1"),
+            "HD_U_I5"
+        );
+        assert_eq!(
+            normalize_optifine_version("1.20.1-HD_U_I5_pre4", "1.20.1"),
+            "HD_U_I5_pre4"
+        );
+        assert_eq!(
+            normalize_optifine_version("HD_U_I5", "1.20.1"),
+            "HD_U_I5"
         );
     }
 }

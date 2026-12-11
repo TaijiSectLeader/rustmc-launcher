@@ -1,5 +1,13 @@
 # MC Weather Launcher
 
+## 0.8.2 更新
+
+- MultiMC / PrismLauncher 与 HMCL 整合包里的 **Forge + OptiFine** 组合不再直接拒绝：先按整合包声明的 Forge 版本建实例，解压完包内覆盖文件后，再把 OptiFine 补丁 jar 放进 `mods`，避免包内自带的 OptiFine 与安装器生成的版本重复加载。
+- HMCL 整合包里的 **原版 + OptiFine** 组合会走 OptiFine 自己的 `launchwrapper` profile，实例加载器显示为 OptiFine，可直接启动。
+- OptiFine 组件版本会从 `1.20.1_HD_U_I6` / `1.20.1-HD_U_I6` 统一成 BMCLAPI 需要的 `HD_U_I6`；HMCL 把 Forge 放 `libraries`、OptiFine 放 `patches` 的包也能正确识别。
+- **Fabric / Quilt + OptiFine** 仍会明确拒绝并提示需要 OptiFabric；**NeoForge + OptiFine** 没有可用组合，同样拒绝，不生成启动必崩的实例。
+- 新增 4 个解析测试：Forge + OptiFine 接受、纯 OptiFine 接受、Fabric + OptiFine 拒绝、版本前缀归一化；另加一个真实启动验证：Forge 47.2.19 + OptiFine HD U I6 的日志出现 `OptiFineTransformationService`，确认 Forge 从 `mods` 加载了补丁 jar。
+
 ## 0.8.1 更新
 
 - 修复 Forge `mods.toml` 行内注释被当成 mod id 的问题：`modId="jei" #mandatory` 现在正确识别为 `jei`，不再把已安装的 JEI、Placebo、Cupboard 等前置误报为缺失。
@@ -48,7 +56,7 @@
 - 本地整合包支持拖拽安装：把 `.mrpack`、CurseForge `.zip`、MultiMC / PrismLauncher 导出的 `.zip`、HMCL 自建整合包 `.zip` 拖到启动页或实例管理窗口即可开始安装，不再只依赖文件选择框。
 - 新增 MultiMC / PrismLauncher 整合包解析：读取 `mmc-pack.json` 的 `net.minecraft` 与 Forge / NeoForge / Fabric / Quilt / LiteLoader 组件，把 `.minecraft/` 作为 overrides 复制到新实例。
 - 新增 HMCL 自建整合包解析：读取 `modpack.json` 的整合包名 / 版本 / 游戏版本，读取 `minecraft/pack.json` 的 libraries 识别加载器；复制 `minecraft/` 下的 mods、config 等内容，跳过 `pack.json`，不让它覆盖本启动器生成的版本清单。
-- 限制说明：0.8.0 已支持单独安装 OptiFine；但整合包里“Forge/Fabric + OptiFine”的组合安装仍未合并处理，遇到这类包会明确提示暂不支持，避免装出一个缺少 OptiFine 的“假成功”实例；同时声明多个加载器的 MultiMC / HMCL 包也会提示组合安装暂不支持。
+- 限制说明：0.8.2 已支持 Forge / 原版 + OptiFine 的组合整合包；Fabric / Quilt + OptiFine 需要 OptiFabric，NeoForge + OptiFine 没有可用组合，遇到这两类仍会明确拒绝。同时声明多个加载器的 MultiMC / HMCL 包也会提示组合安装暂不支持。
 
 ## 0.5.0 更新
 
@@ -236,6 +244,6 @@ base64 -w0 codesign.pfx > codesign.pfx.b64
 ## 尚未接入
 
 - 子进程日志实时转发与退出码收集
-- Forge/Fabric 与 OptiFine 的组合整合包安装（单独安装 OptiFine 已在 0.8.0 支持）
+- Fabric / Quilt + OptiFine 的组合整合包安装（需要 OptiFabric 兼容层；Forge / 原版 + OptiFine 已在 0.8.2 支持）
 - 皮肤与披风预览 / 更换
 - 服务器一键开服与 server.properties 可视化编辑
