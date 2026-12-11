@@ -5275,7 +5275,7 @@ function serverById(id) {
 }
 
 function serverLoaderLabel(loader) {
-  return ({ vanilla: '原版', paper: 'Paper', fabric: 'Fabric', custom: '自定义 jar' })[loader] || loader || '原版';
+  return ({ vanilla: '原版', paper: 'Paper', fabric: 'Fabric', forge: 'Forge', neoforge: 'NeoForge', quilt: 'Quilt', custom: '自定义 jar' })[loader] || loader || '原版';
 }
 
 function serverStatusText(status) {
@@ -5462,7 +5462,7 @@ function renderServer(view) {
         ${current ? serverDetailHtml(current) : `<div class="server-empty">
           <div class="server-empty-icon">▣</div>
           <div class="server-empty-title">创建你的第一个服务器</div>
-          <div class="muted">支持原版 / Paper / Fabric，也可以导入任意本地 server.jar。<br>创建后可可视化编辑 server.properties、管理模组与插件、直接在启动器里开服。</div>
+          <div class="muted">支持原版 / Paper / Fabric / Forge / NeoForge / Quilt，也可以导入任意本地 server.jar。<br>创建后可可视化编辑 server.properties、管理模组与插件、直接在启动器里开服。</div>
           <button class="btn" id="srv-empty-new">新建服务器</button>
         </div>`}
       </section>
@@ -5764,7 +5764,7 @@ function renderServerFiles(body, s, folder) {
     <div class="server-files-head">
       <div>
         <div class="panel-title">${isPlugin ? '插件 plugins/' : '模组 mods/'}</div>
-        <div class="muted">${isPlugin ? 'Paper 服务端使用 plugins 目录；Fabric/原版通常不需要插件。' : 'Fabric 服务端使用 mods 目录；原版/Paper 不使用模组。'}</div>
+        <div class="muted">${isPlugin ? 'Paper 服务端使用 plugins 目录；原版/Forge/NeoForge/Quilt 通常不需要插件。' : 'Fabric / Forge / NeoForge / Quilt 服务端使用 mods 目录；原版/Paper 不使用模组。'}</div>
       </div>
       <div class="server-files-actions">
         <button class="btn" id="srv-import-files">导入 jar</button>
@@ -5851,6 +5851,9 @@ async function openServerCreate() {
             <option value="vanilla">原版 Vanilla（官方服务端）</option>
             <option value="paper">Paper（推荐，插件服）</option>
             <option value="fabric">Fabric（模组服）</option>
+            <option value="forge">Forge（模组服）</option>
+            <option value="neoforge">NeoForge（模组服）</option>
+            <option value="quilt">Quilt（模组服）</option>
             <option value="custom">自定义 server.jar</option>
           </select></div>
           <div class="field" id="srv-create-port-field"><label>端口（默认 25565）</label><input id="srv-create-port" type="number" min="1" max="65535" value="25565"></div>
@@ -5862,7 +5865,7 @@ async function openServerCreate() {
           <div class="field server-span-2"><label>JVM 参数（可选，空格分隔）</label><input id="srv-create-jvm" placeholder="例如 -XX:+UseG1GC"></div>
         </div>
         <label class="server-eula-line"><input type="checkbox" id="srv-create-eula"> 我已阅读并同意 Minecraft EULA（https://aka.ms/MinecraftEULA）</label>
-        <div class="server-create-note muted">原版 / Paper / Fabric 会自动下载对应服务端；Forge、NeoForge、Quilt 等请选“自定义 server.jar”，先安装好服务端再导入。</div>
+        <div class="server-create-note muted">原版 / Paper / Fabric / Forge / NeoForge / Quilt 会自动下载并安装对应服务端；Forge / NeoForge 自动选择该 Minecraft 版本的推荐或最新稳定版。</div>
         <div class="server-create-status"><span class="muted" id="srv-create-progress-text">等待创建…</span><div class="server-progress-track"><div id="srv-create-progress-bar" class="server-progress-bar" style="width:0%"></div></div></div>
       </div>
       <div class="modal-actions">

@@ -1,7 +1,8 @@
 //! 独立 Minecraft 服务器：创建、启停、控制台、server.properties 与模组/插件管理。
 //!
 //! 服务器实例放在数据目录的 `servers/<id>/` 下，每个实例一个独立目录：
-//! `server.jar`、`server.properties`、`eula.txt`、`mods/`、`plugins/`、`logs/`。
+//! `server.jar`（或 Forge/NeoForge 的 libraries + args 文件）、`server.properties`、
+//! `eula.txt`、`mods/`、`plugins/`、`logs/`。
 //! 运行中的进程由 `ServerManager` 持有，控制台输出同时写入 `logs/latest.log`
 //! 并通过 `server-log` 事件推给前端。
 
@@ -30,7 +31,7 @@ pub struct ServerInstance {
     pub id: String,
     pub name: String,
     pub mc_version: String,
-    /// vanilla / paper / fabric / custom
+    /// vanilla / paper / fabric / forge / neoforge / quilt / custom
     pub loader: String,
     #[serde(default)]
     pub loader_version: String,
@@ -349,6 +350,9 @@ pub async fn create_server(
         "" | "vanilla" => "vanilla".to_string(),
         "paper" => "paper".to_string(),
         "fabric" => "fabric".to_string(),
+        "forge" => "forge".to_string(),
+        "neoforge" | "neo-forge" => "neoforge".to_string(),
+        "quilt" => "quilt".to_string(),
         "custom" => "custom".to_string(),
         other => return Err(format!("不支持的服务端类型：{other}")),
     };
@@ -403,6 +407,24 @@ pub async fn create_server(
                 loader_version = v;
             })
         }
+        "forge" => {
+            emit_progress(&app, "正在安装 Forge 服务端", mc_version, 8);
+            install_forge_server(mc_version, &loader_version, &dir, &app)
+                .await
+                .map(|v| loader_version = v)
+        }
+        "neoforge" => {
+            emit_progress(&app, "正在安装 NeoForge 服务端", mc_version, 8);
+            install_neoforge_server(mc_version, &loader_version, &dir, &app)
+                .await
+                .map(|v| loader_version = v)
+        }
+        "quilt" => {
+            emit_progress(&app, "正在安装 Quilt 服务端", mc_version, 8);
+            install_quilt_server(mc_version, &loader_version, &dir, &app)
+                .await
+                .map(|v| loader_version = v)
+        }
         "custom" => custom_server_jar(&options.jar_path, &jar_path).map(|_| ()),
         _ => unreachable!(),
     };
@@ -410,7 +432,17 @@ pub async fn create_server(
         let _ = fs::remove_dir_all(&dir);
         return Err(err);
     }
-    if let Err(err) = validate_jar(&jar_path) {
+    let server_jar = match loader.as_str() {
+        "forge" | "neoforge" => String::new(),
+        "quilt" => "quilt-server-launch.jar".to_string(),
+        _ => "server.jar".to_string(),
+    };
+    if server_jar.is_empty() {
+        if let Err(err) = find_loader_args(&dir, &loader) {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(format!("加载器安装未完成：{err}"));
+        }
+    } else if let Err(err) = validate_jar(&dir.join(&server_jar)) {
         let _ = fs::remove_dir_all(&dir);
         return Err(format!("服务端 jar 不可用：{err}"));
     }
@@ -421,7 +453,7 @@ pub async fn create_server(
         mc_version: mc_version.to_string(),
         loader,
         loader_version,
-        jar: "server.jar".into(),
+        jar: server_jar,
         port,
         max_players,
         online_mode,
@@ -500,7 +532,8 @@ fn eula_accepted(dir: &Path) -> bool {
 
 fn validate_jar(path: &Path) -> Result<(), String> {
     let meta = fs::metadata(path).map_err(|e| format!("找不到服务端 jar：{e}"))?;
-    if !meta.is_file() || meta.len() < 1024 {
+    // Quilt 的 quilt-server-launch.jar 只有几百字节的引导器，不能按完整服务端大小判断。
+    if !meta.is_file() || meta.len() < 256 {
         return Err("服务端 jar 为空或过小".into());
     }
     let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
@@ -696,9 +729,453 @@ async fn download_fabric_server(
     Ok(loader)
 }
 
-async fn pick_server_java(server: &ServerInstance) -> Result<String, String> {
+/* ---------------- Forge / NeoForge / Quilt 服务端安装 ---------------- */
+
+async fn install_forge_server(
+    mc_version: &str,
+    requested: &str,
+    dir: &Path,
+    app: &tauri::AppHandle,
+) -> Result<String, String> {
+    let version = if requested.trim().is_empty() {
+        resolve_forge_version(mc_version).await?
+    } else {
+        requested.trim().to_string()
+    };
+    emit_progress(app, "正在下载 Forge 安装器", &format!("{mc_version}-{version}"), 12);
+    let installer = dir.join(".forge-installer.jar");
+    let url = format!(
+        "https://bmclapi2.bangbang93.com/forge/download?mcversion={mc_version}&version={version}&category=installer&format=jar"
+    );
+    let client = http_client();
+    fetch_bytes_to_file(&client, &url, &installer).await?;
+    emit_progress(app, "正在准备 Forge 依赖", "BMCL 镜像", 16);
+    seed_installer_libraries(&installer, dir, app).await;
+    emit_progress(app, "正在安装 Forge 服务端", "安装器运行中，可能需要几分钟", 22);
+    let java = pick_java_for(mc_version, "").await?;
+    run_installer(&java, &installer, dir, &["--installServer", "."]).await?;
+    let _ = fs::remove_file(&installer);
+    find_loader_args(dir, "forge").map_err(|e| format!("Forge 安装后缺少启动参数：{e}"))?;
+    emit_progress(app, "Forge 服务端安装完成", &format!("{mc_version}-{version}"), 45);
+    Ok(version)
+}
+
+async fn resolve_forge_version(mc_version: &str) -> Result<String, String> {
+    let promos = first_json(&[
+        "https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json".to_string(),
+    ])
+    .await;
+    if let Ok(value) = promos {
+        for key in [format!("{mc_version}-recommended"), format!("{mc_version}-latest")] {
+            if let Some(version) = value
+                .get("promos")
+                .and_then(|p| p.get(&key))
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.trim().is_empty())
+            {
+                return Ok(version.to_string());
+            }
+        }
+    }
+    let url = format!("https://bmclapi2.bangbang93.com/forge/minecraft/{mc_version}");
+    let list = first_json(&[url]).await?;
+    list.as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|v| v.get("type").and_then(|t| t.as_str()) == Some("recommended"))
+                .or_else(|| items.first())
+        })
+        .and_then(|v| v.get("version").and_then(|v| v.as_str()))
+        .map(str::to_string)
+        .ok_or_else(|| format!("没有找到 Forge {mc_version} 的可用版本"))
+}
+
+async fn install_neoforge_server(
+    mc_version: &str,
+    requested: &str,
+    dir: &Path,
+    app: &tauri::AppHandle,
+) -> Result<String, String> {
+    let version = if requested.trim().is_empty() {
+        resolve_neoforge_version(mc_version).await?
+    } else {
+        requested.trim().to_string()
+    };
+    emit_progress(app, "正在下载 NeoForge 安装器", &version, 12);
+    let installer = dir.join(".neoforge-installer.jar");
+    let url = format!(
+        "https://bmclapi2.bangbang93.com/maven/net/neoforged/neoforge/{version}/neoforge-{version}-installer.jar"
+    );
+    let client = http_client();
+    fetch_bytes_to_file(&client, &url, &installer).await?;
+    emit_progress(app, "正在准备 NeoForge 依赖", "BMCL 镜像", 16);
+    seed_installer_libraries(&installer, dir, app).await;
+    emit_progress(app, "正在安装 NeoForge 服务端", "安装器运行中，可能需要几分钟", 22);
+    let java = pick_java_for(mc_version, "").await?;
+    run_installer(&java, &installer, dir, &["--installServer", "."]).await?;
+    let _ = fs::remove_file(&installer);
+    find_loader_args(dir, "neoforge").map_err(|e| format!("NeoForge 安装后缺少启动参数：{e}"))?;
+    emit_progress(app, "NeoForge 服务端安装完成", &version, 45);
+    Ok(version)
+}
+
+fn neoforge_prefix(mc_version: &str) -> Option<String> {
+    if mc_version == "1.20.1" {
+        return Some("47.1.".to_string());
+    }
+    let parts: Vec<&str> = mc_version.split('.').collect();
+    if parts.first() != Some(&"1") {
+        return None;
+    }
+    let minor = parts.get(1)?;
+    let patch = parts.get(2).copied().unwrap_or("0");
+    Some(format!("{minor}.{patch}."))
+}
+
+async fn resolve_neoforge_version(mc_version: &str) -> Result<String, String> {
+    let prefix = neoforge_prefix(mc_version)
+        .ok_or_else(|| format!("NeoForge 不支持 Minecraft {mc_version}"))?;
+    let url = "https://bmclapi2.bangbang93.com/maven/net/neoforged/neoforge/maven-metadata.xml";
+    let xml = http_client()
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("查询 NeoForge 版本失败：{e}"))?
+        .error_for_status()
+        .map_err(|e| format!("查询 NeoForge 版本失败：{e}"))?
+        .text()
+        .await
+        .map_err(|e| format!("解析 NeoForge 版本失败：{e}"))?;
+    let versions: Vec<&str> = xml
+        .split("<version>")
+        .skip(1)
+        .filter_map(|part| part.split("</version>").next())
+        .map(str::trim)
+        .filter(|v| v.starts_with(&prefix) && !v.contains('-'))
+        .collect();
+    versions
+        .last()
+        .map(|v| v.to_string())
+        .ok_or_else(|| format!("没有找到 NeoForge {mc_version}（{prefix}x）的版本"))
+}
+
+async fn install_quilt_server(
+    mc_version: &str,
+    requested: &str,
+    dir: &Path,
+    app: &tauri::AppHandle,
+) -> Result<String, String> {
+    let loader = if requested.trim().is_empty() {
+        let url = format!("https://meta.quiltmc.org/v3/versions/loader/{mc_version}");
+        let list = first_json(&[url]).await?;
+        list.as_array()
+            .and_then(|items| items.first())
+            .and_then(|v| v.pointer("/loader/version"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| format!("Quilt 没有 Minecraft {mc_version} 的加载器"))?
+    } else {
+        requested.trim().to_string()
+    };
+    let installers = first_json(&["https://meta.quiltmc.org/v3/versions/installer".to_string()]).await?;
+    let installer_version = installers
+        .as_array()
+        .and_then(|items| items.first())
+        .and_then(|v| v.get("version"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "Quilt 安装器列表为空".to_string())?;
+    emit_progress(app, "正在下载 Quilt 安装器", &format!("loader {loader}"), 12);
+    let installer = dir.join(".quilt-installer.jar");
+    let url = format!(
+        "https://maven.quiltmc.org/repository/release/org/quiltmc/quilt-installer/{installer_version}/quilt-installer-{installer_version}.jar"
+    );
+    let client = http_client();
+    fetch_bytes_to_file(&client, &url, &installer).await?;
+    emit_progress(app, "正在安装 Quilt 服务端", "安装器运行中，可能需要几分钟", 20);
+    let java = pick_java_for(mc_version, "").await?;
+    let install_dir = format!("--install-dir={}", dir.to_string_lossy());
+    run_installer(
+        &java,
+        &installer,
+        dir,
+        &[
+            "install",
+            "server",
+            mc_version,
+            &loader,
+            &install_dir,
+            "--create-scripts",
+            "--download-server",
+        ],
+    )
+    .await?;
+    let _ = fs::remove_file(&installer);
+    if !dir.join("quilt-server-launch.jar").is_file() {
+        return Err("Quilt 安装后没有生成 quilt-server-launch.jar".into());
+    }
+    emit_progress(app, "Quilt 服务端安装完成", &format!("loader {loader}"), 45);
+    Ok(loader)
+}
+
+async fn fetch_bytes_to_file(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+) -> Result<(), String> {
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("下载失败 {url}：{e}"))?
+        .error_for_status()
+        .map_err(|e| format!("下载失败 {url}：{e}"))?;
+    let bytes = resp.bytes().await.map_err(|e| format!("下载失败 {url}：{e}"))?;
+    if bytes.len() < 1024 || &bytes[..2] != b"PK" {
+        return Err(format!("下载到的不是有效 jar 安装器：{url}"));
+    }
+    fs::write(dest, &bytes).map_err(|e| format!("写入安装器失败：{e}"))
+}
+
+async fn run_installer(
+    java: &str,
+    installer: &Path,
+    dir: &Path,
+    args: &[&str],
+) -> Result<(), String> {
+    let mut cmd = tokio::process::Command::new(java);
+    cmd.arg("-jar")
+        .arg(installer)
+        .args(args)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = tokio::time::timeout(Duration::from_secs(600), cmd.output())
+        .await
+        .map_err(|_| "加载器安装超时（10 分钟），请检查网络后重试".to_string())?
+        .map_err(|e| format!("启动加载器安装器失败：{e}"))?;
+    if !output.status.success() {
+        let tail = tail_text(&output.stdout, &output.stderr, 16);
+        return Err(format!(
+            "加载器安装器退出失败（{}）：{tail}",
+            output.status
+        ));
+    }
+    Ok(())
+}
+
+fn tail_text(stdout: &[u8], stderr: &[u8], lines: usize) -> String {
+    let mut text = String::from_utf8_lossy(stdout).into_owned();
+    if !stderr.is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&String::from_utf8_lossy(stderr));
+    }
+    let all: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let start = all.len().saturating_sub(lines);
+    all[start..].join(" | ")
+}
+
+/// 安装器运行前，用 BMCL 镜像把 install_profile 里的库预置到 libraries/。
+/// NeoForge 官方 maven 在国内经常不可达；预置后安装器会直接复用本地文件。
+async fn seed_installer_libraries(installer: &Path, dir: &Path, app: &tauri::AppHandle) {
+    let Ok(file) = fs::File::open(installer) else {
+        return;
+    };
+    let Ok(mut zip) = zip::ZipArchive::new(file) else {
+        return;
+    };
+    let Ok(mut entry) = zip.by_name("install_profile.json") else {
+        return;
+    };
+    let mut text = String::new();
+    if entry.read_to_string(&mut text).is_err() {
+        return;
+    }
+    let Ok(profile) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return;
+    };
+    let mut items: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
+    if let Some(libs) = profile.get("libraries").and_then(|v| v.as_array()) {
+        for lib in libs {
+            let Some(art) = lib.pointer("/downloads/artifact") else {
+                continue;
+            };
+            let Some(path) = art.get("path").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let sha = art.get("sha1").and_then(|v| v.as_str()).map(str::to_string);
+            let url = art.get("url").and_then(|v| v.as_str()).map(str::to_string);
+            items.insert(path.to_string(), (sha, url));
+        }
+    }
+    if let Some(processors) = profile.get("processors").and_then(|v| v.as_array()) {
+        for proc in processors {
+            let mut coords: Vec<&str> = Vec::new();
+            if let Some(jar) = proc.get("jar").and_then(|v| v.as_str()) {
+                coords.push(jar);
+            }
+            if let Some(cp) = proc.get("classpath").and_then(|v| v.as_array()) {
+                coords.extend(cp.iter().filter_map(|v| v.as_str()));
+            }
+            for coord in coords {
+                if let Some(path) = maven_path(coord) {
+                    items.entry(path).or_insert((None, None));
+                }
+            }
+        }
+    }
+    let total = items.len().max(1);
+    let client = http_client();
+    for (i, (path, (sha, official))) in items.iter().enumerate() {
+        let Some(rel) = safe_relative(path) else {
+            continue;
+        };
+        let dest = dir.join("libraries").join(rel);
+        if dest.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+            continue;
+        }
+        if let Some(parent) = dest.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let mirror = format!("https://bmclapi2.bangbang93.com/maven/{path}");
+        let mut bytes = None;
+        for url in std::iter::once(&mirror).chain(official.iter()) {
+            let resp = client
+                .get(url)
+                .timeout(Duration::from_secs(30))
+                .send()
+                .await;
+            let Ok(resp) = resp else { continue };
+            let Ok(resp) = resp.error_for_status() else {
+                continue;
+            };
+            match resp.bytes().await {
+                Ok(data) if data.len() > 256 => {
+                    bytes = Some(data);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(bytes) = bytes else {
+            continue;
+        };
+        if let Some(expected) = sha {
+            use sha1::Digest;
+            let mut hasher = sha1::Sha1::new();
+            hasher.update(&bytes);
+            let got = hex::encode(hasher.finalize());
+            if !got.eq_ignore_ascii_case(expected) {
+                continue;
+            }
+        }
+        let _ = fs::write(&dest, &bytes);
+        if i % 12 == 0 {
+            let pct = 16 + ((i as u32 * 8) / total as u32);
+            emit_progress(app, "正在准备加载器依赖", &format!("{}/{}", i + 1, total), pct as u8);
+        }
+    }
+}
+
+fn maven_path(coord: &str) -> Option<String> {
+    let parts: Vec<&str> = coord.split(':').collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let group = parts[0];
+    let artifact = parts[1];
+    let version = parts[2];
+    let classifier = parts.get(3).copied().unwrap_or("");
+    let name = if classifier.is_empty() {
+        format!("{artifact}-{version}.jar")
+    } else {
+        format!("{artifact}-{version}-{classifier}.jar")
+    };
+    Some(format!("{}/{artifact}/{version}/{name}", group.replace('.', "/")))
+}
+
+fn safe_relative(path: &str) -> Option<&Path> {
+    let path = Path::new(path);
+    if path.is_absolute()
+        || path.components().any(|c| {
+            !matches!(
+                c,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        })
+    {
+        return None;
+    }
+    Some(path)
+}
+
+fn find_loader_args(dir: &Path, loader: &str) -> Result<PathBuf, String> {
+    let file_name = if cfg!(windows) {
+        "win_args.txt"
+    } else {
+        "unix_args.txt"
+    };
+    let root = dir.join("libraries");
+    let mut found = Vec::new();
+    collect_args_files(&root, file_name, 0, &mut found);
+    let marker = if loader == "forge" {
+        "minecraftforge"
+    } else {
+        "neoforged"
+    };
+    found
+        .iter()
+        .find(|p| p.to_string_lossy().contains(marker))
+        .or_else(|| found.first())
+        .cloned()
+        .ok_or_else(|| format!("没有找到 {file_name}，加载器可能没有安装完整"))
+}
+
+fn collect_args_files(dir: &Path, file_name: &str, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 8 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_args_files(&path, file_name, depth + 1, out);
+        } else if path.file_name().and_then(|n| n.to_str()) == Some(file_name) {
+            out.push(path);
+        }
+    }
+}
+
+fn write_user_jvm_args(
+    dir: &Path,
+    min_memory: u32,
+    max_memory: u32,
+    jvm_args: &str,
+) -> Result<(), String> {
+    let mut text = format!("-Xms{min_memory}M\n-Xmx{max_memory}M\n");
+    for arg in jvm_args.split_whitespace() {
+        text.push_str(arg);
+        text.push('\n');
+    }
+    fs::write(dir.join("user_jvm_args.txt"), text)
+        .map_err(|e| format!("写入 user_jvm_args.txt 失败：{e}"))
+}
+
+async fn pick_java_for(mc_version: &str, custom_java: &str) -> Result<String, String> {
     let cfg = config::load();
-    for custom in [&server.java, &cfg.custom_java_path] {
+    for custom in [custom_java, &cfg.custom_java_path] {
         if custom.trim().is_empty() {
             continue;
         }
@@ -708,7 +1185,7 @@ async fn pick_server_java(server: &ServerInstance) -> Result<String, String> {
         }
         return Err(format!("指定的 Java 不可用：{custom}"));
     }
-    let required = java::required_major(&server.mc_version).unwrap_or(21);
+    let required = java::required_major(mc_version).unwrap_or(21);
     let entries = java::detect_java();
     if let Some(found) = entries.iter().find(|e| e.major == required) {
         return Ok(found.path.clone());
@@ -717,6 +1194,10 @@ async fn pick_server_java(server: &ServerInstance) -> Result<String, String> {
         return Ok(found.path.clone());
     }
     java::download_jre_inner(required).await
+}
+
+async fn pick_server_java(server: &ServerInstance) -> Result<String, String> {
+    pick_java_for(&server.mc_version, &server.java).await
 }
 
 fn append_log_header(path: &Path, server: &ServerInstance) -> Result<fs::File, String> {
@@ -864,12 +1345,23 @@ pub async fn start_server(
             "端口 {port} 已被占用，请先在“服务器设置”里换一个端口，或关掉占用它的程序"
         ));
     }
-    let jar = dir.join(if server.jar.is_empty() {
-        "server.jar"
+    let uses_args_file = matches!(server.loader.as_str(), "forge" | "neoforge");
+    let jar = if uses_args_file {
+        None
     } else {
-        &server.jar
-    });
-    validate_jar(&jar)?;
+        let jar = dir.join(if server.jar.is_empty() {
+            "server.jar"
+        } else {
+            &server.jar
+        });
+        validate_jar(&jar)?;
+        Some(jar)
+    };
+    let args_file = if uses_args_file {
+        Some(find_loader_args(&dir, &server.loader)?)
+    } else {
+        None
+    };
 
     let cfg = config::load();
     let min = server
@@ -887,12 +1379,22 @@ pub async fn start_server(
     let log = Arc::new(Mutex::new(log_file));
 
     let mut cmd = Command::new(&java_path);
-    cmd.arg(format!("-Xms{min}M"))
-        .arg(format!("-Xmx{max}M"));
-    for arg in server.jvm_args.split_whitespace() {
-        cmd.arg(arg);
+    if let Some(args_file) = args_file {
+        write_user_jvm_args(&dir, min, max, &server.jvm_args)?;
+        let rel = args_file.strip_prefix(&dir).unwrap_or(&args_file);
+        cmd.arg("@user_jvm_args.txt")
+            .arg(format!("@{}", rel.to_string_lossy()))
+            .arg("nogui");
+    } else {
+        cmd.arg(format!("-Xms{min}M"))
+            .arg(format!("-Xmx{max}M"));
+        for arg in server.jvm_args.split_whitespace() {
+            cmd.arg(arg);
+        }
+        cmd.arg("-jar")
+            .arg(jar.as_ref().ok_or("服务端 jar 路径缺失")?)
+            .arg("nogui");
     }
-    cmd.arg("-jar").arg(&jar).arg("nogui");
     cmd.current_dir(&dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1470,6 +1972,50 @@ mod tests {
         assert!(validate_file_name("../x.jar").is_err());
         assert!(validate_file_name("a/b.jar").is_err());
         assert!(validate_file_name("a.jar").is_ok());
+    }
+
+    #[test]
+    fn neoforge_version_prefix_matches_minecraft() {
+        assert_eq!(neoforge_prefix("1.20.1"), Some("47.1.".to_string()));
+        assert_eq!(neoforge_prefix("1.20.4"), Some("20.4.".to_string()));
+        assert_eq!(neoforge_prefix("1.21.1"), Some("21.1.".to_string()));
+        assert_eq!(neoforge_prefix("1.21"), Some("21.0.".to_string()));
+        assert_eq!(neoforge_prefix("b1.7.3"), None);
+    }
+
+    #[test]
+    fn maven_coordinates_become_paths() {
+        assert_eq!(
+            maven_path("net.neoforged:neoforge:21.1.268:universal").as_deref(),
+            Some("net/neoforged/neoforge/21.1.268/neoforge-21.1.268-universal.jar")
+        );
+        assert_eq!(
+            maven_path("com.google.guava:guava:20.0").as_deref(),
+            Some("com/google/guava/guava/20.0/guava-20.0.jar")
+        );
+    }
+
+    #[test]
+    fn seed_paths_reject_traversal() {
+        assert!(safe_relative("net/neoforged/x.jar").is_some());
+        assert!(safe_relative("../x.jar").is_none());
+        assert!(safe_relative("/etc/passwd").is_none());
+    }
+
+    #[test]
+    fn loader_args_are_found_recursively() {
+        let dir = std::env::temp_dir().join(format!("mcw-loader-args-{}", now_millis()));
+        let args = dir.join("libraries/net/neoforged/neoforge/21.1.268");
+        fs::create_dir_all(&args).unwrap();
+        let name = if cfg!(windows) {
+            "win_args.txt"
+        } else {
+            "unix_args.txt"
+        };
+        fs::write(args.join(name), "-cp a.jar").unwrap();
+        let found = find_loader_args(&dir, "neoforge").unwrap();
+        assert_eq!(found.file_name().and_then(|n| n.to_str()), Some(name));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

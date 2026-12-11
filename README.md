@@ -1,5 +1,14 @@
 # MC Weather Launcher
 
+## 0.9.3 更新
+
+- 服务器创建新增 Forge、NeoForge、Quilt 三种模组服务端，不再要求用户先在外面装好再导入 `server.jar`。
+- Forge / NeoForge 安装器与依赖优先走 BMCL 镜像：先按 `install_profile.json` 预置 `libraries/`，再运行安装器，避开官方 maven 在国内不可达的问题。
+- Forge / NeoForge 用安装器生成的 `user_jvm_args.txt` + `win_args.txt` / `unix_args.txt` 启动，内存与 JVM 参数仍然生效；Quilt 用 `quilt-server-launch.jar` 启动。
+- 服务器 `mods/` 页现在明确覆盖 Fabric / Forge / NeoForge / Quilt；插件页仍只用于 Paper。
+- 包含 0.9.2 的微软登录 PKCE 修复：官方 Minecraft 登录不再发送 `code_challenge` / `code_verifier`，避免 `invalid_grant`。
+- Forge / NeoForge 自动选择该 Minecraft 版本的推荐或最新稳定版；Quilt 自动选择最新 loader。
+
 ## 0.9.2 更新
 
 - 修复 v0.9.1 微软登录在兑换令牌时出现的 `invalid_grant：The provided 'code_verifier' input value does not match the original 'code_challenge'`。
