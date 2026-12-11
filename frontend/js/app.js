@@ -5830,12 +5830,12 @@ async function importServerFiles(s, folder) {
 
 async function openServerCreate() {
   if (document.getElementById('server-modal-mask')) return;
-  if (!state.serverVersions.length) {
-    try { state.serverVersions = await call('get_manifest'); } catch (_) { state.serverVersions = []; }
-  }
-  const releases = (state.serverVersions || []).filter((v) => v && (v.version_type === 'release' || v.versionType === 'release'));
   const fallbackVersion = (state.localVersions[0] && state.localVersions[0].mc_version) || '1.21.4';
-  const options = (releases.length ? releases : state.serverVersions || []).slice(0, 80)
+  const commonVersions = ['1.21.8', '1.21.4', '1.21.1', '1.20.6', '1.20.1', '1.19.2', '1.18.2', '1.16.5', '1.12.2'];
+  const knownVersions = state.serverVersions || [];
+  const currentReleases = knownVersions.filter((v) => v && (v.version_type === 'release' || v.versionType === 'release'));
+  const initialList = currentReleases.length ? currentReleases : (knownVersions.length ? knownVersions : commonVersions.map((id) => ({ id })));
+  const options = initialList.slice(0, 80)
     .map((v) => `<option value="${esc(v.id)}">${esc(v.id)}</option>`).join('');
   const mask = document.createElement('div');
   mask.id = 'server-modal-mask';
@@ -5874,6 +5874,24 @@ async function openServerCreate() {
       </div>
     </div>`;
   document.body.appendChild(mask);
+  const versionSelect = document.getElementById('srv-create-version');
+  if (versionSelect) {
+    versionSelect.dataset.auto = '1';
+    versionSelect.onchange = () => { versionSelect.dataset.auto = '0'; };
+  }
+  if (!knownVersions.length) {
+    call('get_manifest').then((list) => {
+      state.serverVersions = list || [];
+      const select = document.getElementById('srv-create-version');
+      if (!select || select.dataset.auto !== '1' || !state.serverVersions.length) return;
+      const releases = state.serverVersions.filter((v) => v && (v.version_type === 'release' || v.versionType === 'release'));
+      const source = releases.length ? releases : state.serverVersions;
+      const html = source.slice(0, 80).map((v) => `<option value="${esc(v.id)}">${esc(v.id)}</option>`).join('');
+      const previous = select.value;
+      select.innerHTML = html || `<option value="${esc(fallbackVersion)}">${esc(fallbackVersion)}</option>`;
+      if ([...select.options].some((o) => o.value === previous)) select.value = previous;
+    }).catch(() => {});
+  }
   const onKey = (e) => { if (e.key === 'Escape') close(); };
   const close = () => {
     document.removeEventListener('keydown', onKey);
