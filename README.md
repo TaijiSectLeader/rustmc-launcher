@@ -1,5 +1,13 @@
 # MC Weather Launcher
 
+## 0.8.1 更新
+
+- 修复 Forge `mods.toml` 行内注释被当成 mod id 的问题：`modId="jei" #mandatory` 现在正确识别为 `jei`，不再把已安装的 JEI、Placebo、Cupboard 等前置误报为缺失。
+- 启动前预检会递归读取 Forge `META-INF/jarjar` 和 Fabric `META-INF/jars` 里的内置依赖；Create 自带的 Flywheel、Artifacts 自带的 Expandability 不再被误报为没有安装。
+- 支持一个 jar 声明多个 `[[mods]]`（例如 Embeddium 同时提供 `rubidium` 兼容 id），并识别 Fabric 的 `provides` 字段。
+- 前置判断按 mod id 匹配，不要求版本号完全一致；同一个前置的不同版本不会因此被当成未安装。
+- 用真实 106 个模组的 Create 整合包回归：预检问题从 11 条降到 3 条，剩下的是 2 个 Fabric 模组装进 Forge 实例和 Iris 缺少 Sodium，都是真实的加载器/前置问题。
+
 ## 0.8.0 更新
 
 - 加载器列表正式接入 **OptiFine**：安装向导与加载器页都能查询当前 Minecraft 版本可用的 OptiFine 版本，区分稳定版与预览版。

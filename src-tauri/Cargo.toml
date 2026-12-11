@@ -1,6 +1,6 @@
 [package]
 name = "mc-weather-launcher"
-version = "0.8.0"
+version = "0.8.1"
 description = "MC 天气启动器 —— Tauri 2 桌面端（Rust 后端 + 原生 Web 前端，全新重写）"
 edition = "2024"
 
@@ -12,6 +12,7 @@ tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+toml = "0.8"
 anyhow = "1"
 thiserror = "1"
 futures = "0.3"

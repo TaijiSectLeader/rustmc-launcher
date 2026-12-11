@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Cursor, Read, Seek};
 use std::path::Path;
 
 use serde::Serialize;
@@ -32,8 +32,12 @@ pub struct PreflightReport {
 #[derive(Debug, Clone, Default)]
 struct ModMeta {
     file: String,
-    id: String,
     name: String,
+    /// 当前 jar 顶层声明的 mod id（Forge 一个 jar 可能声明多个 [[mods]]）。
+    /// 只用于重复安装检测，不包含 Jar-in-Jar 里的依赖。
+    own_ids: Vec<String>,
+    /// 当前 jar 及内置 jar 能提供的全部 mod id，用于判断前置是否存在。
+    provided_ids: Vec<String>,
     /// required 依赖的 mod id。
     depends: Vec<String>,
     /// 明确声明不兼容的 mod id。
@@ -59,16 +63,58 @@ fn is_builtin(id: &str) -> bool {
     )
 }
 
-fn read_entry(archive: &mut zip::ZipArchive<File>, name: &str) -> Option<String> {
+fn clean_id(raw: &str) -> String {
+    raw.trim().to_lowercase()
+}
+
+fn push_unique(list: &mut Vec<String>, value: String) {
+    if !value.is_empty() && !list.iter().any(|x| x == &value) {
+        list.push(value);
+    }
+}
+
+fn read_entry<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, name: &str) -> Option<String> {
     let mut entry = archive.by_name(name).ok()?;
     let mut text = String::new();
     entry.read_to_string(&mut text).ok()?;
     Some(text)
 }
 
+fn read_entry_bytes<R: Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    name: &str,
+) -> Option<Vec<u8>> {
+    let mut entry = archive.by_name(name).ok()?;
+    if entry.size() > 64 * 1024 * 1024 {
+        return None;
+    }
+    let mut data = Vec::new();
+    entry.read_to_end(&mut data).ok()?;
+    Some(data)
+}
+
+/// Fabric 的 `provides` 可能是字符串数组，也可能被写成对象。
+fn json_id_list(value: Option<&serde_json::Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(list) = value.and_then(|v| v.as_array()) {
+        for item in list {
+            if let Some(id) = item.as_str() {
+                push_unique(&mut out, clean_id(id));
+            } else if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                push_unique(&mut out, clean_id(id));
+            }
+        }
+    } else if let Some(obj) = value.and_then(|v| v.as_object()) {
+        for id in obj.keys() {
+            push_unique(&mut out, clean_id(id));
+        }
+    }
+    out
+}
+
 fn parse_fabric(text: &str) -> Option<ModMeta> {
     let v: serde_json::Value = serde_json::from_str(text).ok()?;
-    let id = v.get("id")?.as_str()?.trim().to_string();
+    let id = clean_id(v.get("id")?.as_str()?);
     if id.is_empty() {
         return None;
     }
@@ -80,17 +126,22 @@ fn parse_fabric(text: &str) -> Option<ModMeta> {
     let depends = v
         .get("depends")
         .and_then(|d| d.as_object())
-        .map(|o| o.keys().cloned().collect())
+        .map(|o| o.keys().map(|k| clean_id(k)).collect())
         .unwrap_or_default();
     let breaks = v
         .get("breaks")
         .and_then(|d| d.as_object())
-        .map(|o| o.keys().cloned().collect())
+        .map(|o| o.keys().map(|k| clean_id(k)).collect())
         .unwrap_or_default();
+    let mut provided_ids = vec![id.clone()];
+    for provided in json_id_list(v.get("provides")) {
+        push_unique(&mut provided_ids, provided);
+    }
     Some(ModMeta {
         file: String::new(),
-        id,
         name,
+        own_ids: vec![id],
+        provided_ids,
         depends,
         breaks,
         style: "fabric".into(),
@@ -99,154 +150,246 @@ fn parse_fabric(text: &str) -> Option<ModMeta> {
 
 fn parse_quilt(text: &str) -> Option<ModMeta> {
     let v: serde_json::Value = serde_json::from_str(text).ok()?;
-    let id = v
-        .get("quilt_loader")?
-        .get("id")?
-        .as_str()?
-        .trim()
-        .to_string();
+    let loader = v.get("quilt_loader")?;
+    let id = clean_id(loader.get("id")?.as_str()?);
     if id.is_empty() {
         return None;
     }
-    let name = v
-        .get("quilt_loader")
-        .and_then(|q| q.get("metadata"))
+    let name = loader
+        .get("metadata")
         .and_then(|m| m.get("name"))
         .and_then(|n| n.as_str())
         .unwrap_or(&id)
         .to_string();
     let mut depends = Vec::new();
-    if let Some(list) = v.get("quilt_loader").and_then(|q| q.get("depends")).and_then(|d| d.as_array()) {
+    if let Some(list) = loader.get("depends").and_then(|d| d.as_array()) {
         for entry in list {
             if let Some(dep) = entry.as_str() {
-                depends.push(dep.to_string());
+                push_unique(&mut depends, clean_id(dep));
             } else if let Some(dep) = entry.get("id").and_then(|d| d.as_str()) {
-                depends.push(dep.to_string());
+                push_unique(&mut depends, clean_id(dep));
             }
         }
     }
+    let breaks = json_id_list(loader.get("breaks").or_else(|| v.get("breaks")));
+    let mut provided_ids = vec![id.clone()];
+    for provided in json_id_list(loader.get("provides")) {
+        push_unique(&mut provided_ids, provided);
+    }
     Some(ModMeta {
         file: String::new(),
-        id,
         name,
+        own_ids: vec![id],
+        provided_ids,
         depends,
-        breaks: Vec::new(),
+        breaks,
         style: "quilt".into(),
     })
 }
 
-/// 轻量解析 Forge/NeoForge 的 `mods.toml`。
+/// 解析 Forge / NeoForge 的 `mods.toml`。
 ///
-/// 只取 `[[mods]]` 里的第一个 modId 作为主 mod，`[[dependencies.*]]`
-/// 里 `mandatory=true` 的 modId 作为必需前置；不引入完整 TOML 解析器。
+/// 这里直接用 TOML 解析器，避免手写逐行解析时把 `modId="jei" #mandatory`
+/// 这种行内注释一起当成 mod id。一个 jar 可以声明多个 `[[mods]]`
+/// （例如 Embeddium 同时提供 rubidium 兼容 id），这些 id 都要算作已安装。
 fn parse_forge(text: &str) -> Option<ModMeta> {
-    let mut in_mods = false;
-    let mut in_dependencies = false;
-    let mut id = String::new();
+    let v: toml::Value = toml::from_str(text).ok()?;
+    let mods = v.get("mods")?.as_array()?;
+    let mut own_ids = Vec::new();
     let mut name = String::new();
+    for m in mods {
+        let Some(id) = m.get("modId").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let id = clean_id(id);
+        if id.is_empty() {
+            continue;
+        }
+        if name.is_empty() {
+            name = m
+                .get("displayName")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&id)
+                .to_string();
+        }
+        push_unique(&mut own_ids, id);
+    }
+    let id = own_ids.first()?.clone();
+    if name.is_empty() {
+        name = id.clone();
+    }
+
     let mut depends = Vec::new();
-    let mut pending_dep: Option<String> = None;
-    let mut pending_mandatory = false;
-
-    let flush_dep = |depends: &mut Vec<String>, pending: &mut Option<String>, mandatory: &mut bool| {
-        if *mandatory
-            && let Some(dep) = pending.take()
-        {
-            depends.push(dep);
-        }
-        *pending = None;
-        *mandatory = false;
-    };
-
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with("[[mods]]") {
-            flush_dep(&mut depends, &mut pending_dep, &mut pending_mandatory);
-            in_mods = true;
-            in_dependencies = false;
-            continue;
-        }
-        if line.starts_with("[[dependencies") {
-            flush_dep(&mut depends, &mut pending_dep, &mut pending_mandatory);
-            in_dependencies = true;
-            in_mods = false;
-            continue;
-        }
-        if line.starts_with('[') {
-            flush_dep(&mut depends, &mut pending_dep, &mut pending_mandatory);
-            in_mods = false;
-            in_dependencies = false;
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("modId") {
-            if let Some(value) = rest.split('=').nth(1) {
-                let value = value.trim().trim_matches('"').trim();
-                if in_mods && id.is_empty() {
-                    id = value.to_string();
-                } else if in_dependencies {
-                    flush_dep(&mut depends, &mut pending_dep, &mut pending_mandatory);
-                    pending_dep = Some(value.to_string());
+    let mut breaks = Vec::new();
+    if let Some(deps) = v.get("dependencies").and_then(|v| v.as_table()) {
+        for list in deps.values() {
+            let Some(list) = list.as_array() else {
+                continue;
+            };
+            for dep in list {
+                let Some(dep_id) = dep.get("modId").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let dep_id = clean_id(dep_id);
+                if dep_id.is_empty() {
+                    continue;
+                }
+                let kind = dep.get("type").and_then(|v| v.as_str()).unwrap_or_default();
+                let side = dep.get("side").and_then(|v| v.as_str()).unwrap_or("BOTH");
+                if side.eq_ignore_ascii_case("SERVER") {
+                    continue;
+                }
+                let required = dep
+                    .get("mandatory")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    || kind.eq_ignore_ascii_case("required");
+                if kind.eq_ignore_ascii_case("incompatible") {
+                    push_unique(&mut breaks, dep_id);
+                } else if required {
+                    push_unique(&mut depends, dep_id);
                 }
             }
-        } else if in_mods
-            && name.is_empty()
-            && let Some(rest) = line.strip_prefix("displayName")
-            && let Some(value) = rest.split('=').nth(1)
-        {
-            name = value.trim().trim_matches('"').trim().to_string();
-        } else if in_dependencies
-            && let Some(rest) = line.strip_prefix("mandatory")
-            && let Some(value) = rest.split('=').nth(1)
-        {
-            pending_mandatory = value.trim().eq_ignore_ascii_case("true");
         }
     }
-    flush_dep(&mut depends, &mut pending_dep, &mut pending_mandatory);
 
-    if id.is_empty() {
-        return None;
-    }
     Some(ModMeta {
         file: String::new(),
-        name: if name.is_empty() { id.clone() } else { name },
-        id,
+        name,
+        own_ids: own_ids.clone(),
+        provided_ids: own_ids,
         depends,
-        breaks: Vec::new(),
+        breaks,
         style: "forge".into(),
     })
+}
+
+fn read_meta_from_archive<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Option<ModMeta> {
+    if let Some(text) = read_entry(archive, "fabric.mod.json") {
+        return parse_fabric(&text);
+    }
+    if let Some(text) = read_entry(archive, "quilt.mod.json") {
+        return parse_quilt(&text);
+    }
+    if let Some(text) = read_entry(archive, "META-INF/neoforge.mods.toml") {
+        return parse_forge(&text);
+    }
+    if let Some(text) = read_entry(archive, "META-INF/mods.toml") {
+        return parse_forge(&text);
+    }
+    None
+}
+
+/// 找出 jar 内部的 Jar-in-Jar 文件。Forge 用 META-INF/jarjar，
+/// Fabric / Quilt 用 META-INF/jars。
+fn nested_jar_names<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Vec<String> {
+    let mut out = Vec::new();
+    for i in 0..archive.len() {
+        let Ok(entry) = archive.by_index(i) else {
+            continue;
+        };
+        let Ok(name) = entry.name() else {
+            continue;
+        };
+        let name = name.to_string();
+        let lower = name.to_lowercase();
+        if lower.ends_with(".jar")
+            && (lower.starts_with("meta-inf/jarjar/") || lower.starts_with("meta-inf/jars/"))
+        {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// 读取内置 jar 的 mod id，最多递归三层。内置依赖同样会被加载器注册，
+/// 因此它们也能满足其他模组声明的 required 前置。
+fn collect_nested_ids<R: Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    depth: usize,
+) -> Vec<String> {
+    if depth == 0 {
+        return Vec::new();
+    }
+    let mut ids = Vec::new();
+    for name in nested_jar_names(archive) {
+        let Some(bytes) = read_entry_bytes(archive, &name) else {
+            continue;
+        };
+        let Ok(mut nested) = zip::ZipArchive::new(Cursor::new(bytes)) else {
+            continue;
+        };
+        if let Some(meta) = read_meta_from_archive(&mut nested) {
+            for id in meta.provided_ids {
+                push_unique(&mut ids, id);
+            }
+        }
+        for id in collect_nested_ids(&mut nested, depth - 1) {
+            push_unique(&mut ids, id);
+        }
+    }
+    ids
 }
 
 fn read_mod_meta(path: &Path) -> Option<ModMeta> {
     let file = File::open(path).ok()?;
     let mut archive = zip::ZipArchive::new(file).ok()?;
-    let mut meta = if let Some(text) = read_entry(&mut archive, "fabric.mod.json") {
-        parse_fabric(&text)
-    } else if let Some(text) = read_entry(&mut archive, "quilt.mod.json") {
-        parse_quilt(&text)
-    } else if let Some(text) = read_entry(&mut archive, "META-INF/neoforge.mods.toml") {
-        parse_forge(&text)
-    } else if let Some(text) = read_entry(&mut archive, "META-INF/mods.toml") {
-        parse_forge(&text)
-    } else {
-        None
-    }?;
+    let mut meta = read_meta_from_archive(&mut archive)?;
     meta.file = path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
+    for id in collect_nested_ids(&mut archive, 2) {
+        push_unique(&mut meta.provided_ids, id);
+    }
     Some(meta)
+}
+
+fn scan_mods_dir(mods_dir: &Path) -> Vec<ModMeta> {
+    let Ok(entries) = std::fs::read_dir(mods_dir) else {
+        return Vec::new();
+    };
+    let mut mods = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        if !name.ends_with(".jar") {
+            continue;
+        }
+        if let Some(meta) = read_mod_meta(&path) {
+            mods.push(meta);
+        }
+    }
+    mods.sort_by(|a, b| a.file.cmp(&b.file));
+    mods
 }
 
 /// 纯分析：输入已解析的模组元数据，输出问题列表。
 fn analyze(mods: &[ModMeta], loader: &str) -> Vec<ModIssue> {
     let mut issues = Vec::new();
     let loader = loader.to_lowercase();
-    let installed: HashSet<String> = mods.iter().map(|m| m.id.to_lowercase()).collect();
+    let installed: HashSet<String> = mods
+        .iter()
+        .flat_map(|m| m.provided_ids.iter().cloned())
+        .collect();
 
-    // 1. 重复 mod id：同一个模组装了多个版本。
+    // 1. 重复 mod id：同一个模组装了多个顶层版本。
+    // 内置 jar 可能被多个模组各自打包一次，不算重复安装。
     let mut by_id: HashMap<String, Vec<String>> = HashMap::new();
     for m in mods {
-        by_id.entry(m.id.to_lowercase()).or_default().push(m.file.clone());
+        for id in &m.own_ids {
+            by_id.entry(id.clone()).or_default().push(m.file.clone());
+        }
+    }
+    for files in by_id.values_mut() {
+        files.sort();
+        files.dedup();
     }
     for (id, files) in &by_id {
         if files.len() > 1 {
@@ -261,6 +404,9 @@ fn analyze(mods: &[ModMeta], loader: &str) -> Vec<ModIssue> {
 
     // 2. 加载器错装：Fabric 模组放进 Forge 实例，反之亦然。
     for m in mods {
+        if m.own_ids.is_empty() {
+            continue;
+        }
         let mismatch = matches!(
             (loader.as_str(), m.style.as_str()),
             ("forge" | "neoforge", "fabric" | "quilt")
@@ -275,39 +421,60 @@ fn analyze(mods: &[ModMeta], loader: &str) -> Vec<ModIssue> {
                     "{} 是 {} 模组，但实例加载器是 {}",
                     m.file,
                     m.style,
-                    if loader.is_empty() { "未知" } else { loader.as_str() }
+                    if loader.is_empty() {
+                        "未知"
+                    } else {
+                        loader.as_str()
+                    }
                 ),
                 files: vec![m.file.clone()],
             });
         }
     }
 
-    // 3. 必需前置缺失。
+    // 3. 必需前置缺失。按 mod id 判断，不要求版本号完全一致；
+    // Jar-in-Jar 中提供的依赖也算已安装。
+    let mut reported: HashSet<(String, String)> = HashSet::new();
     for m in mods {
         for dep in &m.depends {
-            let dep_l = dep.to_lowercase();
-            if is_builtin(&dep_l) || installed.contains(&dep_l) {
+            if is_builtin(dep) || installed.contains(dep) {
                 continue;
             }
-            // Fabric API 在 jar 里的 mod id 是 fabric-api；有些模组写 fabric，
-            // 这里不强行映射，保持保守提示，避免误报太多。
+            if !reported.insert((m.file.clone(), dep.clone())) {
+                continue;
+            }
             issues.push(ModIssue {
                 severity: "warning".into(),
                 kind: "missing-dependency".into(),
-                message: format!("{}（{}）需要前置 {}，但 mods 目录里没有", m.name, m.file, dep),
+                message: format!(
+                    "{}（{}）需要前置 {}，但 mods 目录里没有",
+                    m.name, m.file, dep
+                ),
                 files: vec![m.file.clone()],
             });
         }
     }
 
     // 4. 模组明确声明的不兼容项。
+    let mut providers: HashMap<String, Vec<String>> = HashMap::new();
+    for m in mods {
+        for id in &m.provided_ids {
+            providers
+                .entry(id.clone())
+                .or_default()
+                .push(m.file.clone());
+        }
+    }
+    for files in providers.values_mut() {
+        files.sort();
+        files.dedup();
+    }
     for m in mods {
         for broken in &m.breaks {
-            let broken_l = broken.to_lowercase();
-            if is_builtin(&broken_l) || !installed.contains(&broken_l) {
+            if is_builtin(broken) || !installed.contains(broken) {
                 continue;
             }
-            let files = by_id.get(&broken_l).cloned().unwrap_or_default();
+            let files = providers.get(broken).cloned().unwrap_or_default();
             issues.push(ModIssue {
                 severity: "error".into(),
                 kind: "incompatible".into(),
@@ -326,23 +493,7 @@ pub fn preflight_instance(version_id: String) -> Result<PreflightReport, String>
     let meta = crate::versions::load_instance(&version_id)
         .ok_or_else(|| format!("找不到实例：{version_id}"))?;
     let mods_dir = meta.run_dir().join("mods");
-    let Ok(entries) = std::fs::read_dir(&mods_dir) else {
-        return Ok(PreflightReport::default());
-    };
-    let mut mods = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or_default();
-        if !name.ends_with(".jar") {
-            continue;
-        }
-        if let Some(meta) = read_mod_meta(&path) {
-            mods.push(meta);
-        }
-    }
+    let mods = scan_mods_dir(&mods_dir);
     let issues = analyze(&mods, &meta.local.loader);
     Ok(PreflightReport {
         mod_count: mods.len(),
@@ -353,12 +504,14 @@ pub fn preflight_instance(version_id: String) -> Result<PreflightReport, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     fn meta(id: &str, file: &str, style: &str) -> ModMeta {
         ModMeta {
-            id: id.into(),
             file: file.into(),
             name: id.into(),
+            own_ids: vec![id.into()],
+            provided_ids: vec![id.into()],
             style: style.into(),
             ..Default::default()
         }
@@ -370,8 +523,18 @@ mod tests {
             r#"{"id":"sodium","name":"Sodium","depends":{"minecraft":"*","fabric-api":"*"}}"#,
         )
         .unwrap();
-        assert_eq!(m.id, "sodium");
+        assert_eq!(m.own_ids, vec!["sodium".to_string()]);
         assert!(m.depends.contains(&"fabric-api".to_string()));
+    }
+
+    #[test]
+    fn parses_fabric_provides() {
+        let m = parse_fabric(
+            r#"{"id":"embeddium","name":"Embeddium","provides":["sodium"],"depends":{"minecraft":"*"}}"#,
+        )
+        .unwrap();
+        assert!(m.provided_ids.contains(&"sodium".to_string()));
+        assert_eq!(m.own_ids, vec!["embeddium"]);
     }
 
     #[test]
@@ -408,9 +571,115 @@ modId="optionalmod"
 mandatory=false
 "#;
         let m = parse_forge(text).unwrap();
-        assert_eq!(m.id, "jei");
+        assert_eq!(m.own_ids, vec!["jei".to_string()]);
         assert!(m.depends.contains(&"forge".to_string()));
         assert!(m.depends.contains(&"mezzconfig".to_string()));
         assert!(!m.depends.contains(&"optionalmod".to_string()));
+    }
+
+    #[test]
+    fn parses_forge_inline_comments_without_polluting_ids() {
+        let text = r#"
+[[mods]] #mandatory
+modId="jei" #mandatory
+displayName="Just Enough Items" #mandatory
+
+[[dependencies.jeresources]]
+modId="jei" #mandatory
+mandatory=true
+versionRange="[15.2.0,)" #mandatory
+"#;
+        let m = parse_forge(text).unwrap();
+        assert_eq!(m.own_ids, vec!["jei"]);
+        assert_eq!(m.name, "Just Enough Items");
+        assert!(m.depends.contains(&"jei".to_string()));
+        assert!(!m.depends.iter().any(|d| d.contains('#')));
+    }
+
+    #[test]
+    fn parses_forge_multiple_mod_entries() {
+        let text = r#"
+[[mods]]
+modId="embeddium"
+displayName="Embeddium"
+
+[[mods]]
+modId="rubidium"
+displayName="Rubidium (Embeddium)"
+"#;
+        let m = parse_forge(text).unwrap();
+        assert_eq!(m.own_ids, vec!["embeddium", "rubidium"]);
+        assert_eq!(
+            m.own_ids,
+            vec!["embeddium".to_string(), "rubidium".to_string()]
+        );
+    }
+
+    #[test]
+    fn parses_neoforge_required_type() {
+        let text = r#"
+[[mods]]
+modId="example"
+displayName="Example"
+
+[[dependencies.example]]
+modId="neoforge"
+type="required"
+"#;
+        let m = parse_forge(text).unwrap();
+        assert!(m.depends.contains(&"neoforge".to_string()));
+    }
+
+    #[test]
+    fn installed_dependency_satisfies_even_if_version_differs() {
+        let mut dependent = meta("jer", "jer.jar", "forge");
+        dependent.depends = vec!["jei".into()];
+        let installed = meta("jei", "jei-15.3.0.4.jar", "forge");
+        let issues = analyze(&[dependent, installed], "forge");
+        assert!(!issues.iter().any(|i| i.kind == "missing-dependency"));
+    }
+
+    #[test]
+    fn nested_jar_ids_are_collected() {
+        let nested = {
+            let mut buf = Cursor::new(Vec::new());
+            {
+                let mut zip = zip::ZipWriter::new(&mut buf);
+                zip.start_file(
+                    "META-INF/mods.toml",
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+                zip.write_all(
+                    br#"
+[[mods]]
+modId="flywheel"
+displayName="Flywheel"
+"#,
+                )
+                .unwrap();
+                zip.finish().unwrap();
+            }
+            buf.into_inner()
+        };
+
+        let outer = {
+            let mut buf = Cursor::new(Vec::new());
+            {
+                let mut zip = zip::ZipWriter::new(&mut buf);
+                zip.start_file(
+                    "META-INF/jarjar/flywheel-forge-1.20.1-0.6.10-7.jar",
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+                zip.write_all(&nested).unwrap();
+                zip.finish().unwrap();
+            }
+            buf.into_inner()
+        };
+
+        let mut archive = zip::ZipArchive::new(Cursor::new(outer)).unwrap();
+        let ids = collect_nested_ids(&mut archive, 2);
+        assert!(ids.contains(&"flywheel".to_string()));
     }
 }
