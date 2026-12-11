@@ -105,6 +105,26 @@ jobs:
         if: ${{ !startsWith(matrix.platform, 'macos') }}
         run: tauri build --target ${{ matrix.target }}
 
+      - name: 修补 Linux AppImage 的 WebKit 子进程
+        if: matrix.platform == 'ubuntu-22.04'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          APPDIR=$(find "src-tauri/target/${{ matrix.target }}/release/bundle/appimage" -maxdepth 1 -type d -name '*.AppDir' | head -1)
+          APPIMAGE=$(find "src-tauri/target/${{ matrix.target }}/release/bundle/appimage" -maxdepth 1 -type f -name '*.AppImage' | head -1)
+          if [ -z "$APPDIR" ] || [ -z "$APPIMAGE" ]; then
+            echo "::warning::没有找到 AppImage 或 AppDir，跳过 WebKit 修补"
+            exit 0
+          fi
+          sudo apt-get install -y squashfs-tools
+          mkdir -p "$APPDIR/usr/lib/x86_64-linux-gnu"
+          cp -a /usr/lib/x86_64-linux-gnu/webkit2gtk-4.1 "$APPDIR/usr/lib/x86_64-linux-gnu/"
+          cp -a "$APPDIR/usr/lib/libwebkit2gtk-4.1.so.0" "$APPDIR/usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/"
+          curl -L --fail -o /tmp/appimagetool.AppImage https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool.AppImage
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 /tmp/appimagetool.AppImage --no-appstream "$APPDIR" "$APPIMAGE"
+
       - name: 归集产物
         shell: bash
         run: |
