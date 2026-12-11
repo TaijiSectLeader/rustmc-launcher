@@ -2095,6 +2095,7 @@ async function openProfileManager(account) {
     try {
       const url = await call('get_account_avatar', { accountId, force: true });
       avatarCache.set(accountId, url);
+      await hydrateAvatars();
     } catch (_) { /* 默认皮肤或网络失败时保持占位 */ }
   };
 
