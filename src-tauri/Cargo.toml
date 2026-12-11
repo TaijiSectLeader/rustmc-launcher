@@ -1,6 +1,6 @@
 [package]
 name = "mc-weather-launcher"
-version = "0.8.2"
+version = "0.8.3"
 description = "MC 天气启动器 —— Tauri 2 桌面端（Rust 后端 + 原生 Web 前端，全新重写）"
 edition = "2024"
 
@@ -17,7 +17,7 @@ anyhow = "1"
 thiserror = "1"
 futures = "0.3"
 tokio = { version = "1", features = ["full"] }
-reqwest = { version = "0.13", default-features = false, features = ["form", "json", "query", "rustls", "stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["form", "json", "query", "rustls", "stream", "multipart"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 tar = "0.4"
 flate2 = "1.0"

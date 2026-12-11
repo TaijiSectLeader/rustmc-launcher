@@ -35,6 +35,7 @@ mod model;
 mod modpack;
 mod options;
 mod paths;
+mod profile;
 mod provision;
 mod system;
 mod update;
@@ -72,6 +73,10 @@ pub fn run() {
             accounts::remove_account,
             accounts::refresh_account,
             avatar::get_account_avatar,
+            profile::get_account_profile,
+            profile::upload_account_skin,
+            profile::reset_account_skin,
+            profile::set_account_cape,
             open_external_url,
             // 版本
             versions::get_manifest,

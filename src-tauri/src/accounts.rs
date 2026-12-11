@@ -225,6 +225,9 @@ fn upsert(account: Account) -> Result<Account, String> {
         if account.skin_url.is_empty() {
             account.skin_url = existing.skin_url.clone();
         }
+        if account.cape_id.is_empty() {
+            account.cape_id = existing.cape_id.clone();
+        }
         *existing = account.clone();
     } else {
         account.selected = store.accounts.is_empty() || account.selected;
@@ -358,6 +361,7 @@ pub async fn third_party_login(
         expires_at: 0,
         auth_server: base,
         skin_url: String::new(),
+        cape_id: String::new(),
         oauth_client_id: String::new(),
     };
     upsert(account).map(|a| AccountView::from(&a))
@@ -370,6 +374,17 @@ pub fn set_skin_url(id: &str, url: &str) {
         && account.skin_url != url
     {
         account.skin_url = url.to_string();
+        let _ = persist(&store);
+    }
+}
+
+/// 记录当前装备的披风 ID；空字符串表示未装备。
+pub fn set_cape_id(id: &str, cape_id: &str) {
+    let mut store = load_store();
+    if let Some(account) = store.accounts.iter_mut().find(|a| a.id == id)
+        && account.cape_id != cape_id
+    {
+        account.cape_id = cape_id.to_string();
         let _ = persist(&store);
     }
 }
@@ -1185,6 +1200,7 @@ async fn complete_xbox_chain(
         expires_at: now_secs() + expires_in,
         auth_server: String::new(),
         skin_url,
+        cape_id: String::new(),
         oauth_client_id: oauth_client_id.to_string(),
     })
 }

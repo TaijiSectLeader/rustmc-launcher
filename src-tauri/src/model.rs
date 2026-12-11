@@ -34,6 +34,9 @@ pub struct Account {
     /// 官方档案里的皮肤纹理地址（微软账号登录时写入，头像缓存用）。
     #[serde(default)]
     pub skin_url: String,
+    /// 当前装备的披风 ID；空表示未装备披风。
+    #[serde(default)]
+    pub cape_id: String,
     /// 该微软账号登录时使用的 Azure Client ID。续期必须用同一个应用，
     /// 否则 refresh_token 会被微软拒绝。旧账号为空时按 HMCL 公共 ID 处理。
     #[serde(default)]
@@ -68,6 +71,28 @@ impl From<&Account> for AccountView {
             skin_url: a.skin_url.clone(),
         }
     }
+}
+
+/// 微软档案里的披风条目。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CapeInfo {
+    pub id: String,
+    #[serde(default)]
+    pub alias: String,
+    #[serde(default)]
+    pub url: String,
+}
+
+/// 账号皮肤 / 披风档案：只返回给前端展示，不包含令牌。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AccountProfile {
+    pub name: String,
+    pub skin_url: String,
+    /// classic / slim
+    pub skin_variant: String,
+    /// 当前装备的披风 ID；空表示未装备。
+    pub cape_id: String,
+    pub capes: Vec<CapeInfo>,
 }
 
 /// 本地已安装版本 / 实例条目。

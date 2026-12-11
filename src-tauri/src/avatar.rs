@@ -233,6 +233,13 @@ async fn third_party_skin_url(account: &Account) -> Result<String, String> {
     Ok(url)
 }
 
+/// 清除某账号的头像缓存；换肤后调用，避免继续显示旧皮肤。
+pub fn clear_cache(account: &Account) {
+    let (png, sidecar) = cache_paths(account);
+    let _ = fs::remove_file(png);
+    let _ = fs::remove_file(sidecar);
+}
+
 /// 获取账号头像，返回 `data:image/png;base64,...` 形式的 64×64 皮肤。
 ///
 /// `force = true` 时忽略本地缓存（账号管理页的「刷新头像」）。

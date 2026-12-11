@@ -1973,11 +1973,192 @@ function accountManagerRowsHtml() {
       </div>
       <div class="acc-mgr-actions">
         ${a.selected ? '' : `<button class="btn secondary btn-sm" data-act="select">设为当前</button>`}
+        ${a.kind === 'microsoft' ? '<button class="btn secondary btn-sm" data-act="profile">皮肤/披风</button>' : ''}
         ${a.kind === 'microsoft' ? '<button class="btn secondary btn-sm" data-act="refresh">刷新令牌</button>' : ''}
         ${a.kind === 'offline' ? '' : '<button class="btn secondary btn-sm" data-act="avatar">刷新头像</button>'}
         <button class="btn secondary btn-sm danger" data-act="remove">删除</button>
       </div>
     </div>`).join('');
+}
+
+function fileToDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('读取皮肤文件失败'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function capeCardsHtml(profile) {
+  if (!profile.capes.length) {
+    return '<div class="dim">这个账号还没有可用披风。购买 / 活动获得的披风会出现在这里。</div>';
+  }
+  return profile.capes.map((cape) => `
+    <div class="cape-card ${cape.id === profile.cape_id ? 'active' : ''}">
+      ${cape.url ? `<img src="${esc(cape.url)}" alt="${esc(cape.alias || '披风')}">` : '<div class="cape-placeholder">披风</div>'}
+      <div class="cape-name">${esc(cape.alias || '披风')}</div>
+      <button class="btn secondary btn-sm" data-cape="${esc(cape.id)}" ${cape.id === profile.cape_id ? 'disabled' : ''}>
+        ${cape.id === profile.cape_id ? '当前装备' : '使用'}
+      </button>
+    </div>`).join('');
+}
+
+async function openProfileManager(account) {
+  closeModal();
+  const accountId = account.id;
+  let profile = null;
+
+  const mask = document.createElement('div');
+  mask.id = 'modal-mask';
+  mask.className = 'modal-mask';
+  mask.innerHTML = `
+    <div class="modal-card" style="width:min(880px,95vw);max-height:90vh;overflow:auto;">
+      <div class="modal-title">皮肤与披风 · ${esc(account.name)}</div>
+      <div class="modal-body">
+        <div class="dim" style="margin-bottom:12px;">微软正版账号可直接上传 64×64 或 64×32 的 PNG 皮肤，并在已拥有的披风之间切换。第三方账号请到认证服务器管理。</div>
+        <div class="profile-grid">
+          <section class="profile-pane">
+            <div class="profile-pane-title">皮肤</div>
+            <div class="skin-row">
+              <img id="pf-skin" class="skin-preview" alt="当前皮肤">
+              <div class="skin-controls">
+                <div class="dim" id="pf-model">当前模型：Classic</div>
+                <label class="file-pick">
+                  <span>选择 PNG 皮肤</span>
+                  <input type="file" id="pf-file" accept="image/png">
+                </label>
+                <select id="pf-variant" class="select">
+                  <option value="classic">Classic（经典）</option>
+                  <option value="slim">Slim（纤细）</option>
+                </select>
+                <div class="profile-buttons">
+                  <button class="btn" id="pf-upload">上传皮肤</button>
+                  <button class="btn secondary" id="pf-reset">恢复默认</button>
+                </div>
+                <div class="dim" id="pf-status"></div>
+              </div>
+            </div>
+          </section>
+          <section class="profile-pane">
+            <div class="profile-pane-title">披风</div>
+            <div id="pf-capes" class="cape-grid"><div class="dim">正在读取披风列表…</div></div>
+            <div class="profile-buttons" style="margin-top:10px;">
+              <button class="btn secondary" id="pf-cape-off" disabled>卸下披风</button>
+            </div>
+          </section>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn secondary" id="pf-close">关闭</button>
+      </div>
+    </div>`;
+  document.body.appendChild(mask);
+
+  const el = (sel) => mask.querySelector(sel);
+  const render = (next) => {
+    profile = next;
+    const skin = el('#pf-skin');
+    if (next.skin_url) {
+      skin.src = next.skin_url;
+      skin.classList.remove('empty');
+    } else {
+      skin.removeAttribute('src');
+      skin.classList.add('empty');
+    }
+    el('#pf-model').textContent = `当前模型：${next.skin_variant === 'slim' ? 'Slim' : 'Classic'}`;
+    el('#pf-variant').value = next.skin_variant === 'slim' ? 'slim' : 'classic';
+    el('#pf-capes').innerHTML = capeCardsHtml(next);
+    el('#pf-cape-off').disabled = !next.cape_id;
+    el('#pf-status').textContent = next.cape_id
+      ? `当前披风：${(next.capes.find((c) => c.id === next.cape_id) || {}).alias || next.cape_id}`
+      : '当前没有装备披风';
+
+    el('#pf-capes').querySelectorAll('button[data-cape]').forEach((btn) => {
+      btn.onclick = async () => {
+        btn.disabled = true;
+        btn.textContent = '应用中…';
+        try {
+          const updated = await call('set_account_cape', { accountId, capeId: btn.dataset.cape });
+          render(updated);
+          toast('披风已更新');
+        } catch (_) {
+          btn.disabled = false;
+          btn.textContent = '使用';
+        }
+      };
+    });
+  };
+
+  const refreshAvatar = async () => {
+    avatarCache.delete(accountId);
+    try {
+      const url = await call('get_account_avatar', { accountId, force: true });
+      avatarCache.set(accountId, url);
+    } catch (_) { /* 默认皮肤或网络失败时保持占位 */ }
+  };
+
+  el('#pf-close').onclick = () => { closeModal(); openAccountManager(); };
+  mask.addEventListener('click', (e) => {
+    if (e.target === mask) { closeModal(); openAccountManager(); }
+  });
+
+  el('#pf-upload').onclick = async () => {
+    const file = el('#pf-file').files[0];
+    if (!file) { toast('先选择一个 PNG 皮肤文件'); return; }
+    if (file.size > 24 * 1024) { toast('皮肤文件不能超过 24 KB'); return; }
+    const btn = el('#pf-upload');
+    btn.disabled = true;
+    btn.textContent = '上传中…';
+    el('#pf-status').textContent = '正在上传并应用皮肤…';
+    try {
+      const dataUrl = await fileToDataUrl(file);
+      const updated = await call('upload_account_skin', {
+        accountId,
+        pngBase64: dataUrl,
+        variant: el('#pf-variant').value,
+      });
+      render(updated);
+      await refreshAvatar();
+      toast('皮肤已上传');
+    } catch (_) {
+      el('#pf-status').textContent = '上传失败，请检查文件尺寸与网络';
+    }
+    btn.disabled = false;
+    btn.textContent = '上传皮肤';
+  };
+
+  el('#pf-reset').onclick = async () => {
+    const btn = el('#pf-reset');
+    btn.disabled = true;
+    btn.textContent = '恢复中…';
+    try {
+      const updated = await call('reset_account_skin', { accountId });
+      render(updated);
+      await refreshAvatar();
+      toast('已恢复默认皮肤');
+    } catch (_) { /* 错误已提示 */ }
+    btn.disabled = false;
+    btn.textContent = '恢复默认';
+  };
+
+  el('#pf-cape-off').onclick = async () => {
+    const btn = el('#pf-cape-off');
+    btn.disabled = true;
+    btn.textContent = '卸下中…';
+    try {
+      const updated = await call('set_account_cape', { accountId, capeId: null });
+      render(updated);
+      toast('已卸下披风');
+    } catch (_) { /* 错误已提示 */ }
+    btn.textContent = '卸下披风';
+  };
+
+  try {
+    render(await call('get_account_profile', { accountId }));
+  } catch (_) {
+    closeModal();
+  }
 }
 
 async function openAccountManager() {
@@ -2026,6 +2207,11 @@ async function openAccountManager() {
             await refresh();
             toast(`已切换到 ${account.name}`);
           } catch (_) { btn.disabled = false; }
+          return;
+        }
+
+        if (act === 'profile') {
+          openProfileManager(account);
           return;
         }
 
