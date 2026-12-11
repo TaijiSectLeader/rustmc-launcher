@@ -694,15 +694,15 @@ async fn start_embedded_ms_login(
     let client_id = DEFAULT_MS_CLIENT_ID.to_string();
     let redirect_uri = MS_LEGACY_REDIRECT.to_string();
     let state_token = random_urlsafe(32);
-    let code_verifier = random_urlsafe(64);
-    let challenge = pkce_challenge(&code_verifier);
     let login_id = random_urlsafe(18);
     let window_label = format!("ms-login-{}", &login_id[..8.min(login_id.len())]);
 
     let mut url = reqwest::Url::parse(MS_AUTHORIZE_V2).map_err(|e| e.to_string())?;
     // 对齐微软官方 Minecraft 启动器的授权请求：Live Connect 的
-    // `lw/fl/xsup` 兼容参数 + PKCE，避免部分账号在兑换 code 时被
-    // 微软以 server_error 拒绝。
+    // `lw/fl/xsup` 兼容参数。官方这个公共客户端是旧版 Live Connect
+    // 应用，服务端不接受 PKCE 的 code_verifier（会返回
+    // invalid_grant: code_verifier does not match code_challenge），
+    // 因此这里只保留授权码 + state 校验，不再发送 code_challenge。
     url.query_pairs_mut()
         .append_pair("client_id", &client_id)
         .append_pair("response_type", "code")
@@ -713,8 +713,6 @@ async fn start_embedded_ms_login(
         .append_pair("lw", "1")
         .append_pair("fl", "dob,easi2")
         .append_pair("xsup", "1")
-        .append_pair("code_challenge", &challenge)
-        .append_pair("code_challenge_method", "S256")
         .append_pair("state", &state_token);
 
     let (tx, receiver) = oneshot::channel();
@@ -788,7 +786,7 @@ async fn start_embedded_ms_login(
         PendingAuth {
             receiver,
             client_id,
-            code_verifier,
+            code_verifier: String::new(),
             redirect_uri: redirect_uri.clone(),
             legacy: true,
             window_label: Some(window_label.clone()),
@@ -901,11 +899,9 @@ async fn finish_authorization(pending: PendingAuth) -> Result<AccountView, Strin
         ("redirect_uri", pending.redirect_uri.as_str()),
     ];
     if pending.legacy {
-        // Live Connect 兑换也必须带上授权时使用的 scope；官方启动器同时使用 PKCE。
+        // Live Connect 兑换必须带上授权时使用的 scope；官方这个公共客户端
+        // 不支持 PKCE，不能发送 code_verifier，否则会报 code_verifier 不匹配。
         form.push(("scope", MS_LEGACY_SCOPE));
-        if !pending.code_verifier.is_empty() {
-            form.push(("code_verifier", pending.code_verifier.as_str()));
-        }
     } else {
         form.push(("code_verifier", pending.code_verifier.as_str()));
         form.push(("scope", MS_SCOPE));

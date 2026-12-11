@@ -1,5 +1,12 @@
 # MC Weather Launcher
 
+## 0.9.2 更新
+
+- 修复 v0.9.1 微软登录在兑换令牌时出现的 `invalid_grant：The provided 'code_verifier' input value does not match the original 'code_challenge'`。
+- 微软官方 Minecraft 公共客户端是旧版 Live Connect 应用，服务端不接受 PKCE；0.9.2 对这条登录链路移除 `code_challenge` / `code_verifier`，保留 `state` 校验与授权码兑换时必需的 `scope`。
+- 自定义 Azure Client ID 的登录仍保留 PKCE。
+- 服务器功能与 0.9.0 / 0.9.1 一致，无行为变化。
+
 ## 0.9.1 更新
 
 - 修复微软正版登录在「兑换微软令牌」阶段报 `server_error：The request could not be completed` 的问题：官方 Minecraft 登录改为与官方启动器一致的消费者 v2 授权入口与 PKCE 请求，并在兑换授权码时补上 `scope` 与 `code_verifier`。
