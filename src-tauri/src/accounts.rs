@@ -400,6 +400,9 @@ const DEFAULT_MS_CLIENT_ID: &str = "00000000402b5328";
 /// 旧版本默认使用的 HMCL 公共 Client ID，仅用于兼容已经登录的旧账号续期。
 const HMCL_MS_CLIENT_ID: &str = "6a3728d6-27a3-4180-99bb-479895b8f88e";
 const MS_AUTHORIZE: &str = "https://login.live.com/oauth20_authorize.srf";
+/// 消费者账号的 v2 授权入口；会带上 uaid/msproxy 上下文再跳转到
+/// Live Connect，和 PCL2 / HMCL 的登录流程一致。
+const MS_AUTHORIZE_V2: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize";
 const MS_LIVE_TOKEN: &str = "https://login.live.com/oauth20_token.srf";
 const MS_DEVICECODE: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode";
 const MS_TOKEN: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token";
@@ -691,16 +694,27 @@ async fn start_embedded_ms_login(
     let client_id = DEFAULT_MS_CLIENT_ID.to_string();
     let redirect_uri = MS_LEGACY_REDIRECT.to_string();
     let state_token = random_urlsafe(32);
+    let code_verifier = random_urlsafe(64);
+    let challenge = pkce_challenge(&code_verifier);
     let login_id = random_urlsafe(18);
     let window_label = format!("ms-login-{}", &login_id[..8.min(login_id.len())]);
 
-    let mut url = reqwest::Url::parse(MS_AUTHORIZE).map_err(|e| e.to_string())?;
+    let mut url = reqwest::Url::parse(MS_AUTHORIZE_V2).map_err(|e| e.to_string())?;
+    // 对齐微软官方 Minecraft 启动器的授权请求：Live Connect 的
+    // `lw/fl/xsup` 兼容参数 + PKCE，避免部分账号在兑换 code 时被
+    // 微软以 server_error 拒绝。
     url.query_pairs_mut()
         .append_pair("client_id", &client_id)
         .append_pair("response_type", "code")
         .append_pair("redirect_uri", &redirect_uri)
         .append_pair("scope", MS_LEGACY_SCOPE)
+        .append_pair("response_mode", "query")
         .append_pair("prompt", "select_account")
+        .append_pair("lw", "1")
+        .append_pair("fl", "dob,easi2")
+        .append_pair("xsup", "1")
+        .append_pair("code_challenge", &challenge)
+        .append_pair("code_challenge_method", "S256")
         .append_pair("state", &state_token);
 
     let (tx, receiver) = oneshot::channel();
@@ -774,7 +788,7 @@ async fn start_embedded_ms_login(
         PendingAuth {
             receiver,
             client_id,
-            code_verifier: String::new(),
+            code_verifier,
             redirect_uri: redirect_uri.clone(),
             legacy: true,
             window_label: Some(window_label.clone()),
@@ -886,7 +900,13 @@ async fn finish_authorization(pending: PendingAuth) -> Result<AccountView, Strin
         ("grant_type", "authorization_code"),
         ("redirect_uri", pending.redirect_uri.as_str()),
     ];
-    if !pending.legacy {
+    if pending.legacy {
+        // Live Connect 兑换也必须带上授权时使用的 scope；官方启动器同时使用 PKCE。
+        form.push(("scope", MS_LEGACY_SCOPE));
+        if !pending.code_verifier.is_empty() {
+            form.push(("code_verifier", pending.code_verifier.as_str()));
+        }
+    } else {
         form.push(("code_verifier", pending.code_verifier.as_str()));
         form.push(("scope", MS_SCOPE));
     }
@@ -899,7 +919,11 @@ async fn finish_authorization(pending: PendingAuth) -> Result<AccountView, Strin
     let status = resp.status();
     let text = resp.text().await.map_err(|e| e.to_string())?;
     if !status.is_success() {
-        return Err(format!("兑换微软令牌失败：{}", short_error(&text)));
+        return Err(format!(
+            "兑换微软令牌失败（HTTP {}）：{}",
+            status.as_u16(),
+            token_exchange_error(&text)
+        ));
     }
     let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     let access_token = v
@@ -959,6 +983,21 @@ pub async fn ms_login_start() -> Result<MsDeviceCode, String> {
         expires_in: d.expires_in.max(60),
         message: d.message,
     })
+}
+
+/// 兑换授权码失败时的可读错误：保留微软 correlation_id，并区分服务端临时错误。
+fn token_exchange_error(text: &str) -> String {
+    let brief = short_error(text);
+    let mut out = brief.clone();
+    if brief.starts_with("server_error") {
+        out.push_str("。这是微软登录服务返回的服务端错误，不是账号或密码错误；请关闭登录窗口后重试，或换网络、稍后再试");
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(text)
+        && let Some(cid) = v.get("correlation_id").and_then(|c| c.as_str())
+    {
+        out.push_str(&format!("（correlation_id: {cid}）"));
+    }
+    out
 }
 
 /// 把微软的错误 JSON 压成一行可读文本。

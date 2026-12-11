@@ -1,5 +1,11 @@
 # MC Weather Launcher
 
+## 0.9.1 更新
+
+- 修复微软正版登录在「兑换微软令牌」阶段报 `server_error：The request could not be completed` 的问题：官方 Minecraft 登录改为与官方启动器一致的消费者 v2 授权入口与 PKCE 请求，并在兑换授权码时补上 `scope` 与 `code_verifier`。
+- 兑换失败提示现在会带 HTTP 状态码与微软 `correlation_id`，便于判断是账号问题还是微软服务端临时异常。
+- 服务器功能与 0.9.0 一致，无其他行为变化。
+
 ## 0.9.0 更新
 
 - 新增「服务器」页：独立创建、启动、停止和删除 Minecraft 服务端，与游戏实例目录完全隔离。
