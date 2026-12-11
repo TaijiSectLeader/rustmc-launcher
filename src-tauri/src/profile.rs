@@ -84,7 +84,8 @@ fn parse_profile(value: &serde_json::Value) -> AccountProfile {
         .and_then(|s| s.get("variant"))
         .and_then(|v| v.as_str())
         .unwrap_or("classic")
-        .to_string();
+        .trim()
+        .to_ascii_lowercase();
 
     let capes = value
         .get("capes")
@@ -183,6 +184,10 @@ fn decode_png(png_base64: &str) -> Result<Vec<u8>, String> {
         .unwrap_or(raw);
     if payload.is_empty() {
         return Err("没有收到皮肤文件".into());
+    }
+    // 先按编码长度拦截，避免超大 Base64 在解码时先占一大块内存。
+    if payload.len() > MAX_SKIN_BYTES * 4 / 3 + 16 {
+        return Err("皮肤文件不能超过 24 KB".into());
     }
     let bytes = STANDARD
         .decode(payload.as_bytes())
@@ -403,7 +408,7 @@ mod tests {
             "name": "Steve",
             "skins": [
                 {"state": "INACTIVE", "url": "http://textures.minecraft.net/skin/old", "variant": "classic"},
-                {"state": "ACTIVE", "url": "http://textures.minecraft.net/skin/new", "variant": "slim"}
+                {"state": "ACTIVE", "url": "http://textures.minecraft.net/skin/new", "variant": "SLIM"}
             ],
             "capes": [
                 {"id": "cape-1", "state": "INACTIVE", "alias": "Migrator", "url": "http://textures.minecraft.net/cape/1"},

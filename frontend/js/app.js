@@ -2152,6 +2152,7 @@ async function openProfileManager(account) {
       render(updated);
       toast('已卸下披风');
     } catch (_) { /* 错误已提示 */ }
+    btn.disabled = false;
     btn.textContent = '卸下披风';
   };
 
