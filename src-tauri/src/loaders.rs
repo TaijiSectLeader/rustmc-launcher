@@ -56,6 +56,37 @@ struct FabricLoader {
     stable: bool,
 }
 
+/// BMCLAPI 的 OptiFine 版本条目。
+#[derive(Debug, Deserialize)]
+struct OptiFineEntry {
+    #[serde(default)]
+    mcversion: String,
+    #[serde(default)]
+    patch: String,
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    filename: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    forge: String,
+}
+
+/// 把 `HD_U_I6` / `HD_U_I5_pre4` 拆成 BMCLAPI 需要的 type 与 patch。
+fn optifine_parts(version: &str) -> Option<(String, String)> {
+    if let Some((kind, patch)) = version.rsplit_once("_pre") {
+        if kind.is_empty() || patch.is_empty() {
+            return None;
+        }
+        return Some((kind.to_string(), format!("pre{patch}")));
+    }
+    let (kind, patch) = version.rsplit_once('_')?;
+    if kind.is_empty() || patch.is_empty() {
+        return None;
+    }
+    Some((kind.to_string(), patch.to_string()))
+}
+
 /// 从 maven-metadata.xml 文本中提取全部 `<version>` 条目。
 fn maven_versions(xml: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -217,6 +248,38 @@ pub async fn list_loader(loader: String, mc_version: String) -> Result<Vec<Loade
                 stable: true,
             }])
         }
+        "optifine" => {
+            let url = format!("https://bmclapi2.bangbang93.com/optifine/{mc_version}");
+            let entries: Vec<OptiFineEntry> = client
+                .get(&url)
+                .send()
+                .await
+                .map_err(|e| format!("OptiFine 版本请求失败：{e}"))?
+                .error_for_status()
+                .map_err(|e| format!("OptiFine 版本请求失败：{e}"))?
+                .json()
+                .await
+                .map_err(|e| format!("OptiFine 版本解析失败：{e}"))?;
+            let mut versions: Vec<LoaderVersion> = entries
+                .into_iter()
+                .filter(|e| !e.kind.is_empty() && !e.patch.is_empty())
+                .map(|e| LoaderVersion {
+                    version: format!("{}_{}", e.kind, e.patch),
+                    mc_version: if e.mcversion.is_empty() {
+                        mc_version.clone()
+                    } else {
+                        e.mcversion
+                    },
+                    stable: !e.filename.starts_with("preview_"),
+                })
+                .collect();
+            versions.sort_by(|a, b| {
+                b.stable
+                    .cmp(&a.stable)
+                    .then_with(|| b.version.cmp(&a.version))
+            });
+            Ok(versions)
+        }
         other => Err(format!("加载器 {other} 的版本查询暂未接入")),
     }
 }
@@ -271,6 +334,9 @@ pub async fn install_loader_named(
     if loader_key == "liteloader" {
         return install_liteloader(mc_version, loader_version, instance_id, display_name, app)
             .await;
+    }
+    if loader_key == "optifine" {
+        return install_optifine(mc_version, loader_version, instance_id, display_name, app).await;
     }
 
     let profile_url = match loader_key.as_str() {
@@ -391,6 +457,343 @@ pub(crate) fn safe_instance_id(raw: &str, fallback: &str) -> String {
     } else {
         result
     }
+}
+
+/// 安装独立 OptiFine 实例。
+///
+/// OptiFine 安装器自带 `optifine.Patcher`：用原版客户端 jar 做输入，
+/// 输出一个包含补丁类与 OptiFine 类的库 jar。启动时走 launchwrapper +
+/// `--tweakClass optifine.OptiFineTweaker`，与官方安装器的结果一致。
+async fn install_optifine(
+    mc_version: &str,
+    optifine_version: &str,
+    instance_id: Option<&str>,
+    display_name: Option<&str>,
+    app: Option<&tauri::AppHandle>,
+) -> Result<LocalVersion, String> {
+    let staging = crate::paths::root_dir()
+        .join("cache")
+        .join(format!("optifine-install-{}", unique_suffix()));
+    let result = install_optifine_into_staging(
+        mc_version,
+        optifine_version,
+        instance_id,
+        display_name,
+        app,
+        &staging,
+    )
+    .await;
+    let _ = fs::remove_dir_all(&staging);
+    result
+}
+
+/// BMCLAPI 的 OptiFine 下载对短时间并发很敏感，统一单线程并在 429 时退避。
+async fn download_optifine_installer(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+) -> Result<(), String> {
+    let mut last = String::new();
+    for attempt in 1..=5u64 {
+        match crate::download::fetch_to_file(client, url, dest, "", 0, 1).await {
+            Ok(()) => return Ok(()),
+            Err(e) if e.contains("429") || e.to_lowercase().contains("too many") => {
+                last = e;
+                if attempt < 5 {
+                    tokio::time::sleep(Duration::from_secs(8 * attempt)).await;
+                }
+            }
+            Err(e) => return Err(format!("OptiFine 安装器下载失败：{e}")),
+        }
+    }
+    Err(format!(
+        "OptiFine 安装器下载失败（BMCLAPI 限流，已重试 5 次）：{last}"
+    ))
+}
+
+async fn install_optifine_into_staging(
+    mc_version: &str,
+    optifine_version: &str,
+    instance_id: Option<&str>,
+    display_name: Option<&str>,
+    app: Option<&tauri::AppHandle>,
+    staging: &Path,
+) -> Result<LocalVersion, String> {
+    let (kind, patch) = optifine_parts(optifine_version)
+        .ok_or_else(|| format!("OptiFine 版本格式不正确：{optifine_version}"))?;
+    let required = crate::java::required_major(mc_version).unwrap_or(17);
+    emit_loader(app, "正在准备 Java", &format!("Java {required}"));
+    let java = ensure_java(required).await?;
+
+    emit_loader(
+        app,
+        "正在准备原版客户端",
+        &format!("Minecraft {mc_version}"),
+    );
+    let vanilla = crate::versions::ensure_vanilla_base(mc_version, app).await?;
+    let vanilla_dir = versions::instance_dir(&vanilla.local.id);
+    let vanilla_jar = vanilla_dir.join(format!("{}.jar", vanilla.local.id));
+    if !vanilla_jar.is_file() {
+        return Err(format!("原版 {mc_version} 客户端 jar 缺失，请重新下载"));
+    }
+
+    fs::create_dir_all(staging).map_err(|e| format!("创建安装临时目录失败：{e}"))?;
+    let installer_url =
+        format!("https://bmclapi2.bangbang93.com/optifine/{mc_version}/{kind}/{patch}");
+    let installer_path = staging.join("installer.jar");
+    emit_loader(
+        app,
+        "正在下载 OptiFine 安装器",
+        &format!("OptiFine {optifine_version}"),
+    );
+    let client = crate::content::content_client()?;
+    download_optifine_installer(&client, &installer_url, &installer_path).await?;
+
+    // 安装器输出的是“补丁库”，不是完整客户端；启动时由 launchwrapper 加载。
+    let lib_version = format!("{mc_version}_{optifine_version}");
+    let lib_rel = format!("optifine/OptiFine/{lib_version}/OptiFine-{lib_version}.jar");
+    let lib_root = crate::paths::libraries_dir();
+    let patched_path = lib_root.join(&lib_rel);
+    if let Some(parent) = patched_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建 OptiFine 库目录失败：{e}"))?;
+    }
+    let _ = fs::remove_file(&patched_path);
+
+    emit_loader(
+        app,
+        "正在应用 OptiFine 补丁",
+        &format!("Minecraft {mc_version}"),
+    );
+    let log_path = staging.join("patcher.log");
+    let log_file = fs::File::create(&log_path).map_err(|e| format!("创建补丁日志失败：{e}"))?;
+    let mut child = Command::new(&java)
+        .arg("-cp")
+        .arg(&installer_path)
+        .arg("optifine.Patcher")
+        .arg(&vanilla_jar)
+        .arg(&installer_path)
+        .arg(&patched_path)
+        .current_dir(staging)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(
+            log_file
+                .try_clone()
+                .map_err(|e| format!("创建补丁日志失败：{e}"))?,
+        ))
+        .stderr(Stdio::from(log_file))
+        .spawn()
+        .map_err(|e| format!("启动 OptiFine 补丁器失败：{e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(10 * 60);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("OptiFine 补丁器超时（10 分钟），请检查 Java 与网络".into());
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            Err(e) => return Err(format!("等待 OptiFine 补丁器失败：{e}")),
+        }
+    };
+    if !status.success() || !patched_path.is_file() {
+        let _ = fs::remove_file(&patched_path);
+        return Err(format!(
+            "OptiFine 补丁器执行失败：\n{}",
+            read_tail(&log_path, 1800)
+        ));
+    }
+
+    let mut libraries = vec![optifine_local_library(
+        &format!("optifine:OptiFine:{lib_version}"),
+        &lib_rel,
+        &patched_path,
+    )?];
+
+    emit_loader(app, "正在提取 launchwrapper", "OptiFine");
+    match extract_optifine_launchwrapper(&installer_path, &lib_root)? {
+        Some((name, rel, path)) => {
+            libraries.push(optifine_local_library(&name, &rel, &path)?);
+        }
+        None => {
+            libraries.push(serde_json::json!({
+                "name": "net.minecraft:launchwrapper:1.12",
+                "downloads": {
+                    "artifact": {
+                        "path": "net/minecraft/launchwrapper/1.12/launchwrapper-1.12.jar",
+                        "url": "https://libraries.minecraft.net/net/minecraft/launchwrapper/1.12/launchwrapper-1.12.jar",
+                        "sha1": "",
+                        "size": 0
+                    }
+                }
+            }));
+        }
+    }
+
+    let instance_id = instance_id
+        .map(|id| safe_instance_id(id, "optifine"))
+        .unwrap_or_else(|| {
+            format!(
+                "{}-optifine-{}",
+                mc_version,
+                safe_instance_id(optifine_version, "optifine")
+            )
+        });
+    let display_name = display_name
+        .map(|name| name.to_string())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| format!("{mc_version} OptiFine {optifine_version}"));
+    let dir = versions::instance_dir(&instance_id);
+    fs::create_dir_all(&dir).map_err(|e| format!("创建实例目录失败：{e}"))?;
+
+    let profile = serde_json::json!({
+        "id": instance_id,
+        "inheritsFrom": mc_version,
+        "type": "release",
+        "mainClass": "net.minecraft.launchwrapper.Launch",
+        "libraries": libraries,
+        "arguments": {
+            "game": ["--tweakClass", "optifine.OptiFineTweaker"],
+            "jvm": []
+        }
+    });
+    fs::write(
+        dir.join("version.json"),
+        serde_json::to_vec_pretty(&profile).map_err(|e| format!("生成 OptiFine 版本 JSON 失败：{e}"))?,
+    )
+    .map_err(|e| format!("写入 OptiFine 版本 JSON 失败：{e}"))?;
+
+    let jar_name = format!("{}.jar", vanilla.local.id);
+    fs::copy(&vanilla_jar, dir.join(&jar_name)).map_err(|e| format!("复制原版客户端失败：{e}"))?;
+
+    let meta = InstanceMeta {
+        local: LocalVersion {
+            id: instance_id.clone(),
+            name: display_name.clone(),
+            version_type: "release".into(),
+            mc_version: mc_version.to_string(),
+            loader: "OptiFine".into(),
+            loader_version: optifine_version.to_string(),
+            java: String::new(),
+            installed_at: crate::versions::chrono_like_now_reexport(),
+            ..Default::default()
+        },
+        version_url: installer_url,
+        jar: jar_name,
+        main_class: "net.minecraft.launchwrapper.Launch".into(),
+        shared: !crate::config::load().version_isolation,
+        ..Default::default()
+    };
+    versions::save_instance(&meta)?;
+    finish_loader_provision(&meta.local.id, app).await?;
+    emit_loader(app, "OptiFine 安装完成", &display_name);
+    Ok(meta.local)
+}
+
+/// 生成本地库在版本 JSON 中的条目；没有 URL，供给时按磁盘文件直接进 classpath。
+fn optifine_local_library(
+    name: &str,
+    rel: &str,
+    path: &Path,
+) -> Result<serde_json::Value, String> {
+    let sha1 = crate::download::file_sha1(path)
+        .ok_or_else(|| format!("计算 OptiFine 库校验失败：{}", path.display()))?;
+    let size = fs::metadata(path)
+        .map_err(|e| format!("读取 OptiFine 库大小失败：{e}"))?
+        .len();
+    Ok(serde_json::json!({
+        "name": name,
+        "downloads": {
+            "artifact": {
+                "path": rel,
+                "url": "",
+                "sha1": sha1,
+                "size": size
+            }
+        }
+    }))
+}
+
+/// 从 OptiFine 安装器中取出它自带的 launchwrapper。
+///
+/// 1.20.1 是 `launchwrapper-of-2.3.jar`；旧版本可能是 `launchwrapper-2.0.jar`。
+fn extract_optifine_launchwrapper(
+    installer_path: &Path,
+    lib_root: &Path,
+) -> Result<Option<(String, String, PathBuf)>, String> {
+    let file =
+        fs::File::open(installer_path).map_err(|e| format!("读取 OptiFine 安装器失败：{e}"))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("解析 OptiFine 安装器失败：{e}"))?;
+    let names: Vec<String> = (0..archive.len())
+        .filter_map(|i| {
+            archive
+                .by_index(i)
+                .ok()
+                .and_then(|f| f.name().ok().map(|name| name.to_string()))
+        })
+        .collect();
+
+    let mut wrapper_version = String::new();
+    if let Ok(mut entry) = archive.by_name("launchwrapper-of.txt") {
+        use std::io::Read;
+        let mut text = String::new();
+        let _ = entry.read_to_string(&mut text);
+        wrapper_version = text.trim().to_string();
+    }
+
+    let preferred = if wrapper_version.is_empty() {
+        None
+    } else {
+        Some(format!("launchwrapper-of-{wrapper_version}.jar"))
+    };
+    let (entry_name, name, rel) = if let Some(name) =
+        preferred.filter(|n| names.iter().any(|x| x == n))
+    {
+        let version = name
+            .trim_start_matches("launchwrapper-of-")
+            .trim_end_matches(".jar")
+            .to_string();
+        (
+            name.clone(),
+            format!("optifine:launchwrapper-of:{version}"),
+            format!("optifine/launchwrapper-of/{version}/launchwrapper-of-{version}.jar"),
+        )
+    } else if let Some(name) = names
+        .iter()
+        .find(|n| n.starts_with("launchwrapper-of-") && n.ends_with(".jar"))
+    {
+        let version = name
+            .trim_start_matches("launchwrapper-of-")
+            .trim_end_matches(".jar")
+            .to_string();
+        (
+            name.clone(),
+            format!("optifine:launchwrapper-of:{version}"),
+            format!("optifine/launchwrapper-of/{version}/launchwrapper-of-{version}.jar"),
+        )
+    } else if names.iter().any(|n| n == "launchwrapper-2.0.jar") {
+        (
+            "launchwrapper-2.0.jar".to_string(),
+            "optifine:launchwrapper:2.0".to_string(),
+            "optifine/launchwrapper/2.0/launchwrapper-2.0.jar".to_string(),
+        )
+    } else {
+        return Ok(None);
+    };
+
+    let dest = lib_root.join(&rel);
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建 launchwrapper 目录失败：{e}"))?;
+    }
+    let mut entry = archive
+        .by_name(&entry_name)
+        .map_err(|e| format!("读取 {entry_name} 失败：{e}"))?;
+    let mut out = fs::File::create(&dest).map_err(|e| format!("写入 launchwrapper 失败：{e}"))?;
+    std::io::copy(&mut entry, &mut out).map_err(|e| format!("解压 launchwrapper 失败：{e}"))?;
+    Ok(Some((name, rel, dest)))
 }
 
 /// Forge / NeoForge 的安装器链路。
@@ -858,6 +1261,76 @@ fn unique_suffix() -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn optifine_version_parts_split_stable_and_preview() {
+        assert_eq!(
+            optifine_parts("HD_U_I6"),
+            Some(("HD_U".to_string(), "I6".to_string()))
+        );
+        assert_eq!(
+            optifine_parts("HD_U_I5_pre4"),
+            Some(("HD_U_I5".to_string(), "pre4".to_string()))
+        );
+        assert_eq!(optifine_parts("I6"), None);
+    }
+
+    /// 端到端安装 OptiFine：查版本 → 打补丁 → 供给 → 校验 classpath。
+    ///
+    /// 需要联网下载安装器与资源，默认忽略。
+    #[test]
+    #[ignore = "需要联网下载 OptiFine 安装器"]
+    fn e2e_install_optifine() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let mc = "1.20.1";
+            let versions = list_loader("optifine".to_string(), mc.to_string())
+                .await
+                .expect("查询 OptiFine 版本失败");
+            assert!(!versions.is_empty(), "没有可用的 OptiFine 版本");
+            let version = versions
+                .iter()
+                .find(|v| v.stable)
+                .map(|v| v.version.clone())
+                .unwrap_or_else(|| versions[0].version.clone());
+
+            let local = install_loader_inner("optifine", mc, &version, None)
+                .await
+                .expect("OptiFine 安装失败");
+            assert_eq!(local.loader.to_lowercase(), "optifine");
+
+            let meta = crate::versions::load_instance(&local.id).expect("实例未登记");
+            assert!(
+                meta.main_class.contains("launchwrapper"),
+                "mainClass 不是 launchwrapper：{}",
+                meta.main_class
+            );
+
+            let uuid = crate::accounts::offline_uuid("Steve");
+            let prov = crate::provision::provision(&local.id, "Steve", &uuid, None)
+                .await
+                .expect("OptiFine 依赖供给失败");
+            assert!(
+                prov.classpath.to_lowercase().contains("optifine"),
+                "classpath 缺少 OptiFine：{}",
+                prov.classpath
+            );
+            assert!(
+                prov.game_args
+                    .windows(2)
+                    .any(|w| w[0] == "--tweakClass" && w[1] == "optifine.OptiFineTweaker"),
+                "游戏参数缺少 OptiFine tweaker：{:?}",
+                prov.game_args
+            );
+            for entry in prov
+                .classpath
+                .split(crate::provision::classpath_separator())
+            {
+                assert!(std::path::Path::new(entry).exists(), "缺少依赖：{entry}");
+            }
+            println!("OptiFine {version} 安装完成，classpath 正常");
+        });
+    }
+
     /// 端到端安装 Fabric：查版本 → 安装 → 校验 mainClass 与 classpath。
     ///
     /// 需要联网，默认忽略。
@@ -965,6 +1438,64 @@ mod launch_tests {
                 "日志里没有 Fabric Loader，加载器未接管"
             );
             assert!(running, "Fabric 实例启动后立即退出");
+        });
+    }
+
+    /// 端到端启动 OptiFine 实例，确认 launchwrapper / tweaker 真正接管。
+    #[test]
+    #[ignore = "需要联网与图形环境"]
+    fn e2e_launch_optifine() {
+        if std::env::var("DISPLAY")
+            .map(|v| v.is_empty())
+            .unwrap_or(true)
+        {
+            eprintln!("跳过：未设置 DISPLAY");
+            return;
+        }
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let target = crate::versions::list_local_versions()
+                .into_iter()
+                .find(|v| v.loader.eq_ignore_ascii_case("optifine"))
+                .expect("没有 OptiFine 实例，请先运行 e2e_install_optifine");
+            println!("目标实例：{} ({})", target.name, target.id);
+
+            let java = crate::java::download_jre_inner(17)
+                .await
+                .expect("JRE 17 下载失败");
+            let uuid = crate::accounts::offline_uuid("Steve");
+            let prov = crate::provision::provision(&target.id, "Steve", &uuid, None)
+                .await
+                .expect("依赖供给失败");
+
+            let dir = crate::versions::instance_dir(&target.id);
+            let mut cmd = crate::launch::build_command(&java, &prov, 1024, 2048, "", None);
+            cmd.current_dir(&dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = cmd.spawn().expect("启动进程失败");
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            let running = child.try_wait().ok().flatten().is_none();
+            let _ = child.kill();
+            let _ = child.wait();
+
+            let log = std::fs::read_to_string(dir.join("logs/latest.log")).unwrap_or_default();
+            println!("进程仍在运行：{running}");
+            for line in log.lines().take(30) {
+                println!("[log] {line}");
+            }
+            let fatal_classpath_error = log.lines().any(|line| {
+                (line.contains("ClassNotFoundException") || line.contains("NoClassDefFoundError"))
+                    && !line.contains("sun.misc")
+                    && !line.contains("jdk.internal")
+            });
+            assert!(!fatal_classpath_error, "OptiFine classpath 不完整");
+            assert!(
+                log.to_lowercase().contains("optifine"),
+                "日志里没有 OptiFine，tweaker 未接管"
+            );
+            assert!(running, "OptiFine 实例启动后立即退出");
         });
     }
 }

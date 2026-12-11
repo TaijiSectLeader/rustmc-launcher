@@ -4039,6 +4039,7 @@ const GAME_LOADER_OPTIONS = [
   { value: 'forge', label: 'Forge' },
   { value: 'neoforge', label: 'NeoForge' },
   { value: 'liteloader', label: 'LiteLoader（仅旧版本）' },
+  { value: 'optifine', label: 'OptiFine' },
 ];
 
 async function openGameInstallDialog(versionId, trigger) {
@@ -4104,7 +4105,7 @@ async function openGameInstallDialog(versionId, trigger) {
       }
       const preferred = versions.find((v) => v.stable) || versions[0];
       versionSel.innerHTML = versions.map((v) =>
-        `<option value="${esc(v.version)}" ${v.version === preferred.version ? 'selected' : ''}>${esc(v.version)}${v.stable ? '（稳定）' : '（测试）'}</option>`
+        `<option value="${esc(v.version)}" ${v.version === preferred.version ? 'selected' : ''}>${esc(loaderVersionText(loader, v.version))}${v.stable ? '（稳定）' : '（测试）'}</option>`
       ).join('');
       status.textContent = `共 ${versions.length} 个版本；默认选最新稳定版，安装时会一并补齐依赖库与资源。`;
       startBtn.disabled = false;
@@ -4149,6 +4150,12 @@ function loaderLabel(value) {
   return found ? found.label.replace('（仅旧版本）', '') : value;
 }
 
+function loaderVersionText(loader, version) {
+  const raw = String(version || '');
+  if (String(loader || '').toLowerCase() !== 'optifine') return raw;
+  return raw.replace(/^HD_U_?/, 'HD U ').replace(/_/g, ' ');
+}
+
 /* 加载器面板：MC 版本从清单下拉选择，不再手填；选好后自动列出该版本可用的加载器。 */
 async function renderLoaderPanel(list) {
   let manifest = [];
@@ -4177,6 +4184,7 @@ async function renderLoaderPanel(list) {
           <option value="forge">Forge</option>
           <option value="neoforge">NeoForge</option>
           <option value="liteloader">LiteLoader</option>
+          <option value="optifine">OptiFine</option>
         </select>
         <button class="btn secondary" id="loader-list-btn" style="width:auto;">刷新版本</button>
       </div>
@@ -4201,7 +4209,7 @@ async function renderLoaderPanel(list) {
         return `
         <div class="entry">
           <div class="entry-main">
-            <div class="entry-title">${esc(v.version)}</div>
+            <div class="entry-title">${esc(loaderVersionText(type, v.version))}</div>
             <div class="entry-sub">${esc(v.mc_version)}${v.stable ? ' · 稳定' : ''}</div>
           </div>
           ${installed
@@ -4232,7 +4240,7 @@ async function installLoader(type, mc, loaderVersion, trigger) {
     trigger.disabled = true;
     trigger.textContent = '安装中…';
   }
-  const taskId = startTask(`安装 ${type} ${loaderVersion}`, 'loader', '正在准备加载器安装…');
+  const taskId = startTask(`安装 ${loaderLabel(type)} ${loaderVersionText(type, loaderVersion)}`, 'loader', '正在准备加载器安装…');
   state.provisionChannel = 'loader';
   try {
     const local = await call('install_loader', { loader: type, mcVersion: mc, loaderVersion });

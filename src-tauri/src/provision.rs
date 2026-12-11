@@ -741,9 +741,7 @@ pub async fn provision_with_session(
             continue;
         };
 
-        if let Some(artifact) = &downloads.artifact
-            && !artifact.url.is_empty()
-        {
+        if let Some(artifact) = &downloads.artifact {
             let rel = if artifact.path.is_empty() {
                 maven_path(&lib.name).unwrap_or_default()
             } else {
@@ -751,14 +749,20 @@ pub async fn provision_with_session(
             };
             if !rel.is_empty() {
                 let dest = lib_root.join(&rel);
-                jobs.push(Job {
-                    urls: vec![artifact.url.clone()],
-                    dest: dest.clone(),
-                    sha1: artifact.sha1.clone(),
-                    size: artifact.size,
-                    label: None,
-                });
-                classpath_entries.push(dest);
+                // 本地生成的库（OptiFine 补丁、launchwrapper）没有下载地址，
+                // 只要文件已经落盘就加入 classpath；远程库则交给下载队列补齐。
+                if !artifact.url.is_empty() {
+                    jobs.push(Job {
+                        urls: vec![artifact.url.clone()],
+                        dest: dest.clone(),
+                        sha1: artifact.sha1.clone(),
+                        size: artifact.size,
+                        label: None,
+                    });
+                    classpath_entries.push(dest);
+                } else if dest.is_file() {
+                    classpath_entries.push(dest);
+                }
             }
         }
 

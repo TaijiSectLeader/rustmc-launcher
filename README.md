@@ -1,5 +1,14 @@
 # MC Weather Launcher
 
+## 0.8.0 更新
+
+- 加载器列表正式接入 **OptiFine**：安装向导与加载器页都能查询当前 Minecraft 版本可用的 OptiFine 版本，区分稳定版与预览版。
+- OptiFine 安装走官方安装器同一条链路：从 BMCLAPI 下载安装器，调用安装器自带的 `optifine.Patcher` 把原版客户端打成补丁库，再提取 `launchwrapper-of`，最后写入 `launchwrapper + --tweakClass optifine.OptiFineTweaker` 的实例 profile。
+- 安装阶段一次性补齐依赖库与资源，装完即可启动；`OptiFine` 实例会显示在启动页与实例列表中，可直接安装光影。
+- 修正 BMCLAPI 对 OptiFine 下载的短时并发限流：安装器改为单线程下载，遇到 429 自动退避重试，不再因为分片并发把安装卡死。
+- 清理 README 里“Forge / NeoForge / LiteLoader 安装器尚未接入”的过时说明；这三个加载器在 0.2.0 就已接入，其他未做项统一列在文末「尚未接入」。
+- Windows 实机已完成启动、登录与基础操作验证；macOS 仍只有 CI 构建结果，未在真机点过。
+
 ## 0.7.2 更新
 
 - 内容管理新增「全选可更新」「更新选中」「一键更新全部」三个手动入口：先检查更新，再自行决定更新哪几个，不做任何后台自动更新。
@@ -31,7 +40,7 @@
 - 本地整合包支持拖拽安装：把 `.mrpack`、CurseForge `.zip`、MultiMC / PrismLauncher 导出的 `.zip`、HMCL 自建整合包 `.zip` 拖到启动页或实例管理窗口即可开始安装，不再只依赖文件选择框。
 - 新增 MultiMC / PrismLauncher 整合包解析：读取 `mmc-pack.json` 的 `net.minecraft` 与 Forge / NeoForge / Fabric / Quilt / LiteLoader 组件，把 `.minecraft/` 作为 overrides 复制到新实例。
 - 新增 HMCL 自建整合包解析：读取 `modpack.json` 的整合包名 / 版本 / 游戏版本，读取 `minecraft/pack.json` 的 libraries 识别加载器；复制 `minecraft/` 下的 mods、config 等内容，跳过 `pack.json`，不让它覆盖本启动器生成的版本清单。
-- 限制说明：包含 OptiFine 组件的包（无论是否同时有 Forge/Fabric）都会明确提示暂不支持，避免装出一个缺少 OptiFine 的“假成功”实例；同时声明多个加载器的 MultiMC / HMCL 包也会提示组合安装暂不支持。
+- 限制说明：0.8.0 已支持单独安装 OptiFine；但整合包里“Forge/Fabric + OptiFine”的组合安装仍未合并处理，遇到这类包会明确提示暂不支持，避免装出一个缺少 OptiFine 的“假成功”实例；同时声明多个加载器的 MultiMC / HMCL 包也会提示组合安装暂不支持。
 
 ## 0.5.0 更新
 
@@ -218,5 +227,7 @@ base64 -w0 codesign.pfx > codesign.pfx.b64
 
 ## 尚未接入
 
-- Forge / NeoForge / LiteLoader 安装器（依赖安装器处理器链）
 - 子进程日志实时转发与退出码收集
+- Forge/Fabric 与 OptiFine 的组合整合包安装（单独安装 OptiFine 已在 0.8.0 支持）
+- 皮肤与披风预览 / 更换
+- 服务器一键开服与 server.properties 可视化编辑
