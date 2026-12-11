@@ -77,6 +77,11 @@ pub fn skins_dir() -> PathBuf {
     sub("skins")
 }
 
+/// 独立服务器实例目录（每个服务器一个子目录）。
+pub fn servers_dir() -> PathBuf {
+    sub("servers")
+}
+
 /// 联机内核、端口文件与日志目录。
 pub fn lan_dir() -> PathBuf {
     sub("lan")

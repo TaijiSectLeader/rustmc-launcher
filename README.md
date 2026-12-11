@@ -1,5 +1,18 @@
 # MC Weather Launcher
 
+## 0.9.0 更新
+
+- 新增「服务器」页：独立创建、启动、停止和删除 Minecraft 服务端，与游戏实例目录完全隔离。
+- 一键创建原版 / Paper / Fabric 服务端，也可导入任意本地 `server.jar`；Forge / NeoForge / Quilt 用自定义 jar 入口。
+- Paper 接口迁移到 Fill v3（旧 `api.papermc.io/v2` 已 410）；Fabric 自动查询 loader / installer 并下载官方 server jar；原版优先 BMCLAPI 镜像并回退官方。
+- 启动时自动补 Java（8 / 17 / 21 等），支持实例级 Java 路径、最小 / 最大内存和 JVM 参数；启动前检查端口占用，EULA 未同意会拦下。
+- 服务器控制台支持实时日志、命令发送、清空显示；停止时先发 `stop`，最多等 10 秒保存世界。
+- `server.properties` 可视化编辑：MOTD、端口、最大玩家、正版验证、难度、游戏模式、世界名、视距、模拟距离、PvP、允许飞行、白名单、命令方块、出生点保护、挂机踢出；保留注释与键顺序。
+- `mods/` 与 `plugins/` 分页管理：导入本地 jar、启用 / 禁用、删除、打开目录。
+- 限制：Forge / NeoForge / Quilt 服务端不自动安装；服务器内容暂只支持本地 jar，不接在线源；未做端口自动递增与 RCON。
+- 原版 1.16.5 已跑通创建、Java 8 自动补装、实时日志、`Done` 就绪和优雅停服；Paper 1.21.4 已跑通创建、Java 21 选择与 `Done` 就绪；Fabric 1.21.4 已完成创建与 Java 21 选择，首次启动需下载 Minecraft server 与依赖。
+- Paper / Fabric 首次启动会下载原版 server.jar 或运行时依赖，国内网络可能较慢，后续启动复用缓存。
+
 ## 0.8.3 更新
 
 - 微软正版账号新增「皮肤/披风」入口：账号管理里点开后可预览当前皮肤，上传 64×64 或 64×32 的 PNG，选择 Classic / Slim 模型，或恢复默认皮肤。
@@ -249,10 +262,12 @@ base64 -w0 codesign.pfx > codesign.pfx.b64
 
 ## 数据目录
 
-`~/.config/mcweather-launcher/`（Windows 为 `%APPDATA%\mcweather-launcher`，macOS 为 `~/Library/Application Support/mcweather-launcher`）：`versions/`、`libraries/`、`assets/`、`jre/`、`logs/`、`skins/`、`lan/core/`、`launcher.json`、`accounts.json`。`lan/core/` 存放联机内核，`lan/core.log` 是内核启动日志。
+`~/.config/mcweather-launcher/`（Windows 为 `%APPDATA%\mcweather-launcher`，macOS 为 `~/Library/Application Support/mcweather-launcher`）：`versions/`、`libraries/`、`assets/`、`jre/`、`logs/`、`skins/`、`lan/core/`、`servers/`、`launcher.json`、`accounts.json`。`lan/core/` 存放联机内核，`lan/core.log` 是内核启动日志；`servers/<id>/` 是独立服务端目录，含 `server.jar`、`server.properties`、`eula.txt`、`mods/`、`plugins/`、`logs/` 和世界。
 
 ## 尚未接入
 
-- 子进程日志实时转发与退出码收集
 - Fabric / Quilt + OptiFine 的组合整合包安装（需要 OptiFabric 兼容层；Forge / 原版 + OptiFine 已在 0.8.2 支持）
-- 服务器一键开服与 server.properties 可视化编辑
+- Forge / NeoForge / Quilt 服务端的自动安装（当前请选「自定义 server.jar」）
+- 服务器模组 / 插件的 Modrinth / CurseForge 在线安装（当前只支持本地 jar）
+- 服务器端口自动递增、防火墙规则提示与 RCON 管理
+- Windows / macOS 产物签名：没有可用证书，SmartScreen 与 Gatekeeper 会提示

@@ -43,6 +43,21 @@ const state = {
   launching: false,
   lastLaunchId: '',
   lastLaunchAt: 0,
+  // 独立服务器
+  servers: [],
+  serverSelected: '',
+  serverStatus: null,
+  serverTab: 'console',
+  serverFiles: { mods: [], plugins: [] },
+  serverLog: [],
+  serverVersions: [],
+  serverLoaded: false,
+  serverProps: [],
+  serverPropsLoaded: false,
+  serverFilesLoaded: { mods: false, plugins: false },
+  serverPoll: null,
+  serverProgressText: '',
+  serverWasReady: false,
   // 联机
   lan: {
     runtime: null,
@@ -802,6 +817,7 @@ function renderTaskDock() {
 /* ---------------- 路由 ---------------- */
 function switchView(view) {
   if (state.view === 'lan' && view !== 'lan') stopLanPolling();
+  if (state.view === 'server' && view !== 'server') stopServerPolling();
   state.view = view;
   document.querySelectorAll('.nav-btn').forEach((b) => {
     b.classList.toggle('active', b.dataset.view === view);
@@ -812,11 +828,12 @@ function switchView(view) {
 function render() {
   const view = $('#view');
   // 下载页固定整页高度，只让右侧条目列表滚动，左侧分类栏不跟着滚。
-  view.classList.toggle('view-fixed', state.view === 'download');
+  view.classList.toggle('view-fixed', state.view === 'download' || state.view === 'server');
   switch (state.view) {
     case 'play': renderPlay(view); break;
     case 'download': renderDownload(view); break;
     case 'lan': renderLan(view); break;
+    case 'server': renderServer(view); break;
     case 'settings': renderSettings(view); break;
     case 'java': renderJava(view); break;
     case 'ai': renderAi(view); break;
@@ -5251,6 +5268,737 @@ function setupNativeFileDrop() {
   });
 }
 
+
+/* ---------------- 独立服务器 ---------------- */
+function serverById(id) {
+  return (state.servers || []).find((s) => s.id === id) || null;
+}
+
+function serverLoaderLabel(loader) {
+  return ({ vanilla: '原版', paper: 'Paper', fabric: 'Fabric', custom: '自定义 jar' })[loader] || loader || '原版';
+}
+
+function serverStatusText(status) {
+  if (!status || !status.running) return '已停止';
+  return status.ready ? '运行中 · 已就绪' : '启动中…';
+}
+
+function serverTimeText(sec) {
+  const n = Number(sec);
+  if (!n) return '—';
+  try { return new Date(n * 1000).toLocaleString(); } catch (_) { return '—'; }
+}
+
+function serverStatusHtml(status) {
+  const running = !!(status && status.running);
+  const ready = !!(status && status.ready);
+  const cls = running ? (ready ? 'online' : 'starting') : 'stopped';
+  return `<span class="server-dot ${cls}"></span><span id="srv-status-text">${serverStatusText(status)}</span>`;
+}
+
+function stopServerPolling() {
+  if (state.serverPoll) {
+    clearInterval(state.serverPoll);
+    state.serverPoll = null;
+  }
+}
+
+function startServerPolling() {
+  stopServerPolling();
+  if (!state.serverSelected || state.view !== 'server') return;
+  refreshServerStatus();
+  state.serverPoll = setInterval(() => {
+    if (state.view !== 'server') { stopServerPolling(); return; }
+    refreshServerStatus();
+  }, 2000);
+}
+
+async function refreshServerStatus() {
+  const id = state.serverSelected;
+  if (!id) return;
+  try {
+    const status = await invoke('get_server_status', { id });
+    if (state.serverSelected !== id) return;
+    state.serverStatus = status;
+    const item = serverById(id);
+    if (item) item.status = status;
+    if (status.ready && !state.serverWasReady) {
+      state.serverWasReady = true;
+      toast('服务器已就绪，可以进入游戏了', 4000);
+    }
+    if (!status.running) state.serverWasReady = false;
+    updateServerStatusUi();
+  } catch (_) {
+    // 轮询失败不打扰用户；下一次继续。
+  }
+}
+
+function updateServerStatusUi() {
+  const status = state.serverStatus;
+  const dot = document.getElementById('srv-status-dot');
+  const text = document.getElementById('srv-status-text');
+  const players = document.getElementById('srv-players');
+  if (dot && text) {
+    const cls = status && status.running ? (status.ready ? 'online' : 'starting') : 'stopped';
+    dot.className = `server-dot ${cls}`;
+    text.textContent = serverStatusText(status);
+  }
+  if (players) {
+    const list = (status && status.players) || [];
+    players.textContent = list.length ? `在线玩家 ${list.length}：${list.join('、')}` : '在线玩家 0';
+  }
+  (state.servers || []).forEach((item) => {
+    const itemDot = document.querySelector(`[data-srv-item-dot="${item.id}"]`);
+    if (itemDot) {
+      const cls = item.status && item.status.running ? (item.status.ready ? 'online' : 'starting') : 'stopped';
+      itemDot.className = `server-dot ${cls}`;
+    }
+    const itemText = document.querySelector(`[data-srv-item-status="${item.id}"]`);
+    if (itemText) itemText.textContent = serverStatusText(item.status);
+  });
+  const running = !!(status && status.running);
+  ['srv-start'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.disabled = running;
+  });
+  ['srv-stop', 'srv-kill'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.disabled = !running;
+  });
+  const start = document.getElementById('srv-start');
+  if (start) start.textContent = running ? (status.ready ? '运行中' : '启动中…') : '启动服务器';
+}
+
+async function loadServers(selectId = '') {
+  try {
+    const list = await call('list_servers');
+    state.servers = list || [];
+    state.serverLoaded = true;
+    if (selectId) state.serverSelected = selectId;
+    if (!serverById(state.serverSelected)) {
+      state.serverSelected = state.servers[0]?.id || '';
+    }
+    const current = serverById(state.serverSelected);
+    state.serverStatus = current ? current.status : null;
+    state.serverWasReady = !!(state.serverStatus && state.serverStatus.ready);
+    state.serverPropsLoaded = false;
+    state.serverFilesLoaded = { mods: false, plugins: false };
+    await loadServerConsole(state.serverSelected);
+    render();
+    startServerPolling();
+  } catch (_) {
+    state.serverLoaded = true;
+    render();
+  }
+}
+
+async function loadServerConsole(id, limit = 400) {
+  if (!id) { state.serverLog = []; return; }
+  try {
+    state.serverLog = await invoke('get_server_log', { id, limit });
+  } catch (_) {
+    state.serverLog = [];
+  }
+}
+
+function paintServerConsole() {
+  const pre = document.getElementById('server-console');
+  if (!pre) return;
+  pre.textContent = (state.serverLog || []).join('\n');
+  pre.scrollTop = pre.scrollHeight;
+}
+
+function appendServerLog(line) {
+  if (line == null) return;
+  state.serverLog.push(String(line));
+  if (state.serverLog.length > 1500) state.serverLog.splice(0, state.serverLog.length - 1500);
+  const pre = document.getElementById('server-console');
+  if (pre) {
+    pre.textContent += `${pre.textContent ? '\n' : ''}${line}`;
+    pre.scrollTop = pre.scrollHeight;
+  }
+}
+
+function renderServer(view) {
+  if (!state.serverLoaded) {
+    view.innerHTML = '<div class="card"><div class="loading-text">正在读取服务器列表…</div><div class="loading-bar"></div></div>';
+    loadServers();
+    return;
+  }
+  const servers = state.servers || [];
+  const current = serverById(state.serverSelected);
+  const rows = servers.map((s) => {
+    const status = s.status || {};
+    const dot = status.running ? (status.ready ? 'online' : 'starting') : 'stopped';
+    return `
+      <div class="server-item ${s.id === state.serverSelected ? 'selected' : ''}" data-srv-id="${esc(s.id)}">
+        <div class="server-item-top">
+          <span class="server-dot ${dot}" data-srv-item-dot="${esc(s.id)}"></span>
+          <span class="server-item-name">${esc(s.name)}</span>
+        </div>
+        <div class="server-item-sub">${esc(s.mc_version)} · ${esc(serverLoaderLabel(s.loader))}${s.loader_version ? ' ' + esc(s.loader_version) : ''}</div>
+        <div class="server-item-sub">端口 ${esc(s.port)} · <span data-srv-item-status="${esc(s.id)}">${esc(serverStatusText(status))}</span></div>
+      </div>`;
+  }).join('');
+
+  view.innerHTML = `
+    <div class="server-layout">
+      <aside class="card server-side">
+        <div class="server-side-head">
+          <div>
+            <div class="panel-title">服务器</div>
+            <div class="muted">独立开服，与游戏实例互不影响</div>
+          </div>
+          <button class="btn secondary server-new-btn" id="srv-new">新建</button>
+        </div>
+        <div class="server-list">
+          ${rows || `<div class="server-empty-small">还没有服务器。<br>点“新建”创建一个原版、Paper 或 Fabric 服务端。</div>`}
+        </div>
+        <div class="server-side-foot">
+          <button class="btn secondary" id="srv-refresh">刷新列表</button>
+        </div>
+      </aside>
+      <section class="card server-main" id="server-main">
+        ${current ? serverDetailHtml(current) : `<div class="server-empty">
+          <div class="server-empty-icon">▣</div>
+          <div class="server-empty-title">创建你的第一个服务器</div>
+          <div class="muted">支持原版 / Paper / Fabric，也可以导入任意本地 server.jar。<br>创建后可可视化编辑 server.properties、管理模组与插件、直接在启动器里开服。</div>
+          <button class="btn" id="srv-empty-new">新建服务器</button>
+        </div>`}
+      </section>
+    </div>`;
+
+  const openCreate = () => openServerCreate();
+  const newBtn = document.getElementById('srv-new');
+  if (newBtn) newBtn.onclick = openCreate;
+  const emptyNew = document.getElementById('srv-empty-new');
+  if (emptyNew) emptyNew.onclick = openCreate;
+  const refreshBtn = document.getElementById('srv-refresh');
+  if (refreshBtn) refreshBtn.onclick = () => loadServers(state.serverSelected);
+  view.querySelectorAll('[data-srv-id]').forEach((el) => {
+    el.onclick = () => {
+      state.serverSelected = el.dataset.srvId;
+      state.serverTab = 'console';
+      state.serverWasReady = false;
+      state.serverLog = [];
+      state.serverPropsLoaded = false;
+      state.serverFilesLoaded = { mods: false, plugins: false };
+      const s = serverById(state.serverSelected);
+      state.serverStatus = s ? s.status : null;
+      render();
+      startServerPolling();
+    };
+  });
+  if (current) bindServerDetail(current);
+}
+
+function serverDetailHtml(s) {
+  const status = state.serverStatus || s.status || {};
+  return `
+    <div class="server-detail">
+      <div class="server-detail-head">
+        <div>
+          <div class="server-title">${esc(s.name)}</div>
+          <div class="muted server-subtitle">Minecraft ${esc(s.mc_version)} · ${esc(serverLoaderLabel(s.loader))}${s.loader_version ? ' ' + esc(s.loader_version) : ''} · 端口 ${esc(s.port)}</div>
+          <div class="server-status-line"><span id="srv-status-dot" class="server-dot ${status.running ? (status.ready ? 'online' : 'starting') : 'stopped'}"></span><span id="srv-status-text">${serverStatusText(status)}</span><span class="muted" id="srv-players">${(status.players || []).length ? `在线玩家 ${status.players.length}：${esc(status.players.join('、'))}` : '在线玩家 0'}</span></div>
+        </div>
+        <div class="server-actions">
+          <button class="btn" id="srv-start" ${status.running ? 'disabled' : ''}>${status.running ? (status.ready ? '运行中' : '启动中…') : '启动服务器'}</button>
+          <button class="btn secondary" id="srv-stop" ${status.running ? '' : 'disabled'}>停止</button>
+          <button class="btn secondary" id="srv-kill" ${status.running ? '' : 'disabled'}>强制结束</button>
+          <button class="btn secondary" id="srv-settings">运行设置</button>
+          <button class="btn secondary" id="srv-open">打开目录</button>
+          <button class="btn danger" id="srv-delete">删除</button>
+        </div>
+      </div>
+      <div class="server-tabs" id="server-tabs">
+        <button class="server-tab ${state.serverTab === 'console' ? 'active' : ''}" data-srv-tab="console">控制台</button>
+        <button class="server-tab ${state.serverTab === 'config' ? 'active' : ''}" data-srv-tab="config">服务器设置</button>
+        <button class="server-tab ${state.serverTab === 'mods' ? 'active' : ''}" data-srv-tab="mods">模组</button>
+        <button class="server-tab ${state.serverTab === 'plugins' ? 'active' : ''}" data-srv-tab="plugins">插件</button>
+      </div>
+      <div id="server-tab-body" class="server-tab-body"></div>
+    </div>`;
+}
+
+function bindServerDetail(s) {
+  const start = document.getElementById('srv-start');
+  if (start) start.onclick = () => startServer(s);
+  const stop = document.getElementById('srv-stop');
+  if (stop) stop.onclick = () => stopServer(s, false);
+  const kill = document.getElementById('srv-kill');
+  if (kill) kill.onclick = () => stopServer(s, true);
+  const settings = document.getElementById('srv-settings');
+  if (settings) settings.onclick = () => openServerSettings(s);
+  const open = document.getElementById('srv-open');
+  if (open) open.onclick = () => call('open_server_folder', { id: s.id }).catch(() => {});
+  const del = document.getElementById('srv-delete');
+  if (del) del.onclick = () => deleteServer(s);
+  const switchTab = (tab) => {
+    if (!tab) return;
+    state.serverTab = tab;
+    document.querySelectorAll('[data-srv-tab]').forEach((b) => b.classList.toggle('active', b.dataset.srvTab === tab));
+    renderServerTab();
+  };
+  document.querySelectorAll('[data-srv-tab]').forEach((btn) => {
+    btn.onclick = (event) => { event.preventDefault(); switchTab(btn.dataset.srvTab); };
+  });
+  const tabs = document.getElementById('server-tabs');
+  if (tabs) {
+    tabs.onclick = (event) => {
+      const btn = event.target.closest('[data-srv-tab]');
+      if (btn) switchTab(btn.dataset.srvTab);
+    };
+  }
+  renderServerTab();
+}
+
+async function startServer(s) {
+  if (!s.eula) {
+    toast('请先在“服务器设置”里同意 Minecraft EULA', 6000);
+    return;
+  }
+  const btn = document.getElementById('srv-start');
+  if (btn) { btn.disabled = true; btn.textContent = '启动中…'; }
+  try {
+    const status = await call('start_server', { id: s.id });
+    state.serverStatus = status;
+    if (s) s.status = status;
+    state.serverWasReady = !!(status && status.ready);
+    await loadServerConsole(s.id);
+    updateServerStatusUi();
+    paintServerConsole();
+    toast('服务器已启动，正在等待就绪…', 4000);
+    startServerPolling();
+  } catch (_) {
+    await refreshServerStatus();
+  }
+}
+
+async function stopServer(s, force) {
+  const ok = await askConfirm(
+    force ? '强制结束服务器？' : '停止服务器？',
+    force ? '强制结束会直接杀掉进程，世界可能来不及完整保存。建议优先使用“停止”。' : '启动器会先向服务器发送 stop，让世界正常保存；10 秒内没有退出才会强制结束。',
+    force ? '强制结束' : '停止服务器',
+  );
+  if (!ok) return;
+  try {
+    await call(force ? 'kill_server' : 'stop_server', { id: s.id });
+    toast(force ? '已强制结束服务器' : '服务器已停止', 3000);
+    await refreshServerStatus();
+  } catch (_) { /* call 已提示 */ }
+}
+
+async function deleteServer(s) {
+  const ok = await askConfirm('删除服务器？', `将删除「${s.name}」的整个服务器目录，包括世界、模组和配置，无法恢复。`, '删除');
+  if (!ok) return;
+  try {
+    await call('delete_server', { id: s.id });
+    toast('服务器已删除', 3000);
+    state.serverSelected = '';
+    await loadServers();
+  } catch (_) { /* call 已提示 */ }
+}
+
+async function renderServerTab() {
+  const body = document.getElementById('server-tab-body');
+  const s = serverById(state.serverSelected);
+  if (!body || !s) return;
+  if (state.serverTab === 'console') {
+    body.innerHTML = `
+      <div class="server-console-head">
+        <span>服务器控制台</span>
+        <button class="btn secondary server-mini-btn" id="srv-log-clear">清空显示</button>
+      </div>
+      <pre class="server-console" id="server-console"></pre>
+      <div class="server-command-row">
+        <input id="srv-command" class="server-command-input" placeholder="输入服务器命令，例如 list、say 你好、op 玩家名" autocomplete="off">
+        <button class="btn" id="srv-send">发送</button>
+      </div>`;
+    paintServerConsole();
+    const input = document.getElementById('srv-command');
+    const send = () => sendServerCommand(input);
+    const sendBtn = document.getElementById('srv-send');
+    if (sendBtn) sendBtn.onclick = send;
+    if (input) input.onkeydown = (e) => { if (e.key === 'Enter') send(); };
+    const clear = document.getElementById('srv-log-clear');
+    if (clear) clear.onclick = async () => {
+      try {
+        await call('clear_server_log', { id: s.id });
+        state.serverLog = [];
+        paintServerConsole();
+      } catch (_) { /* call 已提示 */ }
+    };
+    return;
+  }
+  if (state.serverTab === 'config') {
+    if (!state.serverPropsLoaded) {
+      body.innerHTML = '<div class="loading-text">正在读取 server.properties…</div><div class="loading-bar"></div>';
+      try {
+        state.serverProps = await call('get_server_properties', { id: s.id });
+        state.serverPropsLoaded = true;
+      } catch (_) {
+        state.serverProps = [];
+      }
+      return renderServerTab();
+    }
+    renderServerConfig(body, s);
+    return;
+  }
+  const folder = state.serverTab;
+  if (!state.serverFilesLoaded[folder]) {
+    body.innerHTML = '<div class="loading-text">正在读取文件…</div><div class="loading-bar"></div>';
+    try {
+      state.serverFiles[folder] = await call('list_server_files', { id: s.id, folder });
+      state.serverFilesLoaded[folder] = true;
+    } catch (_) {
+      state.serverFiles[folder] = [];
+    }
+    return renderServerTab();
+  }
+  renderServerFiles(body, s, folder);
+}
+
+async function sendServerCommand(input) {
+  const s = serverById(state.serverSelected);
+  if (!s || !input) return;
+  const value = input.value.trim();
+  if (!value) return;
+  try {
+    await call('send_server_command', { id: s.id, command: value });
+    input.value = '';
+  } catch (_) { /* call 已提示 */ }
+}
+
+function propValue(map, key, fallback = '') {
+  return Object.prototype.hasOwnProperty.call(map, key) ? map[key] : fallback;
+}
+
+function renderServerConfig(body, s) {
+  const map = {};
+  (state.serverProps || []).forEach((p) => { if (p && p.key) map[p.key] = p.value; });
+  const v = (key, fallback = '') => esc(propValue(map, key, fallback));
+  const selected = (key, value, fallback) => propValue(map, key, fallback) === value ? 'selected' : '';
+  body.innerHTML = `
+    <div class="server-config-head">
+      <div>
+        <div class="panel-title">server.properties</div>
+        <div class="muted">保存时会保留文件里的注释和键顺序；改端口后需要重启服务器才会生效。</div>
+      </div>
+      <button class="btn secondary server-mini-btn" id="srv-open-config-dir">打开目录</button>
+    </div>
+    <div class="server-form-grid">
+      <div class="field"><label>MOTD（服务器列表显示的欢迎语）</label><input id="srv-prop-motd" value="${v('motd', s.name)}"></div>
+      <div class="field"><label>端口 server-port</label><input id="srv-prop-port" type="number" min="1" max="65535" value="${v('server-port', s.port)}"></div>
+      <div class="field"><label>最大玩家数 max-players</label><input id="srv-prop-max" type="number" min="1" max="1000" value="${v('max-players', s.max_players || 20)}"></div>
+      <div class="field"><label>正版验证 online-mode</label><select id="srv-prop-online"><option value="false" ${selected('online-mode', 'false', 'false')}>关闭（离线也可进）</option><option value="true" ${selected('online-mode', 'true', 'false')}>开启（仅正版账号）</option></select></div>
+      <div class="field"><label>难度 difficulty</label><select id="srv-prop-difficulty"><option value="peaceful" ${selected('difficulty', 'peaceful', 'easy')}>和平</option><option value="easy" ${selected('difficulty', 'easy', 'easy')}>简单</option><option value="normal" ${selected('difficulty', 'normal', 'easy')}>普通</option><option value="hard" ${selected('difficulty', 'hard', 'easy')}>困难</option></select></div>
+      <div class="field"><label>游戏模式 gamemode</label><select id="srv-prop-gamemode"><option value="survival" ${selected('gamemode', 'survival', 'survival')}>生存</option><option value="creative" ${selected('gamemode', 'creative', 'survival')}>创造</option><option value="adventure" ${selected('gamemode', 'adventure', 'survival')}>冒险</option><option value="spectator" ${selected('gamemode', 'spectator', 'survival')}>旁观</option></select></div>
+      <div class="field"><label>世界名称 level-name</label><input id="srv-prop-level" value="${v('level-name', 'world')}"></div>
+      <div class="field"><label>视距 view-distance</label><input id="srv-prop-view" type="number" min="3" max="32" value="${v('view-distance', '10')}"></div>
+      <div class="field"><label>模拟距离 simulation-distance</label><input id="srv-prop-sim" type="number" min="3" max="32" value="${v('simulation-distance', '10')}"></div>
+      <div class="field"><label>PvP</label><select id="srv-prop-pvp"><option value="true" ${selected('pvp', 'true', 'true')}>开启</option><option value="false" ${selected('pvp', 'false', 'true')}>关闭</option></select></div>
+      <div class="field"><label>允许飞行 allow-flight</label><select id="srv-prop-fly"><option value="false" ${selected('allow-flight', 'false', 'false')}>关闭</option><option value="true" ${selected('allow-flight', 'true', 'false')}>开启</option></select></div>
+      <div class="field"><label>白名单 white-list</label><select id="srv-prop-white"><option value="false" ${selected('white-list', 'false', 'false')}>关闭</option><option value="true" ${selected('white-list', 'true', 'false')}>开启</option></select></div>
+      <div class="field"><label>命令方块 enable-command-block</label><select id="srv-prop-cmd"><option value="false" ${selected('enable-command-block', 'false', 'false')}>关闭</option><option value="true" ${selected('enable-command-block', 'true', 'false')}>开启</option></select></div>
+      <div class="field"><label>出生点保护 spawn-protection</label><input id="srv-prop-spawn" type="number" min="0" max="256" value="${v('spawn-protection', '16')}"></div>
+      <div class="field"><label>挂机踢出 player-idle-timeout（分钟，0=不踢）</label><input id="srv-prop-idle" type="number" min="0" max="1000" value="${v('player-idle-timeout', '0')}"></div>
+    </div>
+    <label class="server-eula-line"><input type="checkbox" id="srv-prop-eula" ${s.eula ? 'checked' : ''}> 我已阅读并同意 Minecraft EULA（https://aka.ms/MinecraftEULA）</label>
+    <div class="server-config-actions">
+      <button class="btn" id="srv-config-save">保存设置</button>
+      <span class="muted" id="srv-config-status">${s.eula ? '' : '需要勾选 EULA 才能启动服务器'}</span>
+    </div>`;
+  const save = document.getElementById('srv-config-save');
+  if (save) save.onclick = () => saveServerConfig(s);
+  const open = document.getElementById('srv-open-config-dir');
+  if (open) open.onclick = () => call('open_server_folder', { id: s.id }).catch(() => {});
+}
+
+async function saveServerConfig(s) {
+  const val = (id) => document.getElementById(id)?.value ?? '';
+  const values = {
+    'motd': val('srv-prop-motd'),
+    'server-port': val('srv-prop-port'),
+    'max-players': val('srv-prop-max'),
+    'online-mode': val('srv-prop-online'),
+    'difficulty': val('srv-prop-difficulty'),
+    'gamemode': val('srv-prop-gamemode'),
+    'level-name': val('srv-prop-level'),
+    'view-distance': val('srv-prop-view'),
+    'simulation-distance': val('srv-prop-sim'),
+    'pvp': val('srv-prop-pvp'),
+    'allow-flight': val('srv-prop-fly'),
+    'white-list': val('srv-prop-white'),
+    'enable-command-block': val('srv-prop-cmd'),
+    'spawn-protection': val('srv-prop-spawn'),
+    'player-idle-timeout': val('srv-prop-idle'),
+  };
+  const eula = !!document.getElementById('srv-prop-eula')?.checked;
+  const port = Number(values['server-port']);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) { toast('端口必须在 1–65535 之间'); return; }
+  try {
+    if (eula !== !!s.eula) {
+      const view = await call('set_server_eula', { id: s.id, accepted: eula });
+      Object.assign(s, view);
+    }
+    const view = await call('save_server_properties', { id: s.id, values });
+    Object.assign(s, view.server || view);
+    if (view.status) state.serverStatus = view.status;
+    state.serverPropsLoaded = false;
+    toast('服务器设置已保存', 3000);
+    render();
+  } catch (_) { /* call 已提示 */ }
+}
+
+function renderServerFiles(body, s, folder) {
+  const list = state.serverFiles[folder] || [];
+  const isPlugin = folder === 'plugins';
+  const rows = list.map((f) => `
+    <div class="server-file-row">
+      <label class="server-file-toggle"><input type="checkbox" data-srv-file="${esc(f.name)}" ${f.enabled ? 'checked' : ''}><span>${esc(f.name)}</span></label>
+      <span class="muted">${formatBytes(f.size || 0)}</span>
+      <button class="btn secondary server-mini-btn" data-srv-file-del="${esc(f.name)}">删除</button>
+    </div>`).join('');
+  body.innerHTML = `
+    <div class="server-files-head">
+      <div>
+        <div class="panel-title">${isPlugin ? '插件 plugins/' : '模组 mods/'}</div>
+        <div class="muted">${isPlugin ? 'Paper 服务端使用 plugins 目录；Fabric/原版通常不需要插件。' : 'Fabric 服务端使用 mods 目录；原版/Paper 不使用模组。'}</div>
+      </div>
+      <div class="server-files-actions">
+        <button class="btn" id="srv-import-files">导入 jar</button>
+        <button class="btn secondary" id="srv-files-refresh">刷新</button>
+        <button class="btn secondary" id="srv-open-files">打开目录</button>
+      </div>
+    </div>
+    <div class="server-file-list">${rows || `<div class="server-empty-small">${isPlugin ? '还没有插件。' : '还没有模组。'}点“导入 jar”从本地添加。</div>`}</div>
+    <div class="muted" style="margin-top:10px;">启用/禁用会把文件在 .jar 和 .jar.disabled 之间切换；删除不可恢复。</div>`;
+  const importBtn = document.getElementById('srv-import-files');
+  if (importBtn) importBtn.onclick = () => importServerFiles(s, folder);
+  const refreshBtn = document.getElementById('srv-files-refresh');
+  if (refreshBtn) refreshBtn.onclick = () => { state.serverFilesLoaded[folder] = false; renderServerTab(); };
+  const openBtn = document.getElementById('srv-open-files');
+  if (openBtn) openBtn.onclick = () => call('open_server_folder', { id: s.id }).catch(() => {});
+  body.querySelectorAll('[data-srv-file]').forEach((el) => {
+    el.onchange = async () => {
+      try {
+        await call('set_server_file_enabled', { id: s.id, folder, name: el.dataset.srvFile, enabled: el.checked });
+        state.serverFilesLoaded[folder] = false;
+        renderServerTab();
+      } catch (_) { el.checked = !el.checked; }
+    };
+  });
+  body.querySelectorAll('[data-srv-file-del]').forEach((el) => {
+    el.onclick = async () => {
+      const name = el.dataset.srvFileDel;
+      const ok = await askConfirm('删除文件？', `将从服务器 ${folder}/ 删除 ${name}，无法恢复。`, '删除');
+      if (!ok) return;
+      try {
+        await call('delete_server_file', { id: s.id, folder, name });
+        state.serverFilesLoaded[folder] = false;
+        renderServerTab();
+      } catch (_) { /* call 已提示 */ }
+    };
+  });
+}
+
+async function importServerFiles(s, folder) {
+  let paths = [];
+  try {
+    const picked = await invoke('plugin:dialog|open', {
+      options: {
+        multiple: true,
+        directory: false,
+        title: folder === 'plugins' ? '选择服务器插件 jar' : '选择服务器模组 jar',
+        filters: [{ name: 'Minecraft jar', extensions: ['jar'] }],
+      },
+    });
+    paths = normalizeDialogPaths(picked);
+  } catch (_) {
+    const manual = window.prompt('无法打开文件选择器，请填写 jar 绝对路径（多个用换行分隔）：');
+    paths = manual ? manual.split(/\r?\n/).filter(Boolean) : [];
+  }
+  if (!paths.length) return;
+  try {
+    const imported = await call('import_server_files', { id: s.id, folder, paths });
+    toast(`已导入 ${imported.length} 个文件`, 3000);
+    state.serverFilesLoaded[folder] = false;
+    renderServerTab();
+  } catch (_) { /* call 已提示 */ }
+}
+
+async function openServerCreate() {
+  if (document.getElementById('server-modal-mask')) return;
+  if (!state.serverVersions.length) {
+    try { state.serverVersions = await call('get_manifest'); } catch (_) { state.serverVersions = []; }
+  }
+  const releases = (state.serverVersions || []).filter((v) => v && (v.version_type === 'release' || v.versionType === 'release'));
+  const fallbackVersion = (state.localVersions[0] && state.localVersions[0].mc_version) || '1.21.4';
+  const options = (releases.length ? releases : state.serverVersions || []).slice(0, 80)
+    .map((v) => `<option value="${esc(v.id)}">${esc(v.id)}</option>`).join('');
+  const mask = document.createElement('div');
+  mask.id = 'server-modal-mask';
+  mask.className = 'modal-mask';
+  mask.innerHTML = `
+    <div class="modal-card server-create-card">
+      <div class="modal-title">新建服务器</div>
+      <div class="modal-body server-create-body">
+        <div class="server-form-grid">
+          <div class="field"><label>服务器名称</label><input id="srv-create-name" maxlength="48" placeholder="例如 和朋友一起玩"></div>
+          <div class="field"><label>Minecraft 版本</label><select id="srv-create-version">${options || `<option value="${esc(fallbackVersion)}">${esc(fallbackVersion)}</option>`}</select></div>
+          <div class="field"><label>服务端类型</label><select id="srv-create-loader">
+            <option value="vanilla">原版 Vanilla（官方服务端）</option>
+            <option value="paper">Paper（推荐，插件服）</option>
+            <option value="fabric">Fabric（模组服）</option>
+            <option value="custom">自定义 server.jar</option>
+          </select></div>
+          <div class="field" id="srv-create-port-field"><label>端口（默认 25565）</label><input id="srv-create-port" type="number" min="1" max="65535" value="25565"></div>
+          <div class="field"><label>正版验证</label><select id="srv-create-online"><option value="false" selected>关闭（离线账号也能进）</option><option value="true">开启（仅正版）</option></select></div>
+          <div class="field"><label>最大玩家数</label><input id="srv-create-max" type="number" min="1" max="1000" value="20"></div>
+          <div class="field"><label>最小内存 MB</label><input id="srv-create-min" type="number" min="512" max="65536" value="1024"></div>
+          <div class="field"><label>最大内存 MB</label><input id="srv-create-maxmem" type="number" min="512" max="65536" value="4096"></div>
+          <div class="field server-span-2" id="srv-create-jar-field" style="display:none;"><label>自定义 server.jar 路径</label><div class="server-path-row"><input id="srv-create-jar" placeholder="选择本地 server.jar，或用任意服务端核心"><button class="btn secondary server-mini-btn" id="srv-create-pick-jar">选择</button></div></div>
+          <div class="field server-span-2"><label>JVM 参数（可选，空格分隔）</label><input id="srv-create-jvm" placeholder="例如 -XX:+UseG1GC"></div>
+        </div>
+        <label class="server-eula-line"><input type="checkbox" id="srv-create-eula"> 我已阅读并同意 Minecraft EULA（https://aka.ms/MinecraftEULA）</label>
+        <div class="server-create-note muted">原版 / Paper / Fabric 会自动下载对应服务端；Forge、NeoForge、Quilt 等请选“自定义 server.jar”，先安装好服务端再导入。</div>
+        <div class="server-create-status"><span class="muted" id="srv-create-progress-text">等待创建…</span><div class="server-progress-track"><div id="srv-create-progress-bar" class="server-progress-bar" style="width:0%"></div></div></div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn secondary" id="srv-create-cancel">取消</button>
+        <button class="btn" id="srv-create-submit">创建服务器</button>
+      </div>
+    </div>`;
+  document.body.appendChild(mask);
+  const onKey = (e) => { if (e.key === 'Escape') close(); };
+  const close = () => {
+    document.removeEventListener('keydown', onKey);
+    mask.remove();
+  };
+  document.addEventListener('keydown', onKey);
+  mask.addEventListener('click', (e) => { if (e.target === mask) close(); });
+  document.getElementById('srv-create-cancel').onclick = close;
+  const loader = document.getElementById('srv-create-loader');
+  const jarField = document.getElementById('srv-create-jar-field');
+  loader.onchange = () => { jarField.style.display = loader.value === 'custom' ? '' : 'none'; };
+  const pickJar = document.getElementById('srv-create-pick-jar');
+  pickJar.onclick = async () => {
+    try {
+      const picked = await invoke('plugin:dialog|open', {
+        options: { multiple: false, directory: false, title: '选择服务端 jar', filters: [{ name: 'Minecraft 服务端 jar', extensions: ['jar'] }] },
+      });
+      const path = normalizeDialogPaths(picked)[0] || '';
+      if (path) document.getElementById('srv-create-jar').value = path;
+    } catch (_) {
+      const manual = window.prompt('请填写服务端 jar 绝对路径：');
+      if (manual) document.getElementById('srv-create-jar').value = manual.trim();
+    }
+  };
+  document.getElementById('srv-create-submit').onclick = async () => {
+    const name = document.getElementById('srv-create-name').value.trim();
+    const mcVersion = document.getElementById('srv-create-version').value;
+    const loaderValue = loader.value;
+    const jarPath = document.getElementById('srv-create-jar').value.trim();
+    const eula = document.getElementById('srv-create-eula').checked;
+    if (!name) { toast('请填写服务器名称'); return; }
+    if (loaderValue === 'custom' && !jarPath) { toast('请选择自定义 server.jar'); return; }
+    if (!eula) { toast('请先勾选同意 Minecraft EULA'); return; }
+    const submit = document.getElementById('srv-create-submit');
+    submit.disabled = true;
+    submit.textContent = '创建中…';
+    const setProgress = (text, pct) => {
+      const t = document.getElementById('srv-create-progress-text');
+      const bar = document.getElementById('srv-create-progress-bar');
+      if (t) t.textContent = text;
+      if (bar && pct != null) bar.style.width = `${Math.max(2, Math.min(100, pct))}%`;
+    };
+    setProgress('正在准备服务端…', 3);
+    try {
+      const view = await call('create_server', {
+        options: {
+          name,
+          mc_version: mcVersion,
+          loader: loaderValue,
+          port: Number(document.getElementById('srv-create-port').value) || 25565,
+          max_players: Number(document.getElementById('srv-create-max').value) || 20,
+          online_mode: document.getElementById('srv-create-online').value === 'true',
+          min_memory_mb: Number(document.getElementById('srv-create-min').value) || 1024,
+          max_memory_mb: Number(document.getElementById('srv-create-maxmem').value) || 4096,
+          jvm_args: document.getElementById('srv-create-jvm').value.trim(),
+          eula: true,
+          jar_path: jarPath,
+        },
+      });
+      close();
+      toast('服务器创建完成', 3000);
+      state.serverSelected = view.id;
+      state.serverTab = 'console';
+      state.serverPropsLoaded = false;
+      state.serverFilesLoaded = { mods: false, plugins: false };
+      await loadServers(view.id);
+    } catch (_) {
+      submit.disabled = false;
+      submit.textContent = '创建服务器';
+      setProgress('创建失败，请查看提示后重试', 0);
+    }
+  };
+}
+
+async function openServerSettings(s) {
+  if (document.getElementById('server-modal-mask')) return;
+  const mask = document.createElement('div');
+  mask.id = 'server-modal-mask';
+  mask.className = 'modal-mask';
+  mask.innerHTML = `
+    <div class="modal-card server-create-card">
+      <div class="modal-title">运行设置 · ${esc(s.name)}</div>
+      <div class="modal-body">
+        <div class="server-form-grid">
+          <div class="field"><label>服务器名称</label><input id="srv-set-name" maxlength="48" value="${esc(s.name)}"></div>
+          <div class="field"><label>端口</label><input id="srv-set-port" type="number" min="1" max="65535" value="${esc(s.port)}"></div>
+          <div class="field"><label>最小内存 MB</label><input id="srv-set-min" type="number" min="512" max="65536" value="${esc(s.min_memory_mb || 1024)}"></div>
+          <div class="field"><label>最大内存 MB</label><input id="srv-set-max" type="number" min="512" max="65536" value="${esc(s.max_memory_mb || 4096)}"></div>
+          <div class="field"><label>JVM 参数</label><input id="srv-set-jvm" value="${esc(s.jvm_args || '')}" placeholder="留空使用默认"></div>
+          <div class="field"><label>实例 Java 路径（留空自动检测）</label><input id="srv-set-java" value="${esc(s.java || '')}" placeholder="例如 /usr/lib/jvm/java-21/bin/java"></div>
+        </div>
+        <div class="muted" style="margin-top:12px;">内存和 JVM 参数在下次启动时生效；端口会同步写入 server.properties。</div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn secondary" id="srv-set-cancel">取消</button>
+        <button class="btn" id="srv-set-save">保存</button>
+      </div>
+    </div>`;
+  document.body.appendChild(mask);
+  const onKey = (e) => { if (e.key === 'Escape') close(); };
+  const close = () => {
+    document.removeEventListener('keydown', onKey);
+    mask.remove();
+  };
+  document.addEventListener('keydown', onKey);
+  mask.addEventListener('click', (e) => { if (e.target === mask) close(); });
+  document.getElementById('srv-set-cancel').onclick = close;
+  document.getElementById('srv-set-save').onclick = async () => {
+    try {
+      const view = await call('update_server', {
+        id: s.id,
+        settings: {
+          name: document.getElementById('srv-set-name').value.trim(),
+          port: Number(document.getElementById('srv-set-port').value),
+          min_memory_mb: Number(document.getElementById('srv-set-min').value),
+          max_memory_mb: Number(document.getElementById('srv-set-max').value),
+          jvm_args: document.getElementById('srv-set-jvm').value,
+          java: document.getElementById('srv-set-java').value.trim(),
+        },
+      });
+      Object.assign(s, view.server || view);
+      close();
+      toast('运行设置已保存', 3000);
+      render();
+    } catch (_) { /* call 已提示 */ }
+  };
+}
+
 /* ---------------- 初始化 ---------------- */
 async function init() {
   document.querySelectorAll('.nav-btn').forEach((b) => {
@@ -5326,6 +6074,31 @@ async function init() {
         bytes_done: bytes,
         bytes_total: total,
       }, 93);
+    }).catch(() => {});
+    tauriEvent.listen('server-log', (e) => {
+      const p = (e && e.payload) || {};
+      if (p.id && p.id === state.serverSelected) appendServerLog(p.line);
+    }).catch(() => {});
+    tauriEvent.listen('server-status', (e) => {
+      const p = (e && e.payload) || {};
+      if (!p.id || p.id !== state.serverSelected) return;
+      const status = p.status || {};
+      state.serverStatus = status;
+      const item = serverById(p.id);
+      if (item) item.status = status;
+      if (status.ready) state.serverWasReady = true;
+      if (!status.running) state.serverWasReady = false;
+      updateServerStatusUi();
+      if (!status.running && p.exitCode != null && p.exitCode !== 0) {
+        toast(`服务器进程已退出（退出码 ${p.exitCode}），请查看控制台日志`, 6000);
+      }
+    }).catch(() => {});
+    tauriEvent.listen('server-progress', (e) => {
+      const p = (e && e.payload) || {};
+      const text = document.getElementById('srv-create-progress-text');
+      const bar = document.getElementById('srv-create-progress-bar');
+      if (text) text.textContent = `${p.stage || '正在创建'}${p.detail ? ' · ' + p.detail : ''}`;
+      if (bar && p.progress != null) bar.style.width = `${Math.max(2, Math.min(100, Number(p.progress) || 0))}%`;
     }).catch(() => {});
   }
 

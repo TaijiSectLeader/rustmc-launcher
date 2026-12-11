@@ -37,6 +37,7 @@ mod options;
 mod paths;
 mod profile;
 mod provision;
+mod server;
 mod system;
 mod update;
 mod versions;
@@ -48,6 +49,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(accounts::MsAuthState::default())
         .manage(lan::LanState::default())
+        .manage(server::ServerManager::default())
         .invoke_handler(tauri::generate_handler![
             // 配置
             config::get_config,
@@ -146,6 +148,27 @@ pub fn run() {
             lan::lan_stop,
             lan::lan_open_core_dir,
             lan::lan_open_project_page,
+            // 独立服务器
+            server::list_servers,
+            server::get_server,
+            server::get_server_status,
+            server::create_server,
+            server::start_server,
+            server::stop_server,
+            server::kill_server,
+            server::send_server_command,
+            server::get_server_log,
+            server::clear_server_log,
+            server::get_server_properties,
+            server::save_server_properties,
+            server::update_server,
+            server::set_server_eula,
+            server::delete_server,
+            server::list_server_files,
+            server::set_server_file_enabled,
+            server::delete_server_file,
+            server::import_server_files,
+            server::open_server_folder,
         ])
         .build(tauri::generate_context!())
         .expect("启动器初始化失败");

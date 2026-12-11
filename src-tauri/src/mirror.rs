@@ -68,6 +68,14 @@ pub fn client_jar_urls(version_id: &str, official: &str) -> Vec<String> {
     )
 }
 
+/// 原版服务端 jar 候选：BMCLAPI 按版本号取，官方用版本 JSON 里的地址。
+pub fn server_jar_urls(version_id: &str, official: &str) -> Vec<String> {
+    order(
+        format!("{BMCLAPI}/version/{version_id}/server"),
+        Some(official.to_string()),
+    )
+}
+
 /// 把 Mojang 官方资源地址映射为 BMCLAPI 地址；没有对应规则时返回 `None`。
 ///
 /// 支持：
