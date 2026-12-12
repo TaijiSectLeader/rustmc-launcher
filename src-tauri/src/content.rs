@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::model::{ContentDependency, ContentEntry, ContentVersion};
 use crate::paths;
@@ -322,6 +324,77 @@ struct CfLogo {
     url: String,
 }
 
+#[derive(Clone)]
+struct SearchCacheItem {
+    key: String,
+    at: Instant,
+    entries: Vec<ContentEntry>,
+}
+
+/// 搜索结果短缓存：同一筛选条件 5 分钟内直接复用，减少 Modrinth / CurseForge 请求。
+static SEARCH_CACHE: LazyLock<Mutex<VecDeque<SearchCacheItem>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::new()));
+/// 每个搜索入口（下载页 / AI 助手）最近一次请求；新请求会通过 watch 通知旧请求丢弃。
+static SEARCH_REQUEST: LazyLock<Mutex<HashMap<String, tokio::sync::watch::Sender<u64>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+const SEARCH_CACHE_TTL: Duration = Duration::from_secs(300);
+const SEARCH_CACHE_CAPACITY: usize = 64;
+const SEARCH_CANCELLED: &str = "搜索已取消";
+
+fn begin_search_request(
+    request_key: Option<&str>,
+) -> Option<(u64, tokio::sync::watch::Receiver<u64>)> {
+    let key = request_key?.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let mut requests = SEARCH_REQUEST.lock().ok()?;
+    let sender = requests
+        .entry(key.to_string())
+        .or_insert_with(|| tokio::sync::watch::channel(0u64).0);
+    let token = sender.borrow().wrapping_add(1);
+    sender.send_replace(token);
+    Some((token, sender.subscribe()))
+}
+
+fn search_request_current(request_key: Option<&str>, token: Option<u64>) -> bool {
+    let (Some(key), Some(token)) = (request_key, token) else {
+        return true;
+    };
+    SEARCH_REQUEST
+        .lock()
+        .ok()
+        .and_then(|requests| requests.get(key.trim()).map(|sender| *sender.borrow()))
+        .map(|current| current == token)
+        .unwrap_or(true)
+}
+
+fn search_cache_get(key: &str) -> Option<Vec<ContentEntry>> {
+    let mut cache = SEARCH_CACHE.lock().ok()?;
+    cache.retain(|item| item.at.elapsed() < SEARCH_CACHE_TTL);
+    let position = cache.iter().position(|item| item.key == key)?;
+    let item = cache.remove(position)?;
+    let entries = item.entries.clone();
+    cache.push_back(item);
+    Some(entries)
+}
+
+fn search_cache_put(key: String, entries: Vec<ContentEntry>) {
+    let Ok(mut cache) = SEARCH_CACHE.lock() else {
+        return;
+    };
+    cache.retain(|item| item.key != key && item.at.elapsed() < SEARCH_CACHE_TTL);
+    cache.push_back(SearchCacheItem {
+        key,
+        at: Instant::now(),
+        entries,
+    });
+    while cache.len() > SEARCH_CACHE_CAPACITY {
+        cache.pop_front();
+    }
+}
+
 /// 按分类 / 关键词 / 来源搜索内容。
 #[tauri::command]
 pub async fn search_content(
@@ -331,6 +404,7 @@ pub async fn search_content(
     source: String,
     mc_version: Option<String>,
     sort: Option<String>,
+    request_key: Option<String>,
 ) -> Result<Vec<ContentEntry>, String> {
     let source = if source.is_empty() {
         "modrinth".to_string()
@@ -339,11 +413,43 @@ pub async fn search_content(
     };
     let mc_version = mc_version.unwrap_or_default();
     let sort = sort.unwrap_or_default();
+    let cache_key = format!(
+        "{kind}\u{1f}{query}\u{1f}{loader}\u{1f}{source}\u{1f}{mc_version}\u{1f}{sort}"
+    );
+    let (token, mut cancel_rx) = match begin_search_request(request_key.as_deref()) {
+        Some((token, rx)) => (Some(token), Some(rx)),
+        None => (None, None),
+    };
 
-    match source.as_str() {
-        "curseforge" | "cf" => search_curseforge(kind, query, &mc_version, &loader, &sort).await,
-        _ => search_modrinth(kind, query, loader, &mc_version, &sort).await,
+    if let Some(entries) = search_cache_get(&cache_key)
+        && search_request_current(request_key.as_deref(), token)
+    {
+        return Ok(entries);
     }
+
+    let future = async {
+        match source.as_str() {
+            "curseforge" | "cf" => {
+                search_curseforge(kind, query, &mc_version, &loader, &sort).await
+            }
+            _ => search_modrinth(kind, query, loader, &mc_version, &sort).await,
+        }
+    };
+    let result = if let Some(rx) = cancel_rx.as_mut() {
+        tokio::select! {
+            result = future => result,
+            _ = rx.changed() => Err(SEARCH_CANCELLED.to_string()),
+        }
+    } else {
+        future.await
+    };
+    if !search_request_current(request_key.as_deref(), token) {
+        return Err(SEARCH_CANCELLED.into());
+    }
+    if let Ok(entries) = &result {
+        search_cache_put(cache_key, entries.clone());
+    }
+    result
 }
 
 /// Modrinth 搜索。

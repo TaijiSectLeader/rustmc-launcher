@@ -31,10 +31,9 @@ const state = {
   dlBatchBusy: false,
   loader: { mcVersion: '', versions: [], selected: '' },
   activeTask: null,
-  activeJobId: null,
+  activeJobIds: [],
   taskChannels: {},
   downloadQueue: [],
-  queueBusy: false,
   taskJobs: {},
   // 依赖供给事件应归到哪个任务：game/loader/modpack/launch。
   provisionChannel: '',
@@ -441,24 +440,22 @@ function persistDownloadQueue() {
         job: saved.job,
       };
     }).filter(Boolean);
-    let active = null;
-    if (state.activeJobId) {
-      const saved = state.taskJobs[state.activeJobId];
-      if (saved && saved.job) {
-        active = {
-          id: state.activeJobId,
-          name: saved.name,
-          channel: saved.channel,
-          detail: saved.detail,
-          createdAt: saved.createdAt,
-          job: saved.job,
-        };
-      }
-    }
-    if (!pending.length && !active) {
+    const active = state.activeJobIds.map((id) => {
+      const saved = state.taskJobs[id];
+      if (!saved || !saved.job) return null;
+      return {
+        id,
+        name: saved.name,
+        channel: saved.channel,
+        detail: saved.detail,
+        createdAt: saved.createdAt,
+        job: saved.job,
+      };
+    }).filter(Boolean);
+    if (!pending.length && !active.length) {
       localStorage.removeItem(QUEUE_STORAGE_KEY);
     } else {
-      localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify({ version: 1, pending, active }));
+      localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify({ version: 2, pending, active }));
     }
   } catch (_) {
     // 隐私模式 / 存储被禁用时队列仍可工作，只是不跨重启恢复。
@@ -486,19 +483,28 @@ function enqueueTask(name, channel, detail, job) {
   return id;
 }
 
+const QUEUE_MAX_CONCURRENT = 2;
+
 async function pumpDownloadQueue() {
-  if (state.queueBusy || !state.downloadQueue.length) return;
-  const job = state.downloadQueue.shift();
-  if (!job) return;
-  const task = state.tasks.find((t) => t.id === job.id);
-  if (!task || task.status === 'failed' || task.status === 'cancelled') {
-    pumpDownloadQueue();
-    return;
+  // 最多两个任务并行，但同一个 channel（例如两个内容都写同一实例）必须串行，
+  // 否则会同时改同一个 mods 目录 / 任务进度条。
+  while (state.activeJobIds.length < QUEUE_MAX_CONCURRENT && state.downloadQueue.length) {
+    const index = state.downloadQueue.findIndex((job) => !state.taskChannels[job.channel]);
+    if (index < 0) break;
+    const [job] = state.downloadQueue.splice(index, 1);
+    if (!job) break;
+    const task = state.tasks.find((t) => t.id === job.id);
+    if (!task || task.status === 'failed' || task.status === 'cancelled') {
+      continue;
+    }
+    state.activeJobIds.push(job.id);
+    state.taskChannels[job.channel] = job.id;
+    state.activeTask = job.id;
+    runQueuedJob(job);
   }
-  state.queueBusy = true;
-  state.activeJobId = job.id;
-  state.taskChannels[job.channel] = job.id;
-  state.activeTask = job.id;
+}
+
+async function runQueuedJob(job) {
   updateTask(job.id, 1, job.detail, 'running');
   persistDownloadQueue();
   try {
@@ -519,10 +525,9 @@ async function pumpDownloadQueue() {
   } finally {
     if (state.taskChannels[job.channel] === job.id) delete state.taskChannels[job.channel];
     if (state.activeTask === job.id) state.activeTask = null;
-    if (state.activeJobId === job.id) state.activeJobId = null;
+    state.activeJobIds = state.activeJobIds.filter((id) => id !== job.id);
     const current = state.tasks.find((t) => t.id === job.id);
     if (current && current.status === 'done') delete state.taskJobs[job.id];
-    state.queueBusy = false;
     persistDownloadQueue();
     pumpDownloadQueue();
   }
@@ -698,7 +703,10 @@ function restoreDownloadQueue() {
   } catch (_) {
     return;
   }
-  if (!saved || saved.version !== 1) return;
+  if (!saved || (saved.version !== 1 && saved.version !== 2)) return;
+  const interrupted = Array.isArray(saved.active)
+    ? saved.active
+    : (saved.active && saved.active.id ? [saved.active] : []);
   let restored = 0;
   for (const item of saved.pending || []) {
     if (!item || !item.id || !item.job) continue;
@@ -730,8 +738,8 @@ function restoreDownloadQueue() {
     state.downloadQueue.push({ id: item.id, channel: item.channel || 'content', detail: item.detail || '排队中' });
     restored += 1;
   }
-  if (saved.active && saved.active.id && saved.active.job) {
-    const item = saved.active;
+  for (const item of interrupted) {
+    if (!item || !item.id || !item.job) continue;
     if (!state.tasks.some((t) => t.id === item.id)) {
       state.tasks.push({
         id: item.id,
@@ -934,15 +942,60 @@ function filteredInstances() {
   return list;
 }
 
-function instanceRowsHtml(list) {
-  return list.map((v) => `
+function instanceRowHtml(v) {
+  return `
       <div class="instance-item ${state.selectedInstance === v.id ? 'selected' : ''}" data-id="${esc(v.id)}">
         <span class="check"></span>
         <div>
           <div class="instance-name">${esc(v.name)}${v.external ? `<span class="badge-ext">外部 · ${esc(v.source || '其他启动器')}</span>` : ''}</div>
           <div class="muted">${esc(v.mc_version)} · ${esc(v.loader)}${v.loader_version ? ' ' + esc(v.loader_version) : ''}</div>
         </div>
-      </div>`).join('');
+      </div>`;
+}
+
+function instanceRowsHtml(list) {
+  return list.map(instanceRowHtml).join('');
+}
+
+/**
+ * 大列表窗口化渲染：只挂载可视区附近的行，避免几百个实例/内容条目一次性
+ * 创建大量 DOM。低于阈值时保持原来的全量渲染，避免小列表出现定位差异。
+ */
+function renderVirtualList(container, items, options) {
+  const rowHeight = options.rowHeight || 66;
+  const threshold = options.threshold || 80;
+  const emptyHtml = options.emptyHtml || '';
+  container.onscroll = null;
+  container.classList.remove('virtual-list');
+  if (!items.length || items.length <= threshold) {
+    container.innerHTML = items.length ? items.map(options.render).join('') : emptyHtml;
+    if (options.afterRender) options.afterRender(container);
+    return;
+  }
+  container.classList.add('virtual-list');
+  container.innerHTML = `
+    <div class="virtual-spacer" style="height:${items.length * rowHeight}px"></div>
+    <div class="virtual-window"></div>`;
+  const windowEl = container.querySelector('.virtual-window');
+  let frame = 0;
+  const paint = () => {
+    const top = container.scrollTop;
+    const height = container.clientHeight || 480;
+    const start = Math.max(0, Math.floor(top / rowHeight) - 3);
+    const end = Math.min(items.length, Math.ceil((top + height) / rowHeight) + 3);
+    windowEl.style.transform = `translateY(${start * rowHeight}px)`;
+    windowEl.innerHTML = items.slice(start, end).map((item) => `
+      <div class="virtual-row" style="height:${rowHeight - 8}px;">${options.render(item)}</div>`).join('');
+    if (options.afterRender) options.afterRender(windowEl);
+  };
+  container.onscroll = () => {
+    if (frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      paint();
+    });
+  };
+  paint();
 }
 
 function instanceActionbarHtml(selected) {
@@ -1013,15 +1066,17 @@ function renderInstanceList(view) {
   const list = document.getElementById('instance-list');
   if (!list) return;
   const rows = filteredInstances();
-  list.innerHTML = rows.length
-    ? instanceRowsHtml(rows)
-    : `<div class="muted">${state.instanceQuery ? `没有匹配「${esc(state.instanceQuery)}」的实例。` : '暂无已安装版本，请到下载页下载。'}</div>`;
-  bindInstanceRows(list, view);
+  renderVirtualList(list, rows, {
+    rowHeight: 66,
+    threshold: 80,
+    render: instanceRowHtml,
+    emptyHtml: `<div class="muted">${state.instanceQuery ? `没有匹配「${esc(state.instanceQuery)}」的实例。` : '暂无已安装版本，请到下载页下载。'}</div>`,
+    afterRender: (root) => bindInstanceRows(root, view),
+  });
 }
 
 function renderPlay(view) {
   const acc = state.accounts.find((a) => a.selected) || state.accounts[0];
-  const instanceRows = instanceRowsHtml(filteredInstances());
   const selected = state.localVersions.find((v) => v.id === state.selectedInstance);
 
   const accRows = state.accounts
@@ -1092,14 +1147,13 @@ function renderPlay(view) {
           <div class="task-detail" id="launch-progress-text">${esc(state.launchProgress.text || '准备启动…')}</div>
         </div>
 
-        <div class="instance-list" id="instance-list" style="margin-top:12px;">
-          ${instanceRows || '<div class="muted">暂无已安装版本，请到下载页下载。</div>'}
-        </div>
+        <div class="instance-list" id="instance-list" style="margin-top:12px;"></div>
       </section>
     </div>`;
 
+  renderInstanceList(view);
+
   // 事件绑定
-  bindInstanceRows(view, view);
   const search = $('#instance-search');
   if (search) {
     search.oninput = () => {
@@ -1434,6 +1488,7 @@ async function openContentManager(instanceId, initialKind = 'mod') {
   const dropHint = mask.querySelector('#content-drop-hint');
   let batchBusy = false;
   let updateBusy = false;
+  let currentItems = [];
 
   const updatesForKind = () => [...updates.values()].filter((u) => u.kind === kind);
   const updateNameSet = () => new Set(updatesForKind().map((u) => u.name));
@@ -1698,14 +1753,15 @@ async function openContentManager(instanceId, initialKind = 'mod') {
     list.innerHTML = '<div class="loading-text">正在读取实例内容…</div><div class="loading-bar"></div>';
     try {
       const items = await call('list_instance_content', { instanceId, kind });
+      currentItems = items;
       const enabledCount = items.filter((x) => x.enabled).length;
       summary.textContent = `${contentKindLabel(kind)}共 ${items.length} 个${kind === 'mod' ? `，已启用 ${enabledCount} 个` : ''}；禁用 / 删除会直接修改实例目录。`;
-      list.innerHTML = items.map((it) => {
+      const rowHtml = (it) => {
         const size = it.is_dir ? '文件夹' : `${(it.size / 1024 / 1024).toFixed(2)} MB`;
         const update = updates.get(`${kind}:${it.name}`);
         return `
           <div class="mgr-row content-row">
-            <input type="checkbox" class="content-check" data-check="${esc(it.name)}" aria-label="选择 ${esc(it.name)}" />
+            <input type="checkbox" class="content-check" data-check="${esc(it.name)}" aria-label="选择 ${esc(it.name)}" ${selected.has(it.name) ? 'checked' : ''} />
             <div class="mgr-info" style="min-width:0;">
               <div class="instance-name" style="font-size:13px;">${esc(it.name)}${it.enabled ? '' : '<span class="badge-ext">已禁用</span>'}${update ? '<span class="badge-ext">可更新</span>' : ''}</div>
               <div class="muted">${size}${it.source ? ` · ${esc(it.source)}` : ''}</div>
@@ -1718,57 +1774,65 @@ async function openContentManager(instanceId, initialKind = 'mod') {
               <button class="btn secondary btn-sm" data-del="${esc(it.name)}">删除</button>
             </div>
           </div>`;
-      }).join('') || `<div class="muted">这个实例还没有${contentKindLabel(kind)}。${importable() ? '把文件拖进来，或点「导入文件」。' : ''}</div>`;
-
-      list.querySelectorAll('[data-check]').forEach((cb) => {
-        cb.onchange = () => {
-          if (cb.checked) selected.add(cb.dataset.check);
-          else selected.delete(cb.dataset.check);
-          updateSelectionUi();
-        };
-      });
-      list.querySelectorAll('[data-toggle]').forEach((btn) => {
-        btn.onclick = async () => {
-          btn.disabled = true;
-          try {
-            await call('set_instance_content_enabled', {
-              instanceId, kind, name: btn.dataset.toggle, enabled: btn.dataset.to === '1',
-            });
-            toast(btn.dataset.to === '1' ? '已启用模组' : '已禁用模组');
-            await load();
-          } catch (err) {
-            btn.disabled = false;
-            toast(typeof err === 'string' ? err : (err && err.message) || '操作失败', 6000);
-          }
-        };
-      });
-      list.querySelectorAll('[data-update]').forEach((btn) => {
-        btn.onclick = () => {
-          const name = btn.dataset.update;
-          const info = updates.get(`${kind}:${name}`);
-          if (!info) return;
-          enqueueContentUpdate(info);
-        };
-      });
-      list.querySelectorAll('[data-notes]').forEach((btn) => {
-        btn.onclick = () => {
-          const info = updates.get(`${kind}:${btn.dataset.notes}`);
-          if (info) showContentNotes(info);
-        };
-      });
-      list.querySelectorAll('[data-del]').forEach((btn) => {
-        btn.onclick = async () => {
-          if (!(await askConfirm('删除内容', `确定删除「${btn.dataset.del}」吗？此操作不可恢复。`, '删除'))) return;
-          btn.disabled = true;
-          try {
-            await call('delete_instance_content', { instanceId, kind, name: btn.dataset.del });
-            toast('已删除');
-            await load();
-          } catch (err) {
-            btn.disabled = false;
-            toast(typeof err === 'string' ? err : (err && err.message) || '删除失败', 6000);
-          }
-        };
+      };
+      const bindRows = (root) => {
+        root.querySelectorAll('[data-check]').forEach((cb) => {
+          cb.onchange = () => {
+            if (cb.checked) selected.add(cb.dataset.check);
+            else selected.delete(cb.dataset.check);
+            updateSelectionUi();
+          };
+        });
+        root.querySelectorAll('[data-toggle]').forEach((btn) => {
+          btn.onclick = async () => {
+            btn.disabled = true;
+            try {
+              await call('set_instance_content_enabled', {
+                instanceId, kind, name: btn.dataset.toggle, enabled: btn.dataset.to === '1',
+              });
+              toast(btn.dataset.to === '1' ? '已启用模组' : '已禁用模组');
+              await load();
+            } catch (err) {
+              btn.disabled = false;
+              toast(typeof err === 'string' ? err : (err && err.message) || '操作失败', 6000);
+            }
+          };
+        });
+        root.querySelectorAll('[data-update]').forEach((btn) => {
+          btn.onclick = () => {
+            const name = btn.dataset.update;
+            const info = updates.get(`${kind}:${name}`);
+            if (!info) return;
+            enqueueContentUpdate(info);
+          };
+        });
+        root.querySelectorAll('[data-notes]').forEach((btn) => {
+          btn.onclick = () => {
+            const info = updates.get(`${kind}:${btn.dataset.notes}`);
+            if (info) showContentNotes(info);
+          };
+        });
+        root.querySelectorAll('[data-del]').forEach((btn) => {
+          btn.onclick = async () => {
+            if (!(await askConfirm('删除内容', `确定删除「${btn.dataset.del}」吗？此操作不可恢复。`, '删除'))) return;
+            btn.disabled = true;
+            try {
+              await call('delete_instance_content', { instanceId, kind, name: btn.dataset.del });
+              toast('已删除');
+              await load();
+            } catch (err) {
+              btn.disabled = false;
+              toast(typeof err === 'string' ? err : (err && err.message) || '删除失败', 6000);
+            }
+          };
+        });
+      };
+      renderVirtualList(list, items, {
+        rowHeight: 104,
+        threshold: 80,
+        render: rowHtml,
+        emptyHtml: `<div class="muted">这个实例还没有${contentKindLabel(kind)}。${importable() ? '把文件拖进来，或点「导入文件」。' : ''}</div>`,
+        afterRender: bindRows,
       });
       updateSelectionUi();
     } catch (err) {
@@ -1816,11 +1880,10 @@ async function openContentManager(instanceId, initialKind = 'mod') {
     };
   });
   selectAllBtn.onclick = () => {
-    const checks = [...list.querySelectorAll('[data-check]')];
-    const all = checks.length > 0 && selected.size === checks.length;
+    const all = currentItems.length > 0 && selected.size === currentItems.length;
     selected.clear();
-    if (!all) checks.forEach((cb) => selected.add(cb.dataset.check));
-    checks.forEach((cb) => { cb.checked = !all; });
+    if (!all) currentItems.forEach((it) => selected.add(it.name));
+    list.querySelectorAll('[data-check]').forEach((cb) => { cb.checked = !all; });
     updateSelectionUi();
   };
   selectUpdatesBtn.onclick = () => {
@@ -3752,11 +3815,13 @@ async function loadDownloadEntries() {
         source: state.dlSource,
         mcVersion,
         sort: state.dlSort || 'relevance',
+        requestKey: 'download-page',
       });
     }
     renderEntryList(list);
   } catch (err) {
     const msg = typeof err === 'string' ? err : (err && err.message) || '加载失败，请稍后重试';
+    if (msg.includes('搜索已取消')) return;
     list.innerHTML = `<div class="muted">${esc(msg)}</div>`;
   }
   state.loading = false;
@@ -5196,11 +5261,11 @@ async function renderJava(view) {
       <div class="entry-list" id="java-list"><div class="loading-text">正在检测…</div></div>
     </div>`;
 
-  const refresh = async () => {
+  const refresh = async (force = false) => {
     const list = $('#java-list');
     if (!list) return; // 下载任务开始后已切到后台任务页，Java 页 DOM 不在，避免空引用。
     try {
-      const entries = await call('detect_java');
+      const entries = await call(force ? 'refresh_java' : 'detect_java');
       list.innerHTML = entries.map((j) => `
         <div class="entry">
           <div class="entry-main">
@@ -5369,6 +5434,7 @@ async function runLauncherCommand(raw) {
     try {
       const entries = await call('search_content', {
         kind, query: searchQuery, loader: (kind === 'mod' && inst && inst.loader !== 'Vanilla') ? inst.loader : '', source: 'modrinth',
+        requestKey: 'ai-content',
       });
       const entry = entries[0];
       if (!entry) return `没有搜到「${query}」相关的${contentMatch[1]}。`;

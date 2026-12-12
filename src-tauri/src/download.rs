@@ -399,21 +399,56 @@ pub async fn fetch_to_file_any(
     expected_size: u64,
     threads: usize,
 ) -> Result<(), String> {
+    if file_ok(dest, expected_sha1, expected_size) {
+        return Ok(());
+    }
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    // 每个候选 URL 使用独立的临时目录：上一个源失败后，仍在收尾的分片任务
+    // 不会误删下一个源刚创建的分片文件（镜像回退时曾出现这种竞态）。
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp_dir = parent.join(format!(".mcw-dl-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(&temp_dir).map_err(|e| format!("创建下载临时目录失败：{e}"))?;
+    let file_name = dest
+        .file_name()
+        .map(|s| s.to_os_string())
+        .unwrap_or_else(|| "download".into());
+    let temp_dest = temp_dir.join(file_name);
+
     let mut last_err = String::new();
     for url in urls {
         if crate::cancel::cancelled() {
+            let _ = fs::remove_dir_all(&temp_dir);
             return Err(crate::cancel::CANCELED.to_string());
         }
-        match fetch_to_file(client, url, dest, expected_sha1, expected_size, threads).await {
-            Ok(()) => return Ok(()),
+        // 清掉上一个源留下的半成品，保证本次从干净状态开始。
+        if let Ok(entries) = fs::read_dir(&temp_dir) {
+            for entry in entries.flatten() {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        match fetch_to_file(client, url, &temp_dest, expected_sha1, expected_size, threads).await {
+            Ok(()) => {
+                if dest.exists() {
+                    let _ = fs::remove_file(dest);
+                }
+                fs::rename(&temp_dest, dest).map_err(|e| format!("落盘失败：{e}"))?;
+                let _ = fs::remove_dir_all(&temp_dir);
+                return Ok(());
+            }
             Err(e) => {
                 if crate::cancel::is_cancel_error(&e) {
+                    let _ = fs::remove_dir_all(&temp_dir);
                     return Err(e);
                 }
                 last_err = e;
             }
         }
     }
+    let _ = fs::remove_dir_all(&temp_dir);
     if last_err.is_empty() {
         Err("没有可用的下载地址".into())
     } else {

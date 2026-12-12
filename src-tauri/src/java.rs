@@ -1,10 +1,13 @@
 //! Java 运行时检测与便携 JRE 下载。
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
 
 use crate::model::JavaEntry;
 use crate::paths;
@@ -343,22 +346,141 @@ fn candidate_paths() -> Vec<PathBuf> {
     out
 }
 
-/// 检测系统中可用的 Java 运行时。
-#[tauri::command]
-pub fn detect_java() -> Vec<JavaEntry> {
+/// `java -version` 检测缓存。JDK 可执行文件很大，探测一次通常要几十到几百毫秒；
+/// 路径、大小、mtime 都没变时直接复用上次结果。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct JavaCacheEntry {
+    path: String,
+    size: u64,
+    modified: u64,
+    entry: JavaEntry,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct JavaCacheFile {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    entries: Vec<JavaCacheEntry>,
+}
+
+const JAVA_CACHE_VERSION: u32 = 1;
+
+fn java_cache_file() -> PathBuf {
+    paths::root_dir().join("java-cache.json")
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
+        .unwrap_or(0);
+    Some((meta.len(), modified))
+}
+
+fn load_java_cache() -> HashMap<String, JavaCacheEntry> {
+    let Ok(text) = fs::read_to_string(java_cache_file()) else {
+        return HashMap::new();
+    };
+    let Ok(file) = serde_json::from_str::<JavaCacheFile>(&text) else {
+        return HashMap::new();
+    };
+    if file.version != JAVA_CACHE_VERSION {
+        return HashMap::new();
+    }
+    file.entries
+        .into_iter()
+        .map(|entry| (entry.path.clone(), entry))
+        .collect()
+}
+
+fn save_java_cache(cache: &HashMap<String, JavaCacheEntry>) {
+    let mut entries = cache.values().cloned().collect::<Vec<_>>();
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    let file = JavaCacheFile {
+        version: JAVA_CACHE_VERSION,
+        entries,
+    };
+    if let Ok(text) = serde_json::to_string(&file) {
+        let _ = fs::write(java_cache_file(), text);
+    }
+}
+
+/// 检测系统中可用的 Java 运行时；命中缓存时不再执行 `java -version`。
+fn detect_java_inner(force: bool) -> Vec<JavaEntry> {
+    let cached = if force {
+        HashMap::new()
+    } else {
+        load_java_cache()
+    };
+    let mut next_cache = HashMap::new();
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for p in candidate_paths() {
-        let key = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
-        if !seen.insert(key) {
+        let key_path = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        let key = key_path.to_string_lossy().into_owned();
+        if !seen.insert(key.clone()) {
             continue;
         }
-        if let Some(entry) = probe_path(&p) {
-            out.push(entry);
-        }
+        let Some((size, modified)) = file_stamp(&key_path) else {
+            continue;
+        };
+        let entry = cached
+            .get(&key)
+            .filter(|old| old.size == size && old.modified == modified)
+            .map(|old| old.entry.clone())
+            .or_else(|| probe_path(&p));
+        let Some(entry) = entry else {
+            continue;
+        };
+        next_cache.insert(
+            key.clone(),
+            JavaCacheEntry {
+                path: key,
+                size,
+                modified,
+                entry: entry.clone(),
+            },
+        );
+        out.push(entry);
+    }
+    // 只在探测结果变化时落盘，避免每次打开 Java 页都写配置目录。
+    let changed = next_cache.len() != cached.len()
+        || next_cache.iter().any(|(key, value)| {
+            cached
+                .get(key)
+                .map(|old| {
+                    old.size != value.size
+                        || old.modified != value.modified
+                        || old.entry.version != value.entry.version
+                        || old.entry.major != value.entry.major
+                })
+                .unwrap_or(true)
+        });
+    if changed {
+        save_java_cache(&next_cache);
     }
     out.sort_by_key(|a| std::cmp::Reverse(a.major));
     out
+}
+
+/// 检测系统中可用的 Java 运行时（带缓存）。
+#[tauri::command]
+pub fn detect_java() -> Vec<JavaEntry> {
+    detect_java_inner(false)
+}
+
+/// 忽略缓存重新执行 `java -version`，供 Java 页「重新检测」使用。
+#[tauri::command]
+pub fn refresh_java() -> Vec<JavaEntry> {
+    let _ = fs::remove_file(java_cache_file());
+    detect_java_inner(true)
 }
 
 /// Adoptium 下载地址中使用的系统名。
@@ -401,9 +523,9 @@ fn find_java_home(root: &Path, depth: usize) -> Option<PathBuf> {
     None
 }
 
-fn extract_zip(bytes: &[u8], dest: &Path) -> Result<(), String> {
-    let reader = std::io::Cursor::new(bytes);
-    let mut zip = zip::ZipArchive::new(reader).map_err(|e| e.to_string())?;
+fn extract_zip_file(path: &Path, dest: &Path) -> Result<(), String> {
+    let file = fs::File::open(path).map_err(|e| format!("打开 JRE 压缩包失败：{e}"))?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
         let Some(name) = entry.enclosed_name() else {
@@ -423,11 +545,44 @@ fn extract_zip(bytes: &[u8], dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn extract_tar_gz(bytes: &[u8], dest: &Path) -> Result<(), String> {
-    let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes));
+fn extract_tar_gz_file(path: &Path, dest: &Path) -> Result<(), String> {
+    let file = fs::File::open(path).map_err(|e| format!("打开 JRE 压缩包失败：{e}"))?;
+    let gz = flate2::read::GzDecoder::new(file);
     let mut archive = tar::Archive::new(gz);
     archive.unpack(dest).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// 清华 TUNA 的 Adoptium 镜像目录。国内网络下比 api.adoptium.net 稳定得多；
+/// 目录页面只列当前最新 JRE，取第一个压缩包即可。
+async fn adoptium_mirror_url(client: &reqwest::Client, major: u32) -> Option<String> {
+    let base = format!(
+        "https://mirrors.tuna.tsinghua.edu.cn/Adoptium/{major}/jre/{}/{}/",
+        adoptium_os(),
+        adoptium_arch()
+    );
+    let resp = client
+        .get(&base)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let html = resp.text().await.ok()?;
+    let want_zip = cfg!(target_os = "windows");
+    let suffix = if want_zip { ".zip" } else { ".tar.gz" };
+    for part in html.split("href=\"").skip(1) {
+        let href = part.split('"').next().unwrap_or("").trim();
+        if !href.ends_with(suffix) || href.contains('/') || href.contains("..") {
+            continue;
+        }
+        if href.to_ascii_lowercase().starts_with("openjdk") {
+            return Some(format!("{base}{href}"));
+        }
+    }
+    None
 }
 
 /// 下载并解压便携 JRE（Adoptium Temurin），返回 java 可执行文件路径。
@@ -513,8 +668,8 @@ async fn download_jre_emit(major: u32, app: Option<&tauri::AppHandle>) -> Result
             .into_owned());
     }
 
-    emit_java(app, "正在连接 Adoptium", 8, &format!("Java {major}"));
-    let url = format!(
+    emit_java(app, "正在连接 Java 下载源", 8, &format!("Java {major}"));
+    let official = format!(
         "https://api.adoptium.net/v3/binary/latest/{major}/ga/{}/{}/jre/hotspot/normal/eclipse",
         adoptium_os(),
         adoptium_arch()
@@ -523,17 +678,32 @@ async fn download_jre_emit(major: u32, app: Option<&tauri::AppHandle>) -> Result
         .user_agent("MCWeatherLauncher/0.1")
         .build()
         .map_err(|e| e.to_string())?;
+    // 国内镜像优先；镜像不可用时自动回退官方 Adoptium。
+    let mut candidates = Vec::new();
+    if crate::config::load().prefer_bmclapi
+        && let Some(mirror) = adoptium_mirror_url(&client, major).await
+    {
+        emit_java(app, "正在使用国内 Java 镜像", 10, &format!("清华 TUNA · Java {major}"));
+        candidates.push(mirror);
+    }
+    candidates.push(official);
     // JRE 包约 40–50MB，走多线程分片下载并落盘到临时文件。
     let archive = target.join(if cfg!(target_os = "windows") {
         "jre.zip"
     } else {
         "jre.tar.gz"
     });
+    let _ = fs::remove_file(&archive);
     // 先探测总大小，下载期间轮询分片临时文件，任务栏能显示字节和速度。
-    let total_bytes = crate::download::probe(&client, &url)
-        .await
-        .map(|m| m.size)
-        .unwrap_or(0);
+    let mut total_bytes = 0;
+    for url in &candidates {
+        if let Ok(meta) = crate::download::probe(&client, url).await
+            && meta.size > 0
+        {
+            total_bytes = meta.size;
+            break;
+        }
+    }
     emit_java_bytes(
         app,
         "正在下载 Java 运行时",
@@ -544,11 +714,13 @@ async fn download_jre_emit(major: u32, app: Option<&tauri::AppHandle>) -> Result
     );
     let app_for_poll = app.cloned();
     let poll_dir = target.clone();
-    let fetch = crate::download::fetch_to_file(
+    let fetch = crate::download::fetch_to_file_any(
         &client,
-        &url,
+        &candidates,
         &archive,
         "",
+        // 镜像与官方源可能指向不同补丁版本，大小只用于进度展示，不能作为强校验；
+        // 每个源下载时由 downloader 自己探测实际大小。
         0,
         crate::config::load().file_threads(),
     );
@@ -576,24 +748,29 @@ async fn download_jre_emit(major: u32, app: Option<&tauri::AppHandle>) -> Result
     if total_bytes > 0 {
         emit_java_bytes(
             app,
-            "正在读取 Java 安装包",
-            75,
+            "正在解压 Java 运行时",
+            85,
             "",
             total_bytes,
             total_bytes,
         );
     } else {
-        emit_java(app, "正在读取 Java 安装包", 75, "");
+        emit_java(app, "正在解压 Java 运行时", 85, "");
     }
-    let bytes = fs::read(&archive).map_err(|e| format!("JRE 读取失败：{e}"))?;
+    // 流式解压：压缩包留在磁盘上，按条目读取，不再把 40–50MB 整包读进内存。
+    let archive_for_extract = archive.clone();
+    let target_for_extract = target.clone();
+    let extract_result = tokio::task::spawn_blocking(move || {
+        if cfg!(target_os = "windows") {
+            extract_zip_file(&archive_for_extract, &target_for_extract)
+        } else {
+            extract_tar_gz_file(&archive_for_extract, &target_for_extract)
+        }
+    })
+    .await
+    .map_err(|e| format!("JRE 解压任务失败：{e}"))?;
     let _ = fs::remove_file(&archive);
-
-    emit_java(app, "正在解压 Java 运行时", 85, "");
-    if cfg!(target_os = "windows") {
-        extract_zip(&bytes, &target)?;
-    } else {
-        extract_tar_gz(&bytes, &target)?;
-    }
+    extract_result?;
 
     let home = find_java_home(&target, 4)
         .ok_or_else(|| "JRE 解压完成但未找到 java 可执行文件".to_string())?;
@@ -636,5 +813,51 @@ mod tests {
         assert_eq!(required_major("1.21.1"), Some(21));
         assert_eq!(required_major("26.3"), None);
         assert_eq!(required_major("abc"), None);
+    }
+
+    #[test]
+    fn streams_zip_and_tar_gz_extraction() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcw-jre-extract-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("jre.zip");
+        {
+            use std::io::Write;
+            let file = fs::File::create(&zip_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file("bin/java", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"zip-java").unwrap();
+            zip.finish().unwrap();
+        }
+        let zip_out = dir.join("zip-out");
+        fs::create_dir_all(&zip_out).unwrap();
+        extract_zip_file(&zip_path, &zip_out).unwrap();
+        assert_eq!(fs::read(zip_out.join("bin/java")).unwrap(), b"zip-java");
+
+        let tar_path = dir.join("jre.tar.gz");
+        {
+            let file = fs::File::create(&tar_path).unwrap();
+            let gz = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            let mut tar = tar::Builder::new(gz);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(8);
+            header.set_mode(0o755);
+            header.set_cksum();
+            tar.append_data(&mut header, "bin/java", &b"tar-java"[..])
+                .unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        let tar_out = dir.join("tar-out");
+        fs::create_dir_all(&tar_out).unwrap();
+        extract_tar_gz_file(&tar_path, &tar_out).unwrap();
+        assert_eq!(fs::read(tar_out.join("bin/java")).unwrap(), b"tar-java");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

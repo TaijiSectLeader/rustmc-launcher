@@ -3,13 +3,17 @@
 //! GitHub API 在部分网络/共享 IP 下会触发匿名限流（403），因此检查逻辑同时保留
 //! `releases/latest` HTML + `expanded_assets` 的兜底解析，不把 API 当成唯一入口。
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 const REPO: &str = "TaijiSectLeader/rustmc-launcher";
 const API_LATEST: &str =
@@ -63,6 +67,323 @@ struct UpdateProgress {
     message: String,
     bytes: u64,
     total: u64,
+}
+
+const BLOCKMAP_FORMAT: &str = "mcw-blockmap";
+const BLOCKMAP_VERSION: u32 = 1;
+const DEFAULT_BLOCK_SIZE: u64 = 1024 * 1024;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BlockMap {
+    format: String,
+    version: u32,
+    size: u64,
+    block_size: u64,
+    sha256: String,
+    blocks: Vec<String>,
+}
+
+fn blockmap_url(asset_url: &str) -> String {
+    format!("{asset_url}.blockmap")
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// 候选旧包：优先当前 AppImage，其次 updates 目录里之前下载过的安装包。
+/// 只有块哈希能对上的文件才会真正参与差量复用。
+fn old_update_candidates(dest: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(appimage) = std::env::var("APPIMAGE") {
+        let path = PathBuf::from(appimage);
+        if path.is_file() && path != dest {
+            out.push(path);
+        }
+    }
+    let dir = updates_dir();
+    let mut extra = Vec::new();
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() || path == dest {
+                continue;
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.ends_with(".blockmap") || name.ends_with(".diffpart") || name.ends_with(".part") {
+                continue;
+            }
+            if fs::metadata(&path).map(|m| m.len() >= DEFAULT_BLOCK_SIZE).unwrap_or(false) {
+                extra.push(path);
+            }
+        }
+    }
+    extra.sort_by_key(|p| std::cmp::Reverse(fs::metadata(p).and_then(|m| m.modified()).ok()));
+    out.extend(extra.into_iter().take(3));
+    out
+}
+
+/// 读取一份旧文件的块哈希索引：sha256 -> 块序号列表。
+fn index_blocks(path: &Path, block_size: u64) -> HashMap<String, Vec<u64>> {
+    use std::io::Read;
+    let Ok(mut file) = fs::File::open(path) else {
+        return HashMap::new();
+    };
+    let mut index: HashMap<String, Vec<u64>> = HashMap::new();
+    let mut buf = vec![0u8; block_size as usize];
+    let mut i = 0u64;
+    loop {
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            match file.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(_) => return index,
+            }
+        }
+        if filled == 0 {
+            break;
+        }
+        let digest = Sha256::digest(&buf[..filled]);
+        index.entry(hex::encode(digest)).or_default().push(i);
+        i += 1;
+        if filled < buf.len() {
+            break;
+        }
+    }
+    index
+}
+
+fn take_old_block(index: &mut HashMap<String, Vec<u64>>, hash: &str) -> Option<u64> {
+    let list = index.get_mut(hash)?;
+    let block = list.pop();
+    if list.is_empty() {
+        index.remove(hash);
+    }
+    block
+}
+
+async fn copy_local_block(
+    source: &mut tokio::fs::File,
+    target: &mut tokio::fs::File,
+    block_size: u64,
+    from_block: u64,
+    to_block: u64,
+    length: u64,
+) -> Result<(), String> {
+    use tokio::io::AsyncSeekExt as _;
+    let mut buf = vec![0u8; block_size as usize];
+    source
+        .seek(std::io::SeekFrom::Start(from_block * block_size))
+        .await
+        .map_err(|e| e.to_string())?;
+    source
+        .read_exact(&mut buf[..length as usize])
+        .await
+        .map_err(|e| e.to_string())?;
+    target
+        .seek(std::io::SeekFrom::Start(to_block * block_size))
+        .await
+        .map_err(|e| e.to_string())?;
+    target
+        .write_all(&buf[..length as usize])
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 尝试块级差量更新。返回 Ok(true) 表示已用旧包拼出新包并写好 dest；
+/// 任何一步不满足（没有 blockmap、没有旧包、Range 不支持、哈希不符）都返回
+/// Ok(false)，由调用方回退整包下载，不影响更新可用性。
+async fn try_differential_download(
+    app: &AppHandle,
+    client: &reqwest::Client,
+    asset_url: &str,
+    dest: &Path,
+    expected_size: u64,
+) -> Result<bool, String> {
+    let resp = match client.get(blockmap_url(asset_url)).send().await {
+        Ok(resp) if resp.status().is_success() => resp,
+        _ => return Ok(false),
+    };
+    let map = match resp.json::<BlockMap>().await {
+        Ok(map) => map,
+        Err(_) => return Ok(false),
+    };
+    if map.format != BLOCKMAP_FORMAT
+        || map.version != BLOCKMAP_VERSION
+        || map.sha256.len() != 64
+        || map.block_size == 0
+        || map.blocks.is_empty()
+    {
+        return Ok(false);
+    }
+    if expected_size > 0 && map.size != expected_size {
+        return Ok(false);
+    }
+    let block_size = map.block_size;
+    let expected_blocks = map.size.div_ceil(block_size) as usize;
+    if map.blocks.len() != expected_blocks {
+        return Ok(false);
+    }
+
+    // 选命中块最多的旧包，避免拿一个完全不同的安装包白算一轮。
+    let mut best: Option<(PathBuf, HashMap<String, Vec<u64>>, usize)> = None;
+    for path in old_update_candidates(dest) {
+        let index = tokio::task::spawn_blocking({
+            let path = path.clone();
+            move || index_blocks(&path, block_size)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        let mut score = 0usize;
+        let mut seen: HashMap<&str, usize> = HashMap::new();
+        for hash in &map.blocks {
+            let available = index.get(hash).map(|v| v.len()).unwrap_or(0);
+            let used = seen.entry(hash.as_str()).or_insert(0);
+            if *used < available {
+                *used += 1;
+                score += 1;
+            }
+        }
+        if best.as_ref().map(|(_, _, s)| score > *s).unwrap_or(true) {
+            best = Some((path, index, score));
+        }
+    }
+    let Some((old_path, mut old_index, reusable)) = best else {
+        return Ok(false);
+    };
+    // 命中太少时差量收益有限，直接整包更稳。
+    if reusable * 10 < map.blocks.len() {
+        return Ok(false);
+    }
+
+    let mut plan: Vec<Option<u64>> = Vec::with_capacity(map.blocks.len());
+    for hash in &map.blocks {
+        plan.push(take_old_block(&mut old_index, hash));
+    }
+    let local_blocks = plan.iter().filter(|v| v.is_some()).count();
+    let _ = app.emit(
+        "update-progress",
+        UpdateProgress {
+            stage: "download".into(),
+            message: format!(
+                "差量更新：复用 {local_blocks}/{} 块，仅下载变化部分…",
+                map.blocks.len()
+            ),
+            bytes: 0,
+            total: map.size,
+        },
+    );
+
+    let part = dest.with_extension(format!(
+        "{}diffpart",
+        dest.extension().and_then(|e| e.to_str()).map(|e| format!("{e}.")).unwrap_or_default()
+    ));
+    let _ = fs::remove_file(&part);
+    let result: Result<(), String> = async {
+        let mut target = tokio::fs::File::create(&part).await.map_err(|e| e.to_string())?;
+        target.set_len(map.size).await.map_err(|e| e.to_string())?;
+        let mut old = tokio::fs::File::open(&old_path).await.map_err(|e| e.to_string())?;
+        for (i, source_block) in plan.iter().enumerate() {
+            let Some(source_block) = source_block else { continue };
+            let offset = i as u64 * block_size;
+            let length = (map.size - offset).min(block_size);
+            copy_local_block(&mut old, &mut target, block_size, *source_block, i as u64, length).await?;
+        }
+        drop(old);
+
+        // 连续缺失块合并成一个 Range 请求，避免几十个零碎请求。
+        let mut i = 0usize;
+        let mut downloaded = 0u64;
+        while i < plan.len() {
+            if plan[i].is_some() {
+                i += 1;
+                continue;
+            }
+            let start_block = i;
+            while i < plan.len() && plan[i].is_none() {
+                i += 1;
+            }
+            let end_block = i; // exclusive
+            let start = start_block as u64 * block_size;
+            let end = (end_block as u64 * block_size).min(map.size) - 1;
+            let resp = client
+                .get(asset_url)
+                .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+                return Err("下载源不支持 Range".into());
+            }
+            target.seek(std::io::SeekFrom::Start(start)).await.map_err(|e| e.to_string())?;
+            let mut stream = resp.bytes_stream();
+            let mut written = 0u64;
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|e| e.to_string())?;
+                target.write_all(&chunk).await.map_err(|e| e.to_string())?;
+                written += chunk.len() as u64;
+                downloaded += chunk.len() as u64;
+                let _ = app.emit(
+                    "update-progress",
+                    UpdateProgress {
+                        stage: "download".into(),
+                        message: format!("差量更新：已下载变化部分 {:.1} MB", downloaded as f64 / 1048576.0),
+                        bytes: (map.size - (end - start + 1)) + downloaded,
+                        total: map.size,
+                    },
+                );
+            }
+            if written != end - start + 1 {
+                return Err("Range 下载长度不符".into());
+            }
+        }
+        target.flush().await.map_err(|e| e.to_string())?;
+        target.sync_all().await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = result {
+        let _ = fs::remove_file(&part);
+        let _ = app.emit(
+            "update-progress",
+            UpdateProgress {
+                stage: "download".into(),
+                message: format!("差量更新不可用（{err}），回退整包下载…"),
+                bytes: 0,
+                total: map.size,
+            },
+        );
+        return Ok(false);
+    }
+
+    let verified = tokio::task::spawn_blocking({
+        let part = part.clone();
+        let expected = map.sha256.clone();
+        move || sha256_file(&part).map(|actual| actual == expected)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if !matches!(verified, Ok(true)) {
+        let _ = fs::remove_file(&part);
+        return Ok(false);
+    }
+    let _ = fs::remove_file(dest);
+    fs::rename(&part, dest).map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 fn client() -> Result<reqwest::Client, String> {
@@ -467,6 +788,26 @@ pub async fn download_launcher_update(
     );
 
     let c = client()?;
+    // 先用 blockmap 尝试块级差量：首次更新或下载源不支持 Range 时自动回退整包。
+    let differential = try_differential_download(&app, &c, &asset_url, &dest, asset_size)
+        .await
+        .unwrap_or(false);
+    if differential {
+        let size = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+        if size > 0 && (asset_size == 0 || size == asset_size) {
+            let _ = app.emit(
+                "update-progress",
+                UpdateProgress {
+                    stage: "downloaded".into(),
+                    message: "差量更新完成，准备安装…".into(),
+                    bytes: size,
+                    total: if asset_size > 0 { asset_size } else { size },
+                },
+            );
+            return Ok(dest.to_string_lossy().to_string());
+        }
+        let _ = fs::remove_file(&dest);
+    }
     let dest_for_poll = dest.clone();
     let app_for_poll = app.clone();
     let poll = tokio::spawn(async move {
@@ -683,6 +1024,44 @@ pub fn install_launcher_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blockmap_parses_and_indexes_old_blocks() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcw-blockmap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("old.bin");
+        let mut bytes = vec![0u8; DEFAULT_BLOCK_SIZE as usize + 128];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        fs::write(&old, &bytes).unwrap();
+        let index = index_blocks(&old, DEFAULT_BLOCK_SIZE);
+        assert_eq!(index.len(), 2);
+        let first = Sha256::digest(&bytes[..DEFAULT_BLOCK_SIZE as usize]);
+        let first = hex::encode(first);
+        assert_eq!(take_old_block(&mut index.clone(), &first), Some(0));
+
+        let map: BlockMap = serde_json::from_str(&format!(
+            r#"{{"format":"mcw-blockmap","version":1,"size":{},"blockSize":{},"sha256":"{}","blocks":["{}","{}"]}}"#,
+            bytes.len(),
+            DEFAULT_BLOCK_SIZE,
+            "0".repeat(64),
+            first,
+            "1".repeat(64),
+        ))
+        .unwrap();
+        assert_eq!(map.block_size, DEFAULT_BLOCK_SIZE);
+        assert_eq!(map.blocks.len(), 2);
+        assert_eq!(map.size, bytes.len() as u64);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn compares_semver_numerically() {

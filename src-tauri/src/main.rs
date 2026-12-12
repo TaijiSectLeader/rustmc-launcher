@@ -102,6 +102,7 @@ pub fn run() {
             modcheck::preflight_instance,
             // Java
             java::detect_java,
+            java::refresh_java,
             java::download_jre,
             // 加载器
             loaders::list_loader,

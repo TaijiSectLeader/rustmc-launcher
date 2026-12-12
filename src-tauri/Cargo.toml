@@ -1,6 +1,6 @@
 [package]
 name = "mc-weather-launcher"
-version = "0.9.9"
+version = "0.10.0"
 description = "MC 天气启动器 —— Tauri 2 桌面端（Rust 后端 + 原生 Web 前端，全新重写）"
 edition = "2024"
 
@@ -35,3 +35,10 @@ aes-gcm = "0.10"
 [features]
 # 正式发布启用；开发期关闭以保留控制台输出。
 custom-protocol = ["tauri/custom-protocol"]
+
+[profile.release]
+# 发布包：跨 crate 优化 + 去符号 + 单 codegen 单元，换取更小的二进制和安装包。
+lto = true
+strip = true
+codegen-units = 1
+opt-level = 3

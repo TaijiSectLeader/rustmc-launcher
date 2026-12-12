@@ -6,9 +6,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Cursor, Read, Seek};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,7 +30,7 @@ pub struct PreflightReport {
     pub issues: Vec<ModIssue>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct ModMeta {
     file: String,
     name: String,
@@ -44,6 +45,71 @@ struct ModMeta {
     breaks: Vec<String>,
     /// fabric / quilt / forge。
     style: String,
+}
+
+const MOD_CACHE_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedModMeta {
+    size: u64,
+    modified: u64,
+    meta: ModMeta,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ModCacheFile {
+    version: u32,
+    entries: HashMap<String, CachedModMeta>,
+}
+
+impl Default for ModCacheFile {
+    fn default() -> Self {
+        Self {
+            version: MOD_CACHE_VERSION,
+            entries: HashMap::new(),
+        }
+    }
+}
+
+fn mod_cache_path(mods_dir: &Path) -> PathBuf {
+    // 缓存放实例根目录，避免在用户的 mods 文件夹里多出一个 JSON。
+    mods_dir
+        .parent()
+        .unwrap_or(mods_dir)
+        .join(".mcw-modmeta-cache.json")
+}
+
+fn mod_stamp(path: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
+        .unwrap_or(0);
+    Some((meta.len(), modified))
+}
+
+fn load_mod_cache(mods_dir: &Path) -> ModCacheFile {
+    let Ok(text) = std::fs::read_to_string(mod_cache_path(mods_dir)) else {
+        return ModCacheFile::default();
+    };
+    let Ok(file) = serde_json::from_str::<ModCacheFile>(&text) else {
+        return ModCacheFile::default();
+    };
+    if file.version != MOD_CACHE_VERSION {
+        return ModCacheFile::default();
+    }
+    file
+}
+
+fn save_mod_cache(mods_dir: &Path, cache: &ModCacheFile) {
+    if let Ok(text) = serde_json::to_string(cache) {
+        let _ = std::fs::write(mod_cache_path(mods_dir), text);
+    }
 }
 
 /// 这些不是 mods 目录里的模组，缺失是正常的。
@@ -349,7 +415,10 @@ fn scan_mods_dir(mods_dir: &Path) -> Vec<ModMeta> {
     let Ok(entries) = std::fs::read_dir(mods_dir) else {
         return Vec::new();
     };
+    let old = load_mod_cache(mods_dir);
+    let mut next = ModCacheFile::default();
     let mut mods = Vec::new();
+    let mut dirty = false;
     for entry in entries.flatten() {
         let path = entry.path();
         if !path.is_file() {
@@ -358,13 +427,42 @@ fn scan_mods_dir(mods_dir: &Path) -> Vec<ModMeta> {
         let name = path
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .to_string();
         if !name.ends_with(".jar") {
             continue;
         }
-        if let Some(meta) = read_mod_meta(&path) {
-            mods.push(meta);
-        }
+        let Some((size, modified)) = mod_stamp(&path) else {
+            continue;
+        };
+        let cached = old
+            .entries
+            .get(&name)
+            .filter(|c| c.size == size && c.modified == modified)
+            .map(|c| c.meta.clone());
+        let meta = match cached {
+            Some(meta) => meta,
+            None => {
+                dirty = true;
+                match read_mod_meta(&path) {
+                    Some(meta) => meta,
+                    None => continue,
+                }
+            }
+        };
+        next.entries.insert(
+            name,
+            CachedModMeta {
+                size,
+                modified,
+                meta: meta.clone(),
+            },
+        );
+        mods.push(meta);
+    }
+    // 缓存条目数量变化、或本次有重新解析，都写回；否则跳过磁盘写入。
+    if dirty || next.entries.len() != old.entries.len() {
+        save_mod_cache(mods_dir, &next);
     }
     mods.sort_by(|a, b| a.file.cmp(&b.file));
     mods
@@ -640,8 +738,7 @@ type="required"
     }
 
     #[test]
-    fn nested_jar_ids_are_collected() {
-        let nested = {
+    fn nested_jar_ids_are_collected() {        let nested = {
             let mut buf = Cursor::new(Vec::new());
             {
                 let mut zip = zip::ZipWriter::new(&mut buf);
@@ -681,5 +778,38 @@ displayName="Flywheel"
         let mut archive = zip::ZipArchive::new(Cursor::new(outer)).unwrap();
         let ids = collect_nested_ids(&mut archive, 2);
         assert!(ids.contains(&"flywheel".to_string()));
+    }
+
+    #[test]
+    fn mod_metadata_cache_reuses_unchanged_jars() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcw-modcache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let jar = dir.join("demo.jar");
+        {
+            let file = std::fs::File::create(&jar).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file(
+                "fabric.mod.json",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.write_all(br#"{"id":"demo","name":"Demo","depends":{"minecraft":"*"}}"#)
+                .unwrap();
+            zip.finish().unwrap();
+        }
+        let first = scan_mods_dir(&dir);
+        assert_eq!(first.len(), 1);
+        assert!(mod_cache_path(&dir).exists());
+        let second = scan_mods_dir(&dir);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].own_ids, vec!["demo".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

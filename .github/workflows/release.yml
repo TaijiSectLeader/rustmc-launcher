@@ -192,6 +192,10 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "$APP"
           codesign -dv --verbose=4 "$APP" 2>&1 | grep -E 'Authority|TeamIdentifier'
 
+      - name: 生成差量更新 blockmap
+        shell: bash
+        run: node scripts/make-blockmap.mjs artifacts
+
       - name: 上传构建产物
         uses: actions/upload-artifact@v4
         with:

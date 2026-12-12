@@ -1355,3 +1355,32 @@ body::before {
 @media (max-width: 900px) {
   .server-player-grid { grid-template-columns: 1fr; }
 }
+
+/* 大列表虚拟滚动：容器只挂载可视窗口，spacer 撑出真实滚动高度。 */
+.instance-list.virtual-list,
+.entry-list.virtual-list {
+  display: block;
+  position: relative;
+  gap: 0;
+}
+.virtual-list .virtual-spacer {
+  width: 1px;
+  pointer-events: none;
+}
+.virtual-list .virtual-window {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  will-change: transform;
+}
+.virtual-list .virtual-row {
+  margin-bottom: 8px;
+  overflow: hidden;
+}
+.virtual-list .virtual-row > .instance-item,
+.virtual-list .virtual-row > .content-row,
+.virtual-list .virtual-row > .entry {
+  height: 100%;
+  box-sizing: border-box;
+}
