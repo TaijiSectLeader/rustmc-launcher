@@ -2,12 +2,14 @@
 
 适用于 **MC Weather Launcher 0.9.x**（Tauri 2 / 未签名未公证的 dmg）。脚本会自动处理 Gatekeeper 隔离，并支持按芯片架构下载安装。
 
-## 一、首次使用（终端里跑一次）
+## 一、首次使用
 
-下载后文件在 `~/Downloads`，先赋予执行权限并去掉隔离标记：
+> 用 `git clone` 拉取仓库时，脚本已带可执行位，下面的 `chmod` 可跳过；只有从浏览器单独下载 raw 文件时才需要执行权限。
+
+下载后文件在 `~/Downloads`，先去掉隔离标记（浏览器下载的文件再补一条执行权限）：
 
 ```bash
-chmod +x ~/Downloads/start-mc-weather-launcher.command
+chmod +x ~/Downloads/start-mc-weather-launcher.command   # 仅浏览器单独下载时需要
 xattr -d com.apple.quarantine ~/Downloads/start-mc-weather-launcher.command
 ```
 
