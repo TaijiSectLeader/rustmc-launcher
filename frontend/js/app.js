@@ -65,6 +65,8 @@ const state = {
   serverPoll: null,
   serverProgressText: '',
   serverWasReady: false,
+  serverRoomInfo: null,
+  serverGuestRoom: null,
   // 联机
   lan: {
     runtime: null,
@@ -622,6 +624,7 @@ async function runTaskJob(job, taskId) {
         source: job.source,
         instanceId: job.instanceId,
         taskId,
+        withDependencies: job.withDependencies !== false,
       });
       const name = String(path).split(/[\\/]/).pop();
       updateTask(taskId, 100, `已安装到实例：${name}`, 'done');
@@ -636,6 +639,7 @@ async function runTaskJob(job, taskId) {
         source: job.source,
         serverId: job.serverId,
         taskId,
+        withDependencies: job.withDependencies !== false,
       });
       const name = String(path).split(/[\\/]/).pop();
       updateTask(taskId, 100, `已安装到服务器 mods：${name}`, 'done');
@@ -889,6 +893,13 @@ function instanceSortTime(v) {
   const played = Number(state.lastPlayed[v.id] || 0);
   const installed = Date.parse(v.installed_at || '') || 0;
   return Math.max(played, installed);
+}
+
+// 只认真实的 MC 版本号；外部实例的 mc_version 有时会被写成实例 ID，
+// 例如 1.20.1-Forge，这种值不能带进搜索或版本筛选。
+function isValidMcVersion(value) {
+  const v = String(value || '').trim();
+  return /^\d+\.\d+(\.\d+)?(-(pre|rc)\d+)?$/i.test(v) || /^\d{2}w\d{2}[a-z]$/i.test(v);
 }
 
 function compareMcVersion(a, b) {
@@ -3510,8 +3521,9 @@ function renderDownload(view) {
       <section class="dl-main card">
         <div class="search-row">
           <input type="text" id="dl-search" placeholder="搜索…" />
-          <input type="text" id="dl-version-filter" list="dl-version-options" placeholder="游戏版本（留空=全部）" />
-          <datalist id="dl-version-options"></datalist>
+          <select id="dl-version-filter" title="游戏版本筛选（默认跟随当前实例）">
+            <option value="">全部版本</option>
+          </select>
           <select id="dl-source">
             <option value="modrinth" ${state.dlSource === 'modrinth' ? 'selected' : ''}>Modrinth</option>
             <option value="curseforge" ${state.dlSource === 'curseforge' ? 'selected' : ''}>CurseForge</option>
@@ -3589,30 +3601,57 @@ function renderDownload(view) {
   // 内容分类提供游戏版本筛选，行为对齐 HMCL 搜索栏里的“游戏版本”字段；
   // 默认带出当前实例的 MC 版本，用户清空后显示全部。
   const versionFilter = $('#dl-version-filter');
-  const versionOptions = $('#dl-version-options');
-  if (versionOptions) {
-    const seen = new Set();
-    versionOptions.innerHTML = state.localVersions
-      .map((v) => String(v.mc_version || '').trim())
-      .filter((v) => v && !seen.has(v) && seen.add(v))
-      .map((v) => `<option value="${esc(v)}"></option>`)
-      .join('');
-  }
   if (versionFilter) {
     const current = state.localVersions.find((v) => v.id === state.selectedInstance);
-    // 切换实例时把筛选重置为该实例的 MC 版本；同一实例内则保留用户手动输入。
+    // 外部实例的 mc_version 可能被写成实例 ID（例如 1.20.1-Forge），
+    // 这种值一旦带进搜索就会什么都搜不到。
+    const validMc = isValidMcVersion;
     if (state.dlVersionInstance !== (state.selectedInstance || '')) {
       state.dlVersionInstance = state.selectedInstance || '';
       state.dlVersionTouched = false;
-      state.dlMcVersion = (current && current.mc_version) || '';
+      state.dlMcVersion = current && validMc(current.mc_version) ? String(current.mc_version).trim() : '';
       state.dlLoader = (current && current.loader && current.loader !== 'Vanilla') ? current.loader : '';
       state.dlLoaderInstance = state.selectedInstance || '';
     }
-    versionFilter.value = state.dlMcVersion;
+    if (!validMc(state.dlMcVersion)) state.dlMcVersion = '';
+    // 先用本机版本占位，随后异步补全 Mojang 的正式版清单。用下拉框而不是
+    // 文本输入，避免用户把实例名或随手输入的字符串当成游戏版本。
+    const localOptions = [];
+    const seenLocal = new Set();
+    for (const v of state.localVersions || []) {
+      const mc = String(v.mc_version || '').trim();
+      if (validMc(mc) && !seenLocal.has(mc)) { seenLocal.add(mc); localOptions.push(mc); }
+    }
+    const fillVersionSelect = (all) => {
+      if (!document.body.contains(versionFilter)) return;
+      const selected = state.dlMcVersion;
+      const values = [];
+      const seen = new Set();
+      const add = (v) => {
+        const mc = String(v || '').trim();
+        if (!validMc(mc) || seen.has(mc)) return;
+        seen.add(mc); values.push(mc);
+      };
+      add(selected);
+      localOptions.forEach(add);
+      (all || []).forEach(add);
+      versionFilter.innerHTML = '<option value="">全部版本</option>' +
+        values.map((v) => `<option value="${esc(v)}">${esc(v)}</option>`).join('');
+      versionFilter.value = values.includes(selected) ? selected : '';
+      if (versionFilter.value !== state.dlMcVersion) state.dlMcVersion = versionFilter.value;
+    };
+    fillVersionSelect([]);
+    call('get_manifest').then((list) => {
+      const releases = (list || [])
+        .filter((v) => v && v.version_type === 'release')
+        .map((v) => v.id);
+      fillVersionSelect(releases);
+    }).catch(() => {});
     if (loaderSel) loaderSel.value = state.dlLoader || '';
-    versionFilter.oninput = () => {
+    versionFilter.onchange = () => {
       state.dlVersionTouched = true;
-      state.dlMcVersion = versionFilter.value.trim();
+      state.dlMcVersion = versionFilter.value;
+      loadDownloadEntries();
     };
     versionFilter.style.display = state.dlCategory === 'game' ? 'none' : '';
   }
@@ -3914,7 +3953,7 @@ async function batchInstallSelected() {
           projectId: entry.project_id,
           source,
           kind,
-          mcVersion: isModpack || !inst ? '' : (inst.mc_version || ''),
+          mcVersion: isModpack || !inst || !isValidMcVersion(inst.mc_version) ? '' : (inst.mc_version || ''),
           loader: isModpack || !inst ? '' : (inst.loader || ''),
         });
         if (!versions.length) throw new Error('没有可下载的版本');
@@ -4055,8 +4094,10 @@ async function openContentVersions(entry, trigger) {
       projectId: entry.project_id,
       source,
       kind,
-      mcVersion: isModpack || !inst ? '' : (inst.mc_version || ''),
-      loader: isModpack || !inst ? '' : (inst.loader || ''),
+      mcVersion: isModpack || !inst || !isValidMcVersion(inst.mc_version) ? '' : (inst.mc_version || ''),
+      // Vanilla 实例没有模组加载器，不能把 "Vanilla" 当成加载器去筛模组版本，
+      // 否则所有版本都会被判成不兼容、兼容版本也不会排到前面。
+      loader: isModpack || !inst || inst.loader === 'Vanilla' ? '' : (inst.loader || ''),
     });
   } catch (err) {
     trigger.disabled = false;
@@ -4083,9 +4124,46 @@ async function openContentVersions(entry, trigger) {
       serverTargets = [];
     }
   }
-  const compatible = versions.filter((v) => v.compatible).length;
+  // 模组统一用“安装目标”下拉框选择实例 / 服务器 / 仅本地，避免一排按钮里
+  // 点错服务端。模组版本可能同时声明多个 MC 版本和多个加载器，必须按列表
+  // 逐项判断，不能拿整串 "1.20.1, 1.20.2" 去和服务端的 "1.20.1" 比较。
+  const splitList = (value) => String(value || '')
+    .split(/[,，\s]+/)
+    .map((x) => x.trim())
+    .filter(Boolean);
+  const serverCompat = (v, s) => {
+    const mcList = splitList(v.mc_version);
+    const loaderList = splitList(v.loader);
+    const mcOk = !mcList.length || !s.mc_version || mcList.includes(String(s.mc_version).trim());
+    const loaderOk = !loaderList.length || !s.loader
+      || loaderList.some((l) => l.toLowerCase() === String(s.loader).toLowerCase());
+    return { ok: mcOk && loaderOk, mcOk, loaderOk };
+  };
+  const defaultTarget = inst ? 'instance' : (serverTargets.length ? `server:${serverTargets[0].id}` : 'local');
+  const targetOptions = [];
+  if (inst) {
+    targetOptions.push(`<option value="instance">实例：${esc(inst.name)}（MC ${esc(inst.mc_version)} · ${esc(inst.loader)}）</option>`);
+  }
+  for (const s of serverTargets) {
+    targetOptions.push(`<option value="server:${esc(s.id)}">服务器：${esc(s.name)}（MC ${esc(s.mc_version)} · ${esc(s.loader)}）</option>`);
+  }
+  targetOptions.push('<option value="local">仅下载到本地</option>');
+  const showTargetSelect = kind === 'mod' && (!!inst || serverTargets.length > 0);
+
+  // 版本列表先按“当前实例兼容 / 任一服务器兼容”排序，再截断。否则像 AppleSkin
+  // 这类版本很多的模组，1.20.1 的兼容版本会排到 60 条之后，界面提示“有 1 个匹配”
+  // 却根本看不到那一行。
+  const targetRank = (v) => {
+    let rank = 0;
+    if (inst && v.compatible) rank += 2;
+    if (serverTargets.some((s) => serverCompat(v, s).ok)) rank += 1;
+    return rank;
+  };
+  const orderedVersions = versions.slice().sort((a, b) => targetRank(b) - targetRank(a));
+  const compatible = orderedVersions.filter((v) => v.compatible).length;
   // 整合包版本不截断，避免热门整合包较早的 MC 版本（如 1.20.1）被隐藏。
-  const visibleVersions = isModpack ? versions.slice(0, 200) : versions.slice(0, 60);
+  const visibleVersions = isModpack ? orderedVersions.slice(0, 200) : orderedVersions.slice(0, 60);
+
   const versionRows = visibleVersions.map((v) => {
     const date = (v.date || '').slice(0, 10);
     const details = [v.mc_version, v.loader].filter(Boolean).map(esc).join(' · ');
@@ -4094,19 +4172,16 @@ async function openContentVersions(entry, trigger) {
       : !inst
         ? '<span class="badge-ext">可下载到本地</span>'
         : (v.compatible ? '<span class="badge-ext">匹配当前实例</span>' : '<span class="dim">可能不兼容</span>');
-    const installBtn = inst || isModpack
-      ? `<button class="btn ${isModpack || v.compatible ? '' : 'secondary'} btn-sm" data-dl-version="${esc(v.version_id)}">${isModpack ? '安装整合包' : '安装到实例'}</button>`
-      : '';
-    // 服务端按钮始终显示，版本不匹配时置灰并写明原因；
-    // 否则玩家会以为“下载到服务器”这个功能不存在。
-    const rowServers = isModpack ? [] : serverTargets.map((s) => {
-      const sameMc = !v.mc_version || !s.mc_version || String(s.mc_version) === String(v.mc_version);
-      const sameLoader = !v.loader || String(s.loader || '').toLowerCase() === String(v.loader || '').toLowerCase();
-      return { server: s, ok: sameMc && sameLoader, need: [s.mc_version, s.loader].filter(Boolean).join(' · ') };
-    });
-    const serverBtns = rowServers.map(({ server: s, ok, need }) => `<button class="btn secondary btn-sm" data-dl-server="${esc(s.id)}" data-dl-server-version="${esc(v.version_id)}" ${ok ? '' : 'disabled'} title="${ok ? `安装到 ${esc(s.name)} 的 mods 目录` : `该服务端需要 ${esc(need)}，与这个模组版本不匹配`}">装到服务器：${esc(s.name)}${ok ? '' : `（需 ${esc(need)}）`}</button>`).join('');
+    let installBtn = '';
+    if (isModpack) {
+      installBtn = `<button class="btn btn-sm" data-dl-version="${esc(v.version_id)}">安装整合包</button>`;
+    } else if (inst) {
+      installBtn = `<button class="btn ${v.compatible ? '' : 'secondary'} btn-sm" data-dl-version="${esc(v.version_id)}">安装到实例</button>`;
+    } else if (serverTargets.length) {
+      installBtn = `<button class="btn secondary btn-sm" data-dl-version="${esc(v.version_id)}">安装</button>`;
+    }
     return `
-      <div class="mgr-row" style="align-items:flex-start;">
+      <div class="mgr-row" style="align-items:flex-start;" data-content-row="${esc(v.version_id)}">
         <div class="mgr-info" style="min-width:0;">
           <div class="instance-name" style="font-size:13px;">${esc(v.name || v.file_name)} ${releaseBadge(v.release_type)}</div>
           <div class="muted">${details || '版本信息未标注'}${date ? ` · ${esc(date)}` : ''}</div>
@@ -4117,21 +4192,31 @@ async function openContentVersions(entry, trigger) {
           ${badge}
           <button class="btn secondary btn-sm" data-dl-local="${esc(v.version_id)}">下载到本地</button>
           ${installBtn}
-          ${serverBtns}
         </div>
       </div>`;
   }).join('');
 
   const targetText = isModpack
     ? '目标：安装时自动创建新实例；也可以只把整合包文件下载到本地'
-    : inst
-      ? `目标实例：<b>${esc(inst.name)}</b>（MC ${esc(inst.mc_version)} · ${esc(inst.loader)}${inst.loader_version ? ' ' + esc(inst.loader_version) : ''}）；也可以只下载到本地`
-      : '未选择实例：将下载到本地目录，不会安装到任何实例';
+    : kind === 'mod' && showTargetSelect
+      ? '先在下方选择安装目标：当前实例、某个服务器，或仅下载到本地'
+      : inst
+        ? `目标实例：<b>${esc(inst.name)}</b>（MC ${esc(inst.mc_version)} · ${esc(inst.loader)}${inst.loader_version ? ' ' + esc(inst.loader_version) : ''}）；也可以只下载到本地`
+        : '未选择实例：将下载到本地目录，不会安装到任何实例';
   const serverNote = kind !== 'mod' || isModpack
     ? ''
     : serverTargets.length
-      ? '<div class="dim" style="margin-bottom:8px;">每个服务端按钮会按 MC 版本和加载器自动判断；不匹配的按钮置灰，不会装错。</div>'
+      ? '<div class="dim" style="margin-bottom:8px;">安装到服务器时会先核对这个模组版本与服务端的 MC 版本、加载器；不匹配的版本会被禁用，不会装错。装服务器前还会询问是否一并安装必需前置。</div>'
       : '<div class="dim" style="margin-bottom:8px;color:#f0a35e;">还没有 Fabric / Forge / NeoForge / Quilt 服务端。先到「服务器」页创建一个，模组就能直接装到它的 mods 目录。</div>';
+  const targetBar = showTargetSelect
+    ? `<div class="content-target-bar">
+        <div class="field" style="margin:0;min-width:260px;flex:1;">
+          <label>安装目标</label>
+          <select id="dl-install-target">${targetOptions.join('')}</select>
+        </div>
+        <div class="dim" id="dl-target-hint" style="flex:1 1 260px;"></div>
+      </div>`
+    : '';
   const mask = document.createElement('div');
   mask.id = 'modal-mask';
   mask.className = 'modal-mask';
@@ -4142,6 +4227,7 @@ async function openContentVersions(entry, trigger) {
         <div class="dim" style="margin-bottom:8px;">
           ${targetText} · 来源：${source === 'curseforge' ? 'CurseForge' : 'Modrinth'}
         </div>
+        ${targetBar}
         ${serverNote}
         ${isModpack
           ? '<div class="dim" style="margin-bottom:8px;">启动器会读取整合包的 MC 版本与加载器，自动下载对应原版、安装加载器、下载全部模组和覆盖配置，完成后直接生成可启动的新实例；也可以只下载整合包文件。</div>'
@@ -4201,9 +4287,71 @@ async function openContentVersions(entry, trigger) {
     };
   });
 
+  const targetSel = mask.querySelector('#dl-install-target');
+  const targetHint = mask.querySelector('#dl-target-hint');
+  const currentTarget = () => (targetSel ? targetSel.value : (inst ? 'instance' : 'local'));
+  const targetServer = () => {
+    const value = currentTarget();
+    if (!value.startsWith('server:')) return null;
+    return serverTargets.find((s) => s.id === value.slice('server:'.length)) || null;
+  };
+  const refreshTargetUi = () => {
+    if (isModpack) return;
+    const value = currentTarget();
+    const server = targetServer();
+    let okCount = 0;
+    mask.querySelectorAll('[data-content-row]').forEach((row) => {
+      const btn = row.querySelector('[data-dl-version]');
+      if (!btn) return;
+      const version = versions.find((v) => v.version_id === btn.dataset.dlVersion);
+      if (!version) return;
+      if (value === 'local') {
+        btn.style.display = 'none';
+        return;
+      }
+      btn.style.display = '';
+      let compat = { ok: true, reason: '' };
+      if (server) {
+        const c = serverCompat(version, server);
+        compat = {
+          ok: c.ok,
+          reason: c.ok ? '' : `不匹配：该版本需要 ${version.mc_version || '未知版本'} / ${version.loader || '未知加载器'}，服务器是 ${server.mc_version} / ${server.loader}`,
+        };
+      } else {
+        compat = {
+          ok: version.compatible !== false,
+          reason: version.compatible === false ? '该版本与当前实例的 MC 版本或加载器不匹配' : '',
+        };
+      }
+      if (compat.ok) okCount += 1;
+      btn.disabled = !compat.ok;
+      btn.classList.toggle('secondary', !compat.ok);
+      btn.textContent = server ? '安装到服务器' : '安装到实例';
+      btn.title = compat.ok
+        ? (server ? `安装到 ${server.name} 的 mods 目录` : '安装到当前实例')
+        : compat.reason;
+    });
+    if (targetHint) {
+      if (server) {
+        const color = okCount ? '' : 'color:#f0a35e;';
+        targetHint.innerHTML = `<span style="${color}">${esc(server.name)}：MC ${esc(server.mc_version)} · ${esc(server.loader)}；当前列表有 ${okCount} 个版本匹配。不匹配的版本不能安装。</span>`;
+      } else if (value === 'local') {
+        targetHint.textContent = '只把文件下载到本地，不安装到任何实例或服务器。';
+      } else if (inst) {
+        targetHint.textContent = `当前实例：${inst.name}（MC ${inst.mc_version} · ${inst.loader}）`;
+      }
+    }
+  };
+  if (targetSel) {
+    targetSel.value = defaultTarget;
+    targetSel.onchange = refreshTargetUi;
+    refreshTargetUi();
+  }
+
   mask.querySelectorAll('[data-dl-version]').forEach((btn) => {
     btn.onclick = async () => {
       const versionId = btn.dataset.dlVersion;
+      const version = versions.find((v) => v.version_id === versionId) || { version_id: versionId };
       btn.disabled = true;
       if (isModpack) {
         btn.textContent = '已加入队列';
@@ -4223,26 +4371,55 @@ async function openContentVersions(entry, trigger) {
         return;
       }
 
+      const server = targetServer();
+      const target = currentTarget();
+      if (target === 'local') return;
+      if (server) {
+        const compat = serverCompat(version, server);
+        if (!compat.ok) {
+          toast(`这个版本不能装到 ${server.name}：需要 ${version.mc_version || '未知版本'} / ${version.loader || '未知加载器'}，服务器是 ${server.mc_version} / ${server.loader}`, 9000);
+          btn.disabled = false;
+          return;
+        }
+      }
+      if (!server && !inst) return;
       btn.textContent = '解析前置…';
-      const version = versions.find((v) => v.version_id === versionId) || { version_id: versionId };
       const kindText = contentKindLabel(kind);
       close();
       try {
-        await openContentInstallPlan(entry, version, kind, source, inst, () => {
-          enqueueTask(
-            `下载${kindText} ${entry.title || entry.project_id}`,
-            'content',
-            `正在解析 ${kindText} 文件…`,
-            {
-              type: 'content_install',
-              projectId: entry.project_id,
-              versionId,
-              kind,
-              source,
-              instanceId: inst.id,
-            },
-          );
-        });
+        await openContentInstallPlan(entry, version, kind, source, server ? null : inst, (withDependencies) => {
+          if (server) {
+            enqueueTask(
+              `安装${kindText}到服务器 ${entry.title || entry.project_id}`,
+              'content',
+              `正在下载到 ${server.name}/mods…`,
+              {
+                type: 'content_install_server',
+                projectId: entry.project_id,
+                versionId,
+                kind,
+                source,
+                serverId: server.id,
+                withDependencies,
+              },
+            );
+          } else {
+            enqueueTask(
+              `下载${kindText} ${entry.title || entry.project_id}`,
+              'content',
+              `正在解析 ${kindText} 文件…`,
+              {
+                type: 'content_install',
+                projectId: entry.project_id,
+                versionId,
+                kind,
+                source,
+                instanceId: inst.id,
+                withDependencies,
+              },
+            );
+          }
+        }, server);
       } catch (err) {
         const msg = typeof err === 'string' ? err : (err && err.message) || '解析安装计划失败';
         toast(msg, 9000);
@@ -4250,37 +4427,6 @@ async function openContentVersions(entry, trigger) {
     };
   });
 
-  mask.querySelectorAll('[data-dl-server]').forEach((btn) => {
-    btn.onclick = async () => {
-      const server = serverTargets.find((s) => s.id === btn.dataset.dlServer);
-      if (!server) return;
-      const versionId = btn.dataset.dlServerVersion;
-      const version = versions.find((v) => v.version_id === versionId) || { version_id: versionId };
-      btn.disabled = true;
-      btn.textContent = '解析前置…';
-      close();
-      try {
-        await openContentInstallPlan(entry, version, kind, source, null, () => {
-          enqueueTask(
-            `安装${contentKindLabel(kind)}到服务器 ${entry.title || entry.project_id}`,
-            'content',
-            `正在下载到 ${server.name}/mods…`,
-            {
-              type: 'content_install_server',
-              projectId: entry.project_id,
-              versionId,
-              kind,
-              source,
-              serverId: server.id,
-            },
-          );
-        }, server);
-      } catch (err) {
-        const msg = typeof err === 'string' ? err : (err && err.message) || '解析服务器安装计划失败';
-        toast(msg, 9000);
-      }
-    };
-  });
 }
 
 async function openContentInstallPlan(entry, version, kind, source, inst, onConfirm, server = null) {
@@ -4317,6 +4463,13 @@ async function openContentInstallPlan(entry, version, kind, source, inst, onConf
   }).join('');
   const warningHtml = (plan.warnings || []).map((w) => `<div class="dim" style="color:#f0a35e;">前置提示：${esc(w)}</div>`).join('');
   const conflictHtml = (plan.conflicts || []).map((c) => `<div class="dim" style="color:#ff8d8d;">冲突：${esc(c)}</div>`).join('');
+  const missingDeps = items.filter((it) => it.role !== 'main' && !it.installed);
+  // 装服务器时把“是否一起装前置”交给用户决定；默认勾选，避免漏装导致服务端报错。
+  const depChoiceHtml = server && missingDeps.length
+    ? `<label class="plan-dep-choice"><input type="checkbox" id="plan-with-deps" checked />
+        一并安装 ${missingDeps.length} 个必需前置模组（推荐）</label>
+       <div class="dim" style="margin:-2px 0 8px 24px;">取消勾选则只安装主文件；缺少前置时服务端可能无法加载这个模组。</div>`
+    : '';
   const mask = document.createElement('div');
   mask.id = 'modal-mask';
   mask.className = 'modal-mask';
@@ -4329,6 +4482,7 @@ async function openContentInstallPlan(entry, version, kind, source, inst, onConf
         <div class="dim" style="margin-bottom:8px;">将下载 ${items.filter((it) => !it.installed).length} 个文件，合计约 ${formatBytes(plan.totalSize || 0)}；已存在的文件会跳过。</div>
         ${conflictHtml}
         ${warningHtml}
+        ${depChoiceHtml}
         <div class="mgr-list" style="margin-top:10px;">${rows}</div>
       </div>
       <div class="modal-actions">
@@ -4341,8 +4495,10 @@ async function openContentInstallPlan(entry, version, kind, source, inst, onConf
   mask.addEventListener('click', (e) => { if (e.target === mask) closeModal(); });
   mask.querySelector('#plan-confirm').onclick = () => {
     if (plan.blocked) return;
+    const depChoice = mask.querySelector('#plan-with-deps');
+    const withDependencies = depChoice ? depChoice.checked : true;
     closeModal();
-    onConfirm();
+    onConfirm(withDependencies);
   };
 }
 
@@ -5710,6 +5866,8 @@ async function refreshServerStatus() {
   try {
     const status = await invoke('get_server_status', { id });
     if (state.serverSelected !== id) return;
+    const prevReady = !!(state.serverStatus && state.serverStatus.ready);
+    const prevRunning = !!(state.serverStatus && state.serverStatus.running);
     state.serverStatus = status;
     const item = serverById(id);
     if (item) item.status = status;
@@ -5719,6 +5877,9 @@ async function refreshServerStatus() {
     }
     if (!status.running) state.serverWasReady = false;
     updateServerStatusUi();
+    if (state.serverTab === 'lan' && (status.ready !== prevReady || status.running !== prevRunning)) {
+      renderServerTab();
+    }
   } catch (_) {
     // 轮询失败不打扰用户；下一次继续。
   }
@@ -5922,6 +6083,7 @@ function serverDetailHtml(s) {
         <button class="server-tab ${state.serverTab === 'config' ? 'active' : ''}" data-srv-tab="config">服务器设置</button>
         <button class="server-tab ${state.serverTab === 'mods' ? 'active' : ''}" data-srv-tab="mods">模组</button>
         <button class="server-tab ${state.serverTab === 'plugins' ? 'active' : ''}" data-srv-tab="plugins">插件</button>
+        <button class="server-tab ${state.serverTab === 'lan' ? 'active' : ''}" data-srv-tab="lan">联机</button>
       </div>
       <div id="server-tab-body" class="server-tab-body"></div>
     </div>`;
@@ -6064,6 +6226,11 @@ async function renderServerTab() {
     };
     return;
   }
+  if (state.serverTab === 'lan') {
+    body.innerHTML = serverLanHtml(s);
+    bindServerLanTab(s);
+    return;
+  }
   if (state.serverTab === 'config') {
     if (!state.serverPropsLoaded) {
       body.innerHTML = '<div class="loading-text">正在读取 server.properties…</div><div class="loading-bar"></div>';
@@ -6109,6 +6276,161 @@ async function sendServerCommand(input) {
 
 function propValue(map, key, fallback = '') {
   return Object.prototype.hasOwnProperty.call(map, key) ? map[key] : fallback;
+}
+
+function serverLanHtml(s) {
+  const status = state.serverStatus || s.status || {};
+  const info = state.serverRoomInfo && state.serverRoomInfo.server_id === s.id ? state.serverRoomInfo : null;
+  const guest = state.serverGuestRoom;
+  const ready = !!status.ready && !!status.running;
+  const running = !!status.running;
+  const roomBlock = info
+    ? `<div class="lan-result-label">服务器邀请码（发给朋友）</div>
+       <div class="lan-code">${esc(info.room)}</div>
+       <div class="lan-actions">
+         <button class="btn" id="srv-lan-copy">复制邀请码</button>
+         <button class="btn secondary" id="srv-lan-reset">结束服务器房间</button>
+       </div>
+       <div class="dim" style="margin-top:8px;">朋友在「联机」页加入这个邀请码后，在多人游戏里直接连接 <b>${esc(info.port === 25565 ? '127.0.0.1' : `127.0.0.1:${info.port}`)}</b>。</div>`
+    : `<div class="dim">${running ? (ready ? '服务器已就绪，可以创建 P2P 联机房间。' : '服务器正在启动，等控制台出现 Done 后再创建房间。') : '服务器还没有启动；先启动服务器并等待就绪。'}</div>
+       <div class="lan-actions">
+         <button class="btn" id="srv-lan-create" ${ready ? '' : 'disabled'}>创建服务器联机房间</button>
+       </div>`;
+  const guestBlock = guest && guest.state === 'guest-ok'
+    ? `<div class="lan-status-line"><span class="lan-dot live"></span> 已加入服务器房间</div>
+       <div class="lan-result-label">在多人游戏里直接连接</div>
+       <div class="lan-code small">${esc(guest.url || '127.0.0.1')}</div>
+       <div class="lan-actions">
+         <button class="btn" id="srv-lan-copy-url">复制直连地址</button>
+         <button class="btn secondary" id="srv-lan-leave">离开房间</button>
+       </div>`
+    : `<div class="dim">输入服主发来的邀请码。加入后不需要安装对应服务端，直接在多人游戏里连接显示的地址。</div>
+       <div class="field" style="margin-top:8px;">
+         <label>服务器邀请码</label>
+         <input type="text" id="srv-lan-invite" maxlength="30" spellcheck="false" placeholder="U/XXXX-XXXX-XXXX-XXXX" autocomplete="off" />
+       </div>
+       <div class="lan-actions"><button class="btn" id="srv-lan-join">加入服务器房间</button></div>`;
+  return `
+    <div class="server-lan-panel">
+      <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+        <div>
+          <div class="panel-title" style="font-size:15px;">服务器联机</div>
+          <div class="muted" style="margin-top:4px;">把独立服务端通过 P2P 分享给朋友，不需要公网 IP 或端口映射；游戏流量点对点直连。</div>
+        </div>
+        <span class="lan-badge">独立服务端 · 非局域网世界</span>
+      </div>
+      <div class="server-lan-grid">
+        <section class="server-lan-card">
+          <h3>我是服主</h3>
+          <div class="dim">当前服务端：<b>${esc(s.name)}</b> · MC ${esc(s.mc_version)} · 端口 ${esc(s.port)}</div>
+          ${roomBlock}
+        </section>
+        <section class="server-lan-card">
+          <h3>加入服务器房间</h3>
+          ${guestBlock}
+        </section>
+      </div>
+      <div class="dim" style="margin-top:10px;">同一时间只能有一个联机房间。若联机页已经开了局域网世界房间，请先结束它再创建服务器房间。</div>
+    </div>`;
+}
+
+function bindServerLanTab(s) {
+  const body = document.getElementById('server-tab-body');
+  if (!body) return;
+  const create = body.querySelector('#srv-lan-create');
+  if (create) create.onclick = () => createServerRoom(s, create);
+  const copy = body.querySelector('#srv-lan-copy');
+  if (copy) copy.onclick = () => copyLanText((state.serverRoomInfo && state.serverRoomInfo.room) || '', '服务器邀请码已复制');
+  const reset = body.querySelector('#srv-lan-reset');
+  if (reset) reset.onclick = () => resetServerRoom(s, reset);
+  const join = body.querySelector('#srv-lan-join');
+  if (join) join.onclick = () => joinServerRoom(join);
+  const invite = body.querySelector('#srv-lan-invite');
+  if (invite) {
+    invite.addEventListener('input', () => { invite.value = invite.value.toUpperCase(); });
+    invite.addEventListener('keydown', (e) => { if (e.key === 'Enter') joinServerRoom(join); });
+  }
+  const copyUrl = body.querySelector('#srv-lan-copy-url');
+  if (copyUrl) copyUrl.onclick = () => copyLanText((state.serverGuestRoom && state.serverGuestRoom.url) || '127.0.0.1', '直连地址已复制');
+  const leave = body.querySelector('#srv-lan-leave');
+  if (leave) leave.onclick = () => resetServerRoom(s, leave);
+  // 从后台读取一次真实房间状态，避免重开页面后看不到已经存在的邀请码。
+  call('lan_server_room_info', { serverId: s.id }).then((info) => {
+    const old = state.serverRoomInfo;
+    const same = JSON.stringify(info || null) === JSON.stringify(old || null);
+    state.serverRoomInfo = info || null;
+    if (!same && state.serverTab === 'lan' && state.serverSelected === s.id) renderServerTab();
+  }).catch(() => {});
+}
+
+async function ensureLanForServer() {
+  const runtime = await call('lan_ensure_started');
+  state.lan.runtime = runtime;
+  return runtime;
+}
+
+function lanPlayerName() {
+  const acc = state.accounts.find((a) => a.selected) || state.accounts[0];
+  return state.lan.player || (acc && acc.name) || 'Player';
+}
+
+async function createServerRoom(s, btn) {
+  const status = state.serverStatus || s.status || {};
+  if (!status.ready) {
+    toast('服务器还没就绪，请等控制台出现 Done 后再创建联机房间', 6000);
+    return;
+  }
+  if (btn) { btn.disabled = true; btn.textContent = '正在准备联机内核…'; }
+  try {
+    await ensureLanForServer();
+    if (btn) btn.textContent = '正在扫描服务器端口…';
+    const snap = await call('lan_create_server_room', { serverId: s.id, player: lanPlayerName() });
+    state.serverRoomInfo = {
+      server_id: s.id,
+      room: snap.room,
+      port: snap.port || s.port,
+      created_at: Math.floor(Date.now() / 1000),
+    };
+    renderServerTab();
+    toast('服务器联机房间已创建，把邀请码发给朋友', 7000);
+  } catch (err) {
+    const msg = typeof err === 'string' ? err : (err && err.message) || '创建服务器房间失败';
+    toast(msg, 9000);
+    if (btn) { btn.disabled = false; btn.textContent = '创建服务器联机房间'; }
+  }
+}
+
+async function resetServerRoom(s, btn) {
+  if (btn) { btn.disabled = true; btn.textContent = '正在结束…'; }
+  try {
+    await call('lan_reset');
+  } catch (_) { /* 内核可能已经停止；仍然清理界面 */ }
+  state.serverRoomInfo = null;
+  state.serverGuestRoom = null;
+  renderServerTab();
+  toast('服务器联机房间已结束', 4000);
+}
+
+async function joinServerRoom(btn) {
+  const input = document.getElementById('srv-lan-invite');
+  const room = ((input && input.value) || '').trim();
+  if (!room) {
+    toast('请先输入服主发来的邀请码');
+    return;
+  }
+  if (btn) { btn.disabled = true; btn.textContent = '正在准备联机内核…'; }
+  try {
+    await ensureLanForServer();
+    if (btn) btn.textContent = '正在连接…';
+    const snap = await call('lan_join_room', { room, player: lanPlayerName() });
+    state.serverGuestRoom = snap;
+    renderServerTab();
+    toast('已加入服务器房间，按页面上的地址直接连接', 8000);
+  } catch (err) {
+    const msg = typeof err === 'string' ? err : (err && err.message) || '加入服务器房间失败';
+    toast(msg, 9000);
+    if (btn) { btn.disabled = false; btn.textContent = '加入服务器房间'; }
+  }
 }
 
 function renderServerConfig(body, s) {
@@ -6458,6 +6780,17 @@ async function openServerSettings(s) {
 }
 
 /* ---------------- 初始化 ---------------- */
+// 把未捕获的前端异常直接显示出来，避免按钮点了没反应却没有任何提示。
+window.addEventListener('error', (event) => {
+  const msg = event && (event.message || (event.error && event.error.message));
+  if (msg) toast(`界面错误：${msg}`, 9000);
+});
+window.addEventListener('unhandledrejection', (event) => {
+  const reason = event && event.reason;
+  const msg = typeof reason === 'string' ? reason : (reason && reason.message);
+  if (msg) toast(`界面错误：${msg}`, 9000);
+});
+
 async function init() {
   document.querySelectorAll('.nav-btn').forEach((b) => {
     b.addEventListener('click', () => switchView(b.dataset.view));

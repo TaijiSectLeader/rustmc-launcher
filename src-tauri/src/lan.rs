@@ -10,10 +10,13 @@
 use std::{
     fs,
     io::{Cursor, Read, Write},
-    net::TcpStream,
+    net::{TcpStream, UdpSocket},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -686,6 +689,206 @@ pub async fn lan_create_room(
     api_get(port, "/state", &[]).await
 }
 
+/// 独立服务器的联机房间记录。Terracotta 同一时间只维护一个房间，
+/// 这里记录房间属于哪个服务端，重新打开服务器页时还能看到邀请码。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerRoomInfo {
+    pub server_id: String,
+    pub room: String,
+    pub port: u16,
+    pub created_at: u64,
+}
+
+fn server_room_file() -> PathBuf {
+    paths::lan_dir().join("server-room.json")
+}
+
+fn save_server_room(info: &ServerRoomInfo) -> Result<(), String> {
+    let dir = paths::lan_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("创建联机目录失败：{e}"))?;
+    let text = serde_json::to_string_pretty(info).map_err(|e| e.to_string())?;
+    fs::write(server_room_file(), text).map_err(|e| format!("保存服务器房间失败：{e}"))
+}
+
+fn clear_server_room() {
+    let _ = fs::remove_file(server_room_file());
+}
+
+/// 给独立服务器创建联机房间。
+///
+/// Terracotta 的 `/state/scanning` 只监听 Minecraft 的局域网 UDP 广播，
+/// 独立服务端不会自己广播。这里在开房期间持续发送一条指向服务端端口的
+/// 标准 LAN 公告，让内核把该端口纳入 P2P 隧道；拿到邀请码后立即停止广播。
+#[tauri::command]
+pub async fn lan_create_server_room(
+    state: State<'_, LanState>,
+    manager: State<'_, crate::server::ServerManager>,
+    server_id: String,
+    player: Option<String>,
+) -> Result<Value, String> {
+    let (server, status) = crate::server::runtime_for_lan(&server_id, &manager)?;
+    if !status.running {
+        return Err("服务器还没有启动，请先启动服务器并等待就绪".into());
+    }
+    if !status.ready {
+        return Err("服务器正在启动，请等控制台出现 Done 后再创建联机房间".into());
+    }
+    let game_port = server.port;
+    if game_port == 0 {
+        return Err("服务器端口无效，请到服务器设置里检查端口".into());
+    }
+    let port = {
+        let inner = state.inner.lock().map_err(|e| e.to_string())?;
+        inner.port
+    }
+    .ok_or_else(|| "联机内核还没启动，请先在联机页准备内核".to_string())?;
+
+    let current = api_get(port, "/state", &[]).await?;
+    if current.get("state").and_then(Value::as_str) != Some("waiting") {
+        return Err("当前已有联机房间或正在连接，请先结束当前房间".into());
+    }
+
+    let mut query = Vec::new();
+    if let Some(player) = clean_player(player) {
+        query.push(("player", player));
+    }
+    api_get(port, "/state/scanning", &query).await?;
+
+    let motd: String = server
+        .name
+        .chars()
+        .map(|c| if c == '[' || c == ']' { ' ' } else { c })
+        .collect();
+    let payload = format!("[MOTD]{}[/MOTD][AD]{}[/AD]", motd.trim(), game_port);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = stop.clone();
+    let broadcaster = std::thread::spawn(move || {
+        let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
+            return;
+        };
+        let _ = socket.set_broadcast(true);
+        let targets = [
+            ("224.0.2.60", 4445u16),
+            ("255.255.255.255", 4445u16),
+            ("127.0.0.1", 4445u16),
+        ];
+        while !stop_thread.load(Ordering::Relaxed) {
+            for (host, p) in targets {
+                let _ = socket.send_to(payload.as_bytes(), (host, p));
+            }
+            std::thread::sleep(Duration::from_millis(400));
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let outcome = loop {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let snap = match api_get(port, "/state", &[]).await {
+            Ok(v) => v,
+            Err(e) => break Err(e),
+        };
+        match snap.get("state").and_then(Value::as_str).unwrap_or("") {
+            "host-ok" => break Ok(snap),
+            "exception" => {
+                let detail = snap
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("内核返回异常状态");
+                break Err(format!("建立服务器联机房间失败：{detail}"));
+            }
+            _ => {}
+        }
+        if Instant::now() >= deadline {
+            break Err("等待联机内核扫描服务器端口超时，请重试".into());
+        }
+    };
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = broadcaster.join();
+
+    match outcome {
+        Ok(snap) => {
+            let room = snap
+                .get("room")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if room.is_empty() {
+                let _ = api_get(port, "/state/ide", &[]).await;
+                return Err("联机内核返回了空邀请码，请重试".into());
+            }
+            let info = ServerRoomInfo {
+                server_id: server.id.clone(),
+                room,
+                port: game_port,
+                created_at: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
+            };
+            save_server_room(&info)?;
+            Ok(json!({
+                "state": snap.get("state").cloned().unwrap_or(Value::Null),
+                "room": info.room,
+                "port": game_port,
+                "url": if game_port == 25565 { "127.0.0.1".to_string() } else { format!("127.0.0.1:{game_port}") },
+                "profiles": snap.get("profiles").cloned().unwrap_or(Value::Null),
+            }))
+        }
+        Err(e) => {
+            let _ = api_get(port, "/state/ide", &[]).await;
+            Err(e)
+        }
+    }
+}
+
+/// 读取某个服务端当前的联机房间；内核已经回到大厅时自动清理记录。
+#[tauri::command]
+pub async fn lan_server_room_info(
+    state: State<'_, LanState>,
+    server_id: String,
+) -> Result<Option<ServerRoomInfo>, String> {
+    let text = match fs::read_to_string(server_room_file()) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    let info: ServerRoomInfo = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(_) => {
+            clear_server_room();
+            return Ok(None);
+        }
+    };
+    if info.server_id != server_id {
+        return Ok(None);
+    }
+    let port = {
+        let mut inner = state.inner.lock().map_err(|e| e.to_string())?;
+        // 启动器重启后内存里还没有端口，但内核可能仍在运行；从 port.json 找回。
+        if inner.port.is_none()
+            && let Some(port) = port_file_port()
+        {
+            inner.port = Some(port);
+            inner.owned = true;
+        }
+        inner.port
+    };
+    let Some(port) = port else {
+        return Ok(None);
+    };
+    let snap = match api_get(port, "/state", &[]).await {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    let same = snap.get("state").and_then(Value::as_str) == Some("host-ok")
+        && snap.get("room").and_then(Value::as_str) == Some(info.room.as_str());
+    if !same {
+        clear_server_room();
+        return Ok(None);
+    }
+    Ok(Some(info))
+}
+
 /// 房客输入邀请码加入房间。
 #[tauri::command]
 pub async fn lan_join_room(
@@ -725,6 +928,7 @@ pub async fn lan_reset(state: State<'_, LanState>) -> Result<(), String> {
         return Err("当前联机内核不是本启动器拉起的，不能结束外部房间".into());
     }
     api_get(port, "/state/ide", &[]).await?;
+    clear_server_room();
     Ok(())
 }
 
@@ -751,6 +955,7 @@ pub async fn lan_stop(state: State<'_, LanState>) -> Result<(), String> {
         let _ = child.wait();
     }
     let _ = fs::remove_file(paths::lan_dir().join("port.json"));
+    clear_server_room();
     Ok(())
 }
 

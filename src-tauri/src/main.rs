@@ -150,6 +150,8 @@ pub fn run() {
             lan::lan_runtime,
             lan::lan_state,
             lan::lan_create_room,
+            lan::lan_create_server_room,
+            lan::lan_server_room_info,
             lan::lan_join_room,
             lan::lan_reset,
             lan::lan_stop,

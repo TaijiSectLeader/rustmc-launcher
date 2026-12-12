@@ -661,6 +661,9 @@ pub(crate) struct ResolvedFile {
     pub(crate) file_name: String,
     pub(crate) sha1: String,
     pub(crate) size: u64,
+    /// 文件声明的 MC 版本和加载器，用于安装到服务器前做二次校验。
+    pub(crate) game_versions: Vec<String>,
+    pub(crate) loaders: Vec<String>,
 }
 
 /// 从 Modrinth 的版本列表生成前端可展示的版本项。
@@ -1466,11 +1469,22 @@ pub(crate) async fn resolve_content_file(
             .find(|h| h.algo == 1)
             .map(|h| h.value.clone())
             .unwrap_or_default();
+        let (mc_versions, loader_names) = split_cf_versions(&file.game_versions);
         Ok(ResolvedFile {
             url,
             file_name: file.file_name,
             sha1,
             size: file.file_length,
+            game_versions: mc_versions
+                .split(", ")
+                .filter(|v| !v.is_empty())
+                .map(|v| v.to_string())
+                .collect(),
+            loaders: loader_names
+                .split(", ")
+                .filter(|v| !v.is_empty())
+                .map(|v| v.to_string())
+                .collect(),
         })
     } else {
         let url = format!("https://api.modrinth.com/v2/version/{version_id}");
@@ -1495,6 +1509,8 @@ pub(crate) async fn resolve_content_file(
             file_name: file.filename.clone(),
             sha1: file.hashes.get("sha1").cloned().unwrap_or_default(),
             size: file.size,
+            game_versions: v.game_versions.clone(),
+            loaders: v.loaders.clone(),
         })
     }
 }
@@ -2197,6 +2213,7 @@ struct ContentTarget {
     root: PathBuf,
     mc_version: String,
     loader: String,
+    is_server: bool,
 }
 
 impl ContentTarget {
@@ -2207,6 +2224,7 @@ impl ContentTarget {
             root: meta.run_dir(),
             mc_version: meta.local.mc_version.clone(),
             loader: meta.local.loader.clone(),
+            is_server: false,
         })
     }
 
@@ -2216,8 +2234,46 @@ impl ContentTarget {
             root,
             mc_version,
             loader,
+            is_server: true,
         })
     }
+}
+
+/// 装到独立服务器前的硬校验：文件声明的 MC 版本 / 加载器必须包含服务端环境。
+/// 前端按钮已经过滤过一次，这里再拦一次，避免任务队列或旧界面绕过 UI 装错版本。
+fn validate_server_content(
+    file: &ResolvedFile,
+    kind: &str,
+    target: &ContentTarget,
+) -> Result<(), String> {
+    if !target.is_server || kind != "mod" {
+        return Ok(());
+    }
+    if !file.game_versions.is_empty()
+        && !file
+            .game_versions
+            .iter()
+            .any(|v| v.eq_ignore_ascii_case(&target.mc_version))
+    {
+        return Err(format!(
+            "这个模组文件不支持服务器的 Minecraft {}（文件声明：{}）",
+            target.mc_version,
+            file.game_versions.join(", ")
+        ));
+    }
+    if !file.loaders.is_empty()
+        && !file
+            .loaders
+            .iter()
+            .any(|l| l.eq_ignore_ascii_case(&target.loader))
+    {
+        return Err(format!(
+            "这个模组文件不支持服务器的加载器 {}（文件声明：{}）",
+            target.loader,
+            file.loaders.join(", ")
+        ));
+    }
+    Ok(())
 }
 
 /// 解析安装计划：主文件 + 递归必需前置 + 明显冲突，不落盘。
@@ -2266,6 +2322,7 @@ async fn plan_content_install_target(
     let client = content_client()?;
     let file = resolve_content_file(&client, &project_id, &version_id, &source).await?;
     validate_content_url(&file.url, &source)?;
+    validate_server_content(&file, &kind, &target)?;
     if file.size > 512 * 1024 * 1024 {
         return Err("文件超过 512MB，已停止安装".into());
     }
@@ -2420,6 +2477,7 @@ async fn plan_content_install_target(
 /// 返回实际落盘路径；世界压缩包会解压到 `saves`，其余文件保持原样。
 /// 失败时不会留下 `.part` 之外的文件。
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn download_content(
     project_id: String,
     version_id: String,
@@ -2427,16 +2485,18 @@ pub async fn download_content(
     source: String,
     instance_id: String,
     task_id: Option<String>,
+    with_dependencies: Option<bool>,
     app: tauri::AppHandle,
 ) -> Result<String, String> {
     crate::cancel::with_task(
         task_id,
-        download_content_inner(
+        download_content_inner_opts(
             project_id,
             version_id,
             kind,
             source,
             instance_id,
+            with_dependencies.unwrap_or(true),
             Some(&app),
         ),
     )
@@ -2445,6 +2505,7 @@ pub async fn download_content(
 
 /// 下载内容并安装到独立服务器的 `mods` 目录。
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn download_content_server(
     project_id: String,
     version_id: String,
@@ -2452,6 +2513,7 @@ pub async fn download_content_server(
     source: String,
     server_id: String,
     task_id: Option<String>,
+    with_dependencies: Option<bool>,
     app: tauri::AppHandle,
 ) -> Result<String, String> {
     let target = ContentTarget::for_server(&server_id)?;
@@ -2464,6 +2526,7 @@ pub async fn download_content_server(
             source,
             target,
             Some(&app),
+            with_dependencies.unwrap_or(true),
         ),
     )
     .await
@@ -2478,8 +2541,29 @@ pub async fn download_content_inner(
     instance_id: String,
     app: Option<&tauri::AppHandle>,
 ) -> Result<String, String> {
+    download_content_inner_opts(project_id, version_id, kind, source, instance_id, true, app).await
+}
+
+async fn download_content_inner_opts(
+    project_id: String,
+    version_id: String,
+    kind: String,
+    source: String,
+    instance_id: String,
+    include_dependencies: bool,
+    app: Option<&tauri::AppHandle>,
+) -> Result<String, String> {
     let target = ContentTarget::for_instance(&instance_id)?;
-    download_content_target(project_id, version_id, kind, source, target, app).await
+    download_content_target(
+        project_id,
+        version_id,
+        kind,
+        source,
+        target,
+        app,
+        include_dependencies,
+    )
+    .await
 }
 
 async fn download_content_target(
@@ -2489,11 +2573,13 @@ async fn download_content_target(
     source: String,
     target: ContentTarget,
     app: Option<&tauri::AppHandle>,
+    include_dependencies: bool,
 ) -> Result<String, String> {
     let run_dir = &target.root;
     let client = content_client()?;
     let file = resolve_content_file(&client, &project_id, &version_id, &source).await?;
     validate_content_url(&file.url, &source)?;
+    validate_server_content(&file, &kind, &target)?;
     if file.size > 512 * 1024 * 1024 {
         return Err("文件超过 512MB，已停止下载".into());
     }
@@ -2562,7 +2648,7 @@ async fn download_content_target(
         file.size,
         file.size,
     );
-    if kind == "mod" {
+    if kind == "mod" && include_dependencies {
         let (installed, warnings) = auto_install_dependencies(
             &client,
             &target,

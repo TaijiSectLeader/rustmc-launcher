@@ -348,6 +348,16 @@ pub fn get_server_status(
     Ok(status_for(proc.as_ref()))
 }
 
+/// 供服务器联机使用：读取服务端配置和实时状态。
+pub(crate) fn runtime_for_lan(
+    id: &str,
+    manager: &ServerManager,
+) -> Result<(ServerInstance, ServerStatus), String> {
+    let server = load_server(id)?;
+    let proc = managed(manager, id)?;
+    Ok((server, status_for(proc.as_ref())))
+}
+
 /// 创建服务器并下载对应服务端。
 #[tauri::command]
 pub async fn create_server(

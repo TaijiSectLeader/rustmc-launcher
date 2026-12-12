@@ -1271,3 +1271,49 @@ body::before {
   .server-form-grid { grid-template-columns: 1fr; }
   .server-span-2 { grid-column: span 1; }
 }
+
+.content-target-bar {
+  display: flex; align-items: flex-end; gap: 12px; flex-wrap: wrap;
+  margin: 0 0 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(255,255,255,0.05);
+}
+.content-target-bar select {
+  width: 100%;
+  background: rgba(255,255,255,0.1);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--text);
+  padding: 9px 10px;
+  font-size: 13px;
+}
+.content-target-bar .field label { margin-bottom: 5px; display: block; }
+
+.plan-dep-choice {
+  display: flex; align-items: center; gap: 8px;
+  margin: 8px 0 4px;
+  padding: 9px 10px;
+  border: 1px solid rgba(120, 200, 255, 0.35);
+  border-radius: 7px;
+  background: rgba(90, 170, 255, 0.08);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.server-lan-panel { padding: 4px 2px; }
+.server-lan-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+.server-lan-card {
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: rgba(255,255,255,0.04);
+}
+.server-lan-card h3 { margin: 0 0 8px; font-size: 14px; }
+.server-lan-card .lan-actions { margin-top: 10px; }
