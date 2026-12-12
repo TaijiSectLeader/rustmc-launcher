@@ -598,16 +598,26 @@ pub async fn download_jre_inner(major: u32) -> Result<String, String> {
 }
 
 /// 统计分片临时文件已落盘的字节数；非分片下载则是单个 .part 文件。
+/// 镜像回退时会用 `.mcw-dl-*` 子目录，这里一并向下统计。
 fn part_bytes(dir: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().contains(".part"))
-        .filter_map(|e| e.metadata().ok())
-        .map(|m| m.len())
-        .sum()
+    fn walk(dir: &Path, depth: u8) -> u64 {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return 0;
+        };
+        let mut total = 0;
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_file() {
+                if entry.file_name().to_string_lossy().contains(".part") {
+                    total += meta.len();
+                }
+            } else if depth > 0 && entry.file_name().to_string_lossy().starts_with(".mcw-dl-") {
+                total += walk(&entry.path(), depth - 1);
+            }
+        }
+        total
+    }
+    walk(dir, 2)
 }
 
 fn emit_java_bytes(

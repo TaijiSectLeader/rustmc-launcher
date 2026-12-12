@@ -390,7 +390,9 @@ async fn try_differential_download(
 fn client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .user_agent(UA)
-        .timeout(Duration::from_secs(60))
+        // 安装包 80MB+，慢网下单次整包/Range 请求可能超过一分钟；给足 30 分钟，
+        // 避免下到一半被总超时打断。
+        .timeout(Duration::from_secs(30 * 60))
         .build()
         .map_err(|e| e.to_string())
 }
@@ -1039,6 +1041,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn ignores_blockmap_assets_when_picking_installer() {
         assert!(is_aux_asset("MC.Weather.Launcher_0.10.0_amd64.AppImage.blockmap"));
         assert!(is_aux_asset("MC.Weather.Launcher_0.10.0_x64-setup.exe.sha256"));

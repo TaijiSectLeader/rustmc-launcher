@@ -184,7 +184,8 @@ async function call(cmd, args = {}) {
     return await invoke(cmd, args);
   } catch (err) {
     const msg = typeof err === 'string' ? err : (err.message || JSON.stringify(err));
-    toast(msg, 6000);
+    // 搜索被新输入取代是正常流程，不弹错误提示；调用方会静默丢弃旧结果。
+    if (!String(msg).includes('搜索已取消')) toast(msg, 6000);
     throw err;
   }
 }

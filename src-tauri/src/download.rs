@@ -277,6 +277,28 @@ fn finalize(tmp: &Path, dest: &Path, sha1: &str, size: u64) -> Result<(), String
 ///
 /// `fetch_to_file` 落盘时使用 `<stem>.part` 或 `<stem>.part.N`，
 /// 任务栏轮询这个值就能显示实时速度，而不必改动下载器内部实现。
+/// 统计 `dir` 下与 stem 匹配的 `.part` 文件；镜像回退时临时文件在
+/// `.mcw-dl-*` 子目录里，因此最多向下看两层。
+fn sum_part_bytes(dir: &Path, stem: &str, depth: u8) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.is_file() {
+            if !stem.is_empty() && name.starts_with(stem) && name.contains(".part") {
+                total += meta.len();
+            }
+        } else if depth > 0 && name.starts_with(".mcw-dl-") {
+            total += sum_part_bytes(&entry.path(), stem, depth - 1);
+        }
+    }
+    total
+}
+
 pub fn partial_bytes(dest: &Path) -> u64 {
     let Some(parent) = dest.parent() else {
         return 0;
@@ -285,19 +307,7 @@ pub fn partial_bytes(dest: &Path) -> u64 {
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let Ok(entries) = fs::read_dir(parent) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .filter(|e| {
-            let name = e.file_name();
-            let name = name.to_string_lossy();
-            !stem.is_empty() && name.starts_with(&stem) && name.contains(".part")
-        })
-        .filter_map(|e| e.metadata().ok())
-        .map(|m| m.len())
-        .sum()
+    sum_part_bytes(parent, &stem, 2)
 }
 
 pub async fn fetch_to_file(
@@ -536,6 +546,24 @@ mod tests {
         assert_eq!(clamp_threads(0), 1);
         assert_eq!(clamp_threads(64), 64);
         assert_eq!(clamp_threads(1000), MAX_THREADS);
+    }
+
+    #[test]
+    fn partial_bytes_sees_mirror_temp_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcw-part-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let temp = dir.join(".mcw-dl-test");
+        std::fs::create_dir_all(&temp).unwrap();
+        std::fs::write(temp.join("game.jar.part.0"), vec![0u8; 1024]).unwrap();
+        std::fs::write(temp.join("other.jar.part.0"), vec![0u8; 2048]).unwrap();
+        assert_eq!(partial_bytes(&dir.join("game.jar")), 1024);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
