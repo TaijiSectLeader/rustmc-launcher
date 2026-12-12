@@ -208,6 +208,26 @@ fn load_server(id: &str) -> Result<ServerInstance, String> {
     serde_json::from_str(&text).map_err(|e| format!("服务器配置损坏：{e}"))
 }
 
+/// 供内容下载复用：返回服务器根目录、MC 版本、加载器和显示名。
+///
+/// 服务器加载器在 `server.json` 里是小写（fabric/forge/neoforge/quilt），
+/// 内容接口需要首字母大写的展示名；这里统一转换，避免依赖解析按错误加载器过滤。
+pub(crate) fn content_target(id: &str) -> Result<(PathBuf, String, String, String), String> {
+    let server = load_server(id)?;
+    let loader = match server.loader.to_ascii_lowercase().as_str() {
+        "fabric" => "Fabric",
+        "forge" => "Forge",
+        "neoforge" => "NeoForge",
+        "quilt" => "Quilt",
+        "paper" => "Paper",
+        "vanilla" => "Vanilla",
+        "custom" => "Custom",
+        other => other,
+    }
+    .to_string();
+    Ok((server_dir(&server.id)?, server.mc_version, loader, server.name))
+}
+
 fn save_server(server: &ServerInstance) -> Result<(), String> {
     let dir = server_dir(&server.id)?;
     fs::create_dir_all(&dir).map_err(|e| format!("创建服务器目录失败：{e}"))?;

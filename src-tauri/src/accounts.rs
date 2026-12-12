@@ -452,6 +452,8 @@ pub struct MsDeviceCode {
     pub interval: u64,
     pub expires_in: u64,
     pub message: String,
+    /// 本次设备码登录使用的 Client ID；轮询时必须原样带回。
+    pub client_id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -946,12 +948,20 @@ async fn finish_authorization(pending: PendingAuth) -> Result<AccountView, Strin
 }
 
 /// 发起微软设备码登录。
+///
+/// `compat = true` 时，在未配置自定义 Client ID 的情况下使用 HMCL 公共客户端，
+/// 走系统浏览器 + 设备码；这条路径不依赖内嵌 WebView，适合登录窗口打不开的机器。
 #[tauri::command]
-pub async fn ms_login_start() -> Result<MsDeviceCode, String> {
-    let client_id = client_id()?;
+pub async fn ms_login_start(compat: Option<bool>) -> Result<MsDeviceCode, String> {
+    let configured = configured_client_id();
+    let client_id = if compat.unwrap_or(false) && configured.is_empty() {
+        HMCL_MS_CLIENT_ID.to_string()
+    } else {
+        client_id()?
+    };
     if client_id == DEFAULT_MS_CLIENT_ID {
         return Err(
-            "内置登录已改为微软官方 Minecraft 授权页，不再显示 HMCL；设备码登录需要先在设置里填写自己的 Azure Client ID"
+            "官方 Minecraft 公共客户端不支持设备码登录。请点“公共浏览器登录（兼容模式）”，或在设置里填写自己的 Azure Client ID"
                 .into(),
         );
     }
@@ -978,6 +988,7 @@ pub async fn ms_login_start() -> Result<MsDeviceCode, String> {
         interval: d.interval.max(2),
         expires_in: d.expires_in.max(60),
         message: d.message,
+        client_id,
     })
 }
 
@@ -1025,13 +1036,20 @@ pub enum MsPoll {
 
 /// 轮询设备码登录状态；完成后自动走 Xbox → Minecraft 链路并保存账号。
 #[tauri::command]
-pub async fn ms_login_poll(device_code: String) -> Result<MsPoll, String> {
-    let client_id = client_id()?;
+pub async fn ms_login_poll(
+    device_code: String,
+    client_id: Option<String>,
+) -> Result<MsPoll, String> {
+    // 轮询必须使用发起设备码时的同一个 Client ID，否则微软会报
+    // invalid_grant / unauthorized_client。旧调用方不传时回退到当前配置。
+    let cid = client_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(crate::accounts::client_id()?);
     let client = reqwest::Client::new();
     let resp = client
         .post(MS_TOKEN)
         .form(&[
-            ("client_id", client_id.as_str()),
+            ("client_id", cid.as_str()),
             ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
             ("device_code", device_code.as_str()),
         ])
@@ -1065,7 +1083,7 @@ pub async fn ms_login_poll(device_code: String) -> Result<MsPoll, String> {
         .to_string();
     let expires_in = v.get("expires_in").and_then(|t| t.as_u64()).unwrap_or(3600);
 
-    let account = complete_xbox_chain(&ms_token, &refresh_token, expires_in, &client_id).await?;
+    let account = complete_xbox_chain(&ms_token, &refresh_token, expires_in, &cid).await?;
     let saved = upsert(account)?;
     Ok(MsPoll::Done {
         account: Box::new(AccountView::from(&saved)),

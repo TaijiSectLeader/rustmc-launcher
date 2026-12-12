@@ -628,6 +628,21 @@ async function runTaskJob(job, taskId) {
       toast(`${contentKindLabel(job.kind)}下载完成：${name}`, 5000);
       break;
     }
+    case 'content_install_server': {
+      const path = await call('download_content_server', {
+        projectId: job.projectId,
+        versionId: job.versionId,
+        kind: job.kind,
+        source: job.source,
+        serverId: job.serverId,
+        taskId,
+      });
+      const name = String(path).split(/[\\/]/).pop();
+      updateTask(taskId, 100, `已安装到服务器 mods：${name}`, 'done');
+      toast(`${contentKindLabel(job.kind)}已安装到服务器：${name}`, 6000);
+      if (state.serverFilesLoaded) state.serverFilesLoaded.mods = false;
+      break;
+    }
     case 'modpack_install': {
       state.provisionChannel = 'modpack';
       try {
@@ -2543,12 +2558,12 @@ async function addAccountDialog() {
             <div class="dim" id="ms-status">等待授权…</div>
           </div>
           <div class="row" style="margin-top:8px;">
-            <button class="btn secondary btn-sm ${customClientId ? '' : 'hidden'}" id="ms-use-device">改用设备码登录</button>
+            <button class="btn secondary btn-sm" id="ms-use-device">公共浏览器登录（兼容模式）</button>
           </div>
           <div class="dim" style="margin-top:8px;">
             ${customClientId
               ? `当前使用自定义 Client ID：${esc(customClientId)}`
-              : '使用微软官方 Minecraft 公共客户端 ID，授权页显示 Minecraft；如需显示自己的应用名，可在设置里填写自己注册的 Azure Client ID。'}
+              : '默认走启动器内官方 Minecraft 授权页。若内嵌窗口打不开或一直报 TLS/加载错误，点上面的“公共浏览器登录”：会打开系统浏览器并显示设备码，微软页面可能显示社区启动器名称，但登录的是同一个微软账号。'}
           </div>
         </div>
       </div>
@@ -2565,7 +2580,7 @@ async function addAccountDialog() {
 
   const syncFooter = () => {
     submit.disabled = false;
-    submit.textContent = activeTab === 'microsoft' ? '浏览器登录' : '确认添加';
+    submit.textContent = activeTab === 'microsoft' ? '启动器内登录' : '确认添加';
   };
 
   mask.querySelectorAll('.tab').forEach((btn) => {
@@ -2579,7 +2594,7 @@ async function addAccountDialog() {
   });
   syncFooter();
   closeBtnHandler(mask);
-  mask.querySelector('#ms-use-device').onclick = () => startMsLogin(mask, submit);
+  mask.querySelector('#ms-use-device').onclick = () => startMsLogin(mask, submit, true);
 
   submit.onclick = async () => {
     try {
@@ -2602,7 +2617,7 @@ async function addAccountDialog() {
       await refreshAccountsAndClose('账号已添加');
     } catch (_) {
       submit.disabled = false;
-      submit.textContent = activeTab === 'microsoft' ? '浏览器登录' : '确认添加';
+      submit.textContent = activeTab === 'microsoft' ? '启动器内登录' : '确认添加';
     }
   };
 }
@@ -2704,7 +2719,7 @@ async function startMsBrowserLogin(mask, submit) {
   }
 }
 
-async function startMsLogin(mask, submit) {
+async function startMsLogin(mask, submit, compat = false) {
   const box = mask.querySelector('#ms-box');
   const browserBox = mask.querySelector('#ms-browser-box');
   const codeEl = mask.querySelector('#ms-code');
@@ -2717,7 +2732,7 @@ async function startMsLogin(mask, submit) {
   submit.textContent = '获取代码…';
   let info;
   try {
-    info = await call('ms_login_start');
+    info = await call('ms_login_start', { compat });
   } catch (_) {
     submit.disabled = false;
     submit.textContent = '重新登录';
@@ -2756,7 +2771,10 @@ async function startMsLogin(mask, submit) {
     const secs = Math.floor((left % 60_000) / 1000);
     statusEl.textContent = `等待授权…（剩余 ${mins}:${String(secs).padStart(2, '0')}）`;
     try {
-      const res = await call('ms_login_poll', { deviceCode: info.deviceCode });
+      const res = await call('ms_login_poll', {
+        deviceCode: info.deviceCode,
+        clientId: info.clientId,
+      });
       if (res.status === 'pending') {
         statusEl.textContent = `等待授权…（剩余 ${mins}:${String(secs).padStart(2, '0')}）`;
       } else if (res.status === 'slowDown') {
@@ -3143,6 +3161,19 @@ function renderLan(view) {
 
       <div id="lan-alert" class="lan-alert hidden"></div>
 
+      <section class="card" id="lan-server-card" style="padding:14px 16px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+          <div>
+            <div class="panel-title" style="font-size:15px;">服务器管理</div>
+            <div class="muted" style="margin-top:4px;">独立服务器与 P2P 联机互不影响；可在这里查看状态、启动/停止，或进入完整控制台。</div>
+          </div>
+          <button class="btn secondary btn-sm" data-lan-action="server-page" id="lan-server-open">打开服务器页</button>
+        </div>
+        <div id="lan-server-list" style="margin-top:10px;">
+          <div class="muted">正在读取服务器列表…</div>
+        </div>
+      </section>
+
       <div class="lan-grid">
         <section class="lan-role-card card" id="lan-host-card">
           <div class="lan-role-head">
@@ -3206,15 +3237,89 @@ function renderLan(view) {
     else if (action === 'restart') restartLanCore();
     else if (action === 'stop') stopLanCore();
     else if (action === 'open-dir') call('lan_open_core_dir').catch(() => {});
+    else if (action === 'server-page') { state.serverSelected = state.servers[0]?.id || ''; state.serverLoaded = false; switchView('server'); }
     else if (action === 'project') call('lan_open_project_page').catch(() => {});
   });
 
   paintLan();
+  refreshLanServers();
   if (state.lan.runtime) {
     refreshLanState().then(startLanPolling);
   } else {
     ensureLanCore();
   }
+}
+
+async function refreshLanServers() {
+  const box = document.getElementById('lan-server-list');
+  if (!box) return;
+  let servers = state.servers || [];
+  try {
+    servers = (await call('list_servers')) || [];
+    state.servers = servers;
+    state.serverLoaded = true;
+  } catch (err) {
+    if (box.isConnected) box.innerHTML = `<div class="muted" style="color:#f0a35e;">读取服务器列表失败：${esc(typeof err === 'string' ? err : (err && err.message) || err)}</div>`;
+    return;
+  }
+  if (!box.isConnected) return;
+  if (!servers.length) {
+    box.innerHTML = '<div class="muted">还没有服务器。进入服务器页可以新建原版、Paper 或 Fabric 服务端，建好后会显示在这里。</div>';
+    return;
+  }
+  box.innerHTML = servers.map((s) => {
+    const status = s.status || {};
+    const running = !!status.running;
+    const dot = running ? (status.ready ? 'online' : 'starting') : 'stopped';
+    return `
+      <div class="mgr-row" style="align-items:center;gap:10px;">
+        <div class="mgr-info" style="min-width:0;">
+          <div class="instance-name" style="font-size:13px;display:flex;align-items:center;gap:8px;">
+            <span class="server-dot ${dot}"></span>${esc(s.name)}
+          </div>
+          <div class="muted">${esc(s.mc_version)} · ${esc(serverLoaderLabel(s.loader))} · 端口 ${esc(s.port)} · ${esc(serverStatusText(status))}</div>
+        </div>
+        <div class="mgr-actions">
+          ${running
+            ? `<button class="btn secondary btn-sm" data-lan-server-stop="${esc(s.id)}">停止</button>`
+            : `<button class="btn secondary btn-sm" data-lan-server-start="${esc(s.id)}">启动</button>`}
+          <button class="btn secondary btn-sm" data-lan-server-manage="${esc(s.id)}">管理</button>
+        </div>
+      </div>`;
+  }).join('');
+  box.querySelectorAll('[data-lan-server-manage]').forEach((btn) => {
+    btn.onclick = () => {
+      state.serverSelected = btn.dataset.lanServerManage;
+      state.serverLoaded = false;
+      switchView('server');
+    };
+  });
+  box.querySelectorAll('[data-lan-server-start]').forEach((btn) => {
+    btn.onclick = async () => {
+      btn.disabled = true;
+      btn.textContent = '启动中…';
+      try {
+        await call('start_server', { id: btn.dataset.lanServerStart });
+        toast('服务器正在启动，进入服务器页可看控制台');
+      } catch (err) {
+        toast(typeof err === 'string' ? err : (err && err.message) || '启动失败', 9000);
+      }
+      refreshLanServers();
+    };
+  });
+  box.querySelectorAll('[data-lan-server-stop]').forEach((btn) => {
+    btn.onclick = async () => {
+      btn.disabled = true;
+      btn.textContent = '停止中…';
+      try {
+        await call('stop_server', { id: btn.dataset.lanServerStop });
+        toast('已发送停止命令');
+      } catch (err) {
+        toast(typeof err === 'string' ? err : (err && err.message) || '停止失败', 9000);
+      }
+      refreshLanServers();
+    };
+  });
 }
 
 async function copyLanText(text, successMessage) {
@@ -3956,6 +4061,17 @@ async function openContentVersions(entry, trigger) {
     toast('没有找到可下载的版本');
     return;
   }
+  // 服务器目标：只有 Fabric / Forge / NeoForge / Quilt 服务端能读 mods。
+  let serverTargets = [];
+  if (kind === 'mod') {
+    try {
+      const list = await call('list_servers');
+      state.servers = list || state.servers || [];
+      serverTargets = (list || []).filter((s) => ['fabric', 'forge', 'neoforge', 'quilt'].includes(String(s.loader || '').toLowerCase()));
+    } catch (_) {
+      serverTargets = [];
+    }
+  }
   const compatible = versions.filter((v) => v.compatible).length;
   // 整合包版本不截断，避免热门整合包较早的 MC 版本（如 1.20.1）被隐藏。
   const visibleVersions = isModpack ? versions.slice(0, 200) : versions.slice(0, 60);
@@ -3970,6 +4086,14 @@ async function openContentVersions(entry, trigger) {
     const installBtn = inst || isModpack
       ? `<button class="btn ${isModpack || v.compatible ? '' : 'secondary'} btn-sm" data-dl-version="${esc(v.version_id)}">${isModpack ? '安装整合包' : '安装到实例'}</button>`
       : '';
+    // 服务端按钮始终显示，版本不匹配时置灰并写明原因；
+    // 否则玩家会以为“下载到服务器”这个功能不存在。
+    const rowServers = isModpack ? [] : serverTargets.map((s) => {
+      const sameMc = !v.mc_version || !s.mc_version || String(s.mc_version) === String(v.mc_version);
+      const sameLoader = !v.loader || String(s.loader || '').toLowerCase() === String(v.loader || '').toLowerCase();
+      return { server: s, ok: sameMc && sameLoader, need: [s.mc_version, s.loader].filter(Boolean).join(' · ') };
+    });
+    const serverBtns = rowServers.map(({ server: s, ok, need }) => `<button class="btn secondary btn-sm" data-dl-server="${esc(s.id)}" data-dl-server-version="${esc(v.version_id)}" ${ok ? '' : 'disabled'} title="${ok ? `安装到 ${esc(s.name)} 的 mods 目录` : `该服务端需要 ${esc(need)}，与这个模组版本不匹配`}">装到服务器：${esc(s.name)}${ok ? '' : `（需 ${esc(need)}）`}</button>`).join('');
     return `
       <div class="mgr-row" style="align-items:flex-start;">
         <div class="mgr-info" style="min-width:0;">
@@ -3982,6 +4106,7 @@ async function openContentVersions(entry, trigger) {
           ${badge}
           <button class="btn secondary btn-sm" data-dl-local="${esc(v.version_id)}">下载到本地</button>
           ${installBtn}
+          ${serverBtns}
         </div>
       </div>`;
   }).join('');
@@ -3991,6 +4116,11 @@ async function openContentVersions(entry, trigger) {
     : inst
       ? `目标实例：<b>${esc(inst.name)}</b>（MC ${esc(inst.mc_version)} · ${esc(inst.loader)}${inst.loader_version ? ' ' + esc(inst.loader_version) : ''}）；也可以只下载到本地`
       : '未选择实例：将下载到本地目录，不会安装到任何实例';
+  const serverNote = kind !== 'mod' || isModpack
+    ? ''
+    : serverTargets.length
+      ? '<div class="dim" style="margin-bottom:8px;">每个服务端按钮会按 MC 版本和加载器自动判断；不匹配的按钮置灰，不会装错。</div>'
+      : '<div class="dim" style="margin-bottom:8px;color:#f0a35e;">还没有 Fabric / Forge / NeoForge / Quilt 服务端。先到「服务器」页创建一个，模组就能直接装到它的 mods 目录。</div>';
   const mask = document.createElement('div');
   mask.id = 'modal-mask';
   mask.className = 'modal-mask';
@@ -4001,6 +4131,7 @@ async function openContentVersions(entry, trigger) {
         <div class="dim" style="margin-bottom:8px;">
           ${targetText} · 来源：${source === 'curseforge' ? 'CurseForge' : 'Modrinth'}
         </div>
+        ${serverNote}
         ${isModpack
           ? '<div class="dim" style="margin-bottom:8px;">启动器会读取整合包的 MC 版本与加载器，自动下载对应原版、安装加载器、下载全部模组和覆盖配置，完成后直接生成可启动的新实例；也可以只下载整合包文件。</div>'
           : !inst
@@ -4107,16 +4238,59 @@ async function openContentVersions(entry, trigger) {
       }
     };
   });
+
+  mask.querySelectorAll('[data-dl-server]').forEach((btn) => {
+    btn.onclick = async () => {
+      const server = serverTargets.find((s) => s.id === btn.dataset.dlServer);
+      if (!server) return;
+      const versionId = btn.dataset.dlServerVersion;
+      const version = versions.find((v) => v.version_id === versionId) || { version_id: versionId };
+      btn.disabled = true;
+      btn.textContent = '解析前置…';
+      close();
+      try {
+        await openContentInstallPlan(entry, version, kind, source, null, () => {
+          enqueueTask(
+            `安装${contentKindLabel(kind)}到服务器 ${entry.title || entry.project_id}`,
+            'content',
+            `正在下载到 ${server.name}/mods…`,
+            {
+              type: 'content_install_server',
+              projectId: entry.project_id,
+              versionId,
+              kind,
+              source,
+              serverId: server.id,
+            },
+          );
+        }, server);
+      } catch (err) {
+        const msg = typeof err === 'string' ? err : (err && err.message) || '解析服务器安装计划失败';
+        toast(msg, 9000);
+      }
+    };
+  });
 }
 
-async function openContentInstallPlan(entry, version, kind, source, inst, onConfirm) {
-  const plan = await call('plan_content_install', {
-    projectId: entry.project_id,
-    versionId: version.version_id,
-    kind,
-    source,
-    instanceId: inst.id,
-  });
+async function openContentInstallPlan(entry, version, kind, source, inst, onConfirm, server = null) {
+  const plan = server
+    ? await call('plan_content_install_server', {
+      projectId: entry.project_id,
+      versionId: version.version_id,
+      kind,
+      source,
+      serverId: server.id,
+    })
+    : await call('plan_content_install', {
+      projectId: entry.project_id,
+      versionId: version.version_id,
+      kind,
+      source,
+      instanceId: inst.id,
+    });
+  const targetHtml = server
+    ? `目标服务器：<b>${esc(server.name)}</b>（MC ${esc(server.mc_version)} · ${esc(server.loader)}${server.loader_version ? ' ' + esc(server.loader_version) : ''}）`
+    : `目标实例：<b>${esc(inst.name)}</b>`;
   const items = [plan.main, ...(plan.dependencies || [])].filter(Boolean);
   const rows = items.map((it) => {
     const role = it.role === 'main' ? '主文件' : '前置';
@@ -4139,7 +4313,7 @@ async function openContentInstallPlan(entry, version, kind, source, inst, onConf
     <div class="modal-card" style="width:min(720px,94vw);max-height:86vh;overflow:auto;">
       <div class="modal-title">确认安装 · ${esc(entry.title || entry.project_id)}</div>
       <div class="modal-body">
-        <div class="dim" style="margin-bottom:8px;">目标实例：<b>${esc(inst.name)}</b> · 来源：${source === 'curseforge' ? 'CurseForge' : 'Modrinth'}</div>
+        <div class="dim" style="margin-bottom:8px;">${targetHtml} · 来源：${source === 'curseforge' ? 'CurseForge' : 'Modrinth'}</div>
         <div class="dim" style="margin-bottom:8px;">安装目录：<span class="path-line">${esc(plan.targetDir || '')}</span></div>
         <div class="dim" style="margin-bottom:8px;">将下载 ${items.filter((it) => !it.installed).length} 个文件，合计约 ${formatBytes(plan.totalSize || 0)}；已存在的文件会跳过。</div>
         ${conflictHtml}

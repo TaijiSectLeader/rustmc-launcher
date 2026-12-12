@@ -157,10 +157,13 @@ fn remove_content_meta(instance_id: &str, kind: &str, file_name: &str) {
     let Some(meta) = crate::versions::load_instance(instance_id) else {
         return;
     };
-    let run_dir = meta.run_dir();
-    let mut index = load_meta_index(&run_dir);
+    remove_content_meta_from_dir(&meta.run_dir(), kind, file_name);
+}
+
+fn remove_content_meta_from_dir(run_dir: &Path, kind: &str, file_name: &str) {
+    let mut index = load_meta_index(run_dir);
     if index.remove(&meta_key(kind, file_name)).is_some() {
-        save_meta_index(&run_dir, &index);
+        save_meta_index(run_dir, &index);
     }
 }
 
@@ -1297,7 +1300,7 @@ fn cf_loader_type(loader: &str) -> Option<u8> {
 /// 自动补全必需前置：BFS 递归安装，单个前置失败只记警告，不阻断主文件。
 async fn auto_install_dependencies(
     client: &reqwest::Client,
-    meta: &crate::versions::InstanceMeta,
+    target: &ContentTarget,
     project_id: &str,
     version_id: &str,
     source: &str,
@@ -1305,16 +1308,16 @@ async fn auto_install_dependencies(
 ) -> (Vec<String>, Vec<String>) {
     let mut installed = Vec::new();
     let mut warnings = Vec::new();
-    let run_dir = meta.run_dir();
-    let dir = match content_dir("mod", &run_dir) {
+    let run_dir = &target.root;
+    let mc_version = &target.mc_version;
+    let loader = &target.loader;
+    let dir = match content_dir("mod", run_dir) {
         Ok(dir) => dir,
         Err(e) => return (installed, vec![e]),
     };
     if let Err(e) = fs::create_dir_all(&dir) {
         return (installed, vec![format!("创建 mods 目录失败：{e}")]);
     }
-    let mc_version = meta.local.mc_version.clone();
-    let loader = meta.local.loader.clone();
     let mut visited: HashSet<String> = HashSet::new();
     visited.insert(project_id.to_string());
     let mut queue: VecDeque<(String, String, usize)> =
@@ -1343,8 +1346,7 @@ async fn auto_install_dependencies(
             let dep_vid = if !dep.version_id.is_empty() {
                 dep.version_id.clone()
             } else {
-                match resolve_dependency_version(client, &dep_pid, source, &mc_version, &loader)
-                    .await
+                match resolve_dependency_version(client, &dep_pid, source, mc_version, loader).await
                 {
                     Ok(v) => v,
                     Err(e) => {
@@ -1392,7 +1394,7 @@ async fn auto_install_dependencies(
             {
                 Ok(()) => {
                     record_content_meta(
-                        &run_dir, "mod", &file_name, &dep_pid, &dep_vid, source, &file.sha1,
+                        run_dir, "mod", &file_name, &dep_pid, &dep_vid, source, &file.sha1,
                     );
                     let label = if dep.name.is_empty() {
                         file_name.clone()
@@ -2189,6 +2191,35 @@ async fn update_instance_content_inner(
     Ok(new_path)
 }
 
+/// 内容安装目标：游戏实例或独立服务器目录。
+#[derive(Debug, Clone)]
+struct ContentTarget {
+    root: PathBuf,
+    mc_version: String,
+    loader: String,
+}
+
+impl ContentTarget {
+    fn for_instance(instance_id: &str) -> Result<Self, String> {
+        let meta = crate::versions::load_instance(instance_id)
+            .ok_or_else(|| format!("找不到实例：{instance_id}"))?;
+        Ok(Self {
+            root: meta.run_dir(),
+            mc_version: meta.local.mc_version.clone(),
+            loader: meta.local.loader.clone(),
+        })
+    }
+
+    fn for_server(server_id: &str) -> Result<Self, String> {
+        let (root, mc_version, loader, _name) = crate::server::content_target(server_id)?;
+        Ok(Self {
+            root,
+            mc_version,
+            loader,
+        })
+    }
+}
+
 /// 解析安装计划：主文件 + 递归必需前置 + 明显冲突，不落盘。
 #[tauri::command]
 pub async fn plan_content_install(
@@ -2201,6 +2232,19 @@ pub async fn plan_content_install(
     plan_content_install_inner(project_id, version_id, kind, source, instance_id).await
 }
 
+/// 预览“安装到独立服务器”的依赖和冲突，不写入任何文件。
+#[tauri::command]
+pub async fn plan_content_install_server(
+    project_id: String,
+    version_id: String,
+    kind: String,
+    source: String,
+    server_id: String,
+) -> Result<ContentInstallPlan, String> {
+    let target = ContentTarget::for_server(&server_id)?;
+    plan_content_install_target(project_id, version_id, kind, source, target).await
+}
+
 pub async fn plan_content_install_inner(
     project_id: String,
     version_id: String,
@@ -2208,15 +2252,29 @@ pub async fn plan_content_install_inner(
     source: String,
     instance_id: String,
 ) -> Result<ContentInstallPlan, String> {
-    let meta = crate::versions::load_instance(&instance_id)
-        .ok_or_else(|| format!("找不到实例：{instance_id}"))?;
+    let target = ContentTarget::for_instance(&instance_id)?;
+    plan_content_install_target(project_id, version_id, kind, source, target).await
+}
+
+async fn plan_content_install_target(
+    project_id: String,
+    version_id: String,
+    kind: String,
+    source: String,
+    target: ContentTarget,
+) -> Result<ContentInstallPlan, String> {
     let client = content_client()?;
     let file = resolve_content_file(&client, &project_id, &version_id, &source).await?;
     validate_content_url(&file.url, &source)?;
     if file.size > 512 * 1024 * 1024 {
         return Err("文件超过 512MB，已停止安装".into());
     }
-    let run_dir = meta.run_dir();
+    let ContentTarget {
+        root: run_dir,
+        mc_version,
+        loader,
+        ..
+    } = target;
     let dir = content_dir(&kind, &run_dir)?;
     fs::create_dir_all(&dir).map_err(|e| format!("创建内容目录失败：{e}"))?;
     let file_name = safe_file_name(
@@ -2250,8 +2308,6 @@ pub async fn plan_content_install_inner(
     }
 
     if kind == "mod" {
-        let mc_version = meta.local.mc_version.clone();
-        let loader = meta.local.loader.clone();
         let mut visited: HashSet<String> = HashSet::new();
         visited.insert(project_id.clone());
         let mut queue: VecDeque<(String, String, usize)> =
@@ -2387,6 +2443,32 @@ pub async fn download_content(
     .await
 }
 
+/// 下载内容并安装到独立服务器的 `mods` 目录。
+#[tauri::command]
+pub async fn download_content_server(
+    project_id: String,
+    version_id: String,
+    kind: String,
+    source: String,
+    server_id: String,
+    task_id: Option<String>,
+    app: tauri::AppHandle,
+) -> Result<String, String> {
+    let target = ContentTarget::for_server(&server_id)?;
+    crate::cancel::with_task(
+        task_id,
+        download_content_target(
+            project_id,
+            version_id,
+            kind,
+            source,
+            target,
+            Some(&app),
+        ),
+    )
+    .await
+}
+
 /// 下载实现本体（可脱离 AppHandle 测试）。
 pub async fn download_content_inner(
     project_id: String,
@@ -2396,8 +2478,19 @@ pub async fn download_content_inner(
     instance_id: String,
     app: Option<&tauri::AppHandle>,
 ) -> Result<String, String> {
-    let meta = crate::versions::load_instance(&instance_id)
-        .ok_or_else(|| format!("找不到实例：{instance_id}"))?;
+    let target = ContentTarget::for_instance(&instance_id)?;
+    download_content_target(project_id, version_id, kind, source, target, app).await
+}
+
+async fn download_content_target(
+    project_id: String,
+    version_id: String,
+    kind: String,
+    source: String,
+    target: ContentTarget,
+    app: Option<&tauri::AppHandle>,
+) -> Result<String, String> {
+    let run_dir = &target.root;
     let client = content_client()?;
     let file = resolve_content_file(&client, &project_id, &version_id, &source).await?;
     validate_content_url(&file.url, &source)?;
@@ -2405,8 +2498,7 @@ pub async fn download_content_inner(
         return Err("文件超过 512MB，已停止下载".into());
     }
 
-    let run_dir = meta.run_dir();
-    let dir = content_dir(&kind, &run_dir)?;
+    let dir = content_dir(&kind, run_dir)?;
     fs::create_dir_all(&dir).map_err(|e| format!("创建内容目录失败：{e}"))?;
     let file_name = safe_file_name(
         &file.file_name,
@@ -2453,7 +2545,7 @@ pub async fn download_content_inner(
     }
     if matches!(kind.as_str(), "mod" | "resourcepack" | "shader") {
         record_content_meta(
-            &run_dir,
+            run_dir,
             &kind,
             &file_name,
             &project_id,
@@ -2471,19 +2563,26 @@ pub async fn download_content_inner(
         file.size,
     );
     if kind == "mod" {
-        let (installed, warnings) =
-            auto_install_dependencies(&client, &meta, &project_id, &version_id, &source, app).await;
+        let (installed, warnings) = auto_install_dependencies(
+            &client,
+            &target,
+            &project_id,
+            &version_id,
+            &source,
+            app,
+        )
+        .await;
         emit_dependency_result(app, &installed, &warnings);
         if let Err(err) = crate::cancel::check() {
             if !already_installed {
                 let _ = fs::remove_file(&dest);
-                remove_content_meta(&instance_id, &kind, &file_name);
+                remove_content_meta_from_dir(run_dir, &kind, &file_name);
             }
             return Err(err);
         }
     }
     if kind == "world" {
-        return install_world_archive(&dest, &run_dir).map(|p| p.to_string_lossy().into_owned());
+        return install_world_archive(&dest, run_dir).map(|p| p.to_string_lossy().into_owned());
     }
     Ok(dest.to_string_lossy().into_owned())
 }

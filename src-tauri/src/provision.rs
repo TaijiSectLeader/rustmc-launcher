@@ -313,8 +313,14 @@ async fn run_jobs(
     let total_bytes: u64 = jobs.iter().map(|job| job.size).sum();
     // 两个维度彼此独立：task_threads 控制同时下几个文件，
     // file_threads 控制每个文件内部切几片。
-    let task_threads = crate::download::clamp_threads(task_threads);
-    let file_threads = crate::download::clamp_threads(file_threads);
+    //
+    // 上限不要直接沿用用户配置的 256：资源文件通常只有几十 KB，
+    // 256 个并发连接会在 macOS / 部分路由器上直接触发 connect 失败，
+    // 表现为“error sending request for url”，启动卡在资源下载。
+    // 16 个并发文件足以跑满带宽，同时明显更稳；单文件最多 8 片。
+    const MAX_PARALLEL_FILES: usize = 16;
+    let task_threads = crate::download::clamp_threads(task_threads).min(MAX_PARALLEL_FILES);
+    let file_threads = crate::download::clamp_threads(file_threads).min(8);
     // 把目标文件名带进结果，任务列表才能显示“正在下载哪一个文件”。
     // 资源对象优先用逻辑名（sounds/...），库文件用文件名。
     let jobs: Vec<(Job, String)> = jobs
