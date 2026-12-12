@@ -989,7 +989,7 @@ function renderPlay(view) {
 
         <div class="detail-box">
           <div class="detail-title">实例详情</div>
-          ${instanceDetailHtml()}
+          <div id="instance-detail-body">${instanceDetailHtml()}</div>
           <div class="row" style="margin-top:8px;">
             <button class="btn secondary btn-sm" id="btn-content-mgr">管理内容</button>
             <button class="btn secondary btn-sm" id="btn-log-mgr">查看日志</button>
@@ -1019,7 +1019,7 @@ function renderPlay(view) {
         </div>
 
         ${selected ? `
-        <div class="instance-actionbar">
+        <div class="instance-actionbar" id="instance-actionbar">
           <div class="instance-current">
             <div class="instance-name">${esc(selected.name)}</div>
             <div class="muted">MC ${esc(selected.mc_version)} · ${esc(selected.loader)}${selected.loader_version ? ' ' + esc(selected.loader_version) : ''}</div>
@@ -1029,7 +1029,7 @@ function renderPlay(view) {
             <button class="btn secondary" id="btn-content-mgr-main">管理内容</button>
             <button class="btn secondary" id="btn-instance-set-main">实例设置</button>
           </div>
-        </div>` : '<div class="instance-actionbar muted">选择一个实例后可直接启动。</div>'}
+        </div>` : '<div class="instance-actionbar muted" id="instance-actionbar">选择一个实例后可直接启动。</div>'}
 
         <div class="launch-progress ${state.launchProgress.active ? '' : 'hidden'}" id="launch-progress">
           <div class="task-head"><span>启动进度</span><span id="launch-progress-pct">${esc(state.launchProgress.pct)}%</span></div>
@@ -1049,6 +1049,20 @@ function renderPlay(view) {
   if (search) {
     search.oninput = () => {
       state.instanceQuery = search.value;
+      const visible = filteredInstances();
+      // 当前选中的实例被搜索条件过滤掉时，同步收起操作条和详情，
+      // 避免出现“列表里没有它，却能对着它点启动”的错位。
+      if (state.selectedInstance && !visible.some((v) => v.id === state.selectedInstance)) {
+        state.selectedInstance = null;
+        state.launchProgress = { active: false, pct: 0, text: '' };
+        const bar = $('#instance-actionbar');
+        if (bar) {
+          bar.className = 'instance-actionbar muted';
+          bar.textContent = '选择一个实例后可直接启动。';
+        }
+        const detail = $('#instance-detail-body');
+        if (detail) detail.innerHTML = '<div class="dim">未选择实例</div>';
+      }
       renderInstanceList(view);
     };
   }
