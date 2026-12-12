@@ -1259,6 +1259,40 @@ body::before {
 .server-create-status { margin-top: 14px; }
 .server-progress-track { height: 6px; margin-top: 7px; border-radius: 999px; background: rgba(255,255,255,0.12); overflow: hidden; }
 .server-progress-bar { height: 100%; width: 0; background: linear-gradient(90deg, #27d6e6, #3b82f6); transition: width 0.25s; }
+.server-player-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 14px; }
+.server-player-card {
+  border: 1px solid var(--line); border-radius: 9px; padding: 12px;
+  background: rgba(255,255,255,0.04); display: flex; flex-direction: column; min-height: 210px;
+}
+.server-player-title { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 13px; }
+.server-player-toggle { display: flex; align-items: center; gap: 7px; margin-top: 10px; font-size: 11px; color: var(--text-dim); cursor: pointer; }
+.server-player-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; flex: 1; align-content: flex-start; }
+.server-player-chip {
+  display: inline-flex; align-items: center; gap: 4px; padding: 4px 7px;
+  border-radius: 999px; border: 1px solid rgba(39,214,230,0.28);
+  background: rgba(39,214,230,0.1); color: var(--text); font-size: 11px;
+}
+.server-chip-x { border: none; background: transparent; color: var(--text-dim); cursor: pointer; padding: 0 2px; font-size: 13px; line-height: 1; }
+.server-chip-x:hover { color: #ff8f7a; }
+.server-player-add { display: flex; gap: 6px; margin-top: 10px; }
+.server-player-add input {
+  min-width: 0; flex: 1; background: rgba(0,0,0,0.3); border: 1px solid var(--line);
+  color: var(--text); border-radius: 6px; padding: 6px 8px; font-size: 11px;
+}
+.server-player-add .btn { width: auto; white-space: nowrap; }
+.server-player-online { color: #7ee787; margin-left: 8px; }
+
+.server-backup-list { display: flex; flex-direction: column; gap: 7px; margin-top: 12px; }
+.server-backup-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px;
+  background: rgba(255,255,255,0.04);
+}
+.server-backup-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.server-backup-main b { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.server-backup-main .muted { font-size: 11px; }
+.server-backup-actions { display: flex; gap: 6px; flex-shrink: 0; }
+
 
 @media (max-width: 900px) {
   .server-layout { grid-template-columns: 240px minmax(0, 1fr); }
@@ -1317,3 +1351,7 @@ body::before {
 }
 .server-lan-card h3 { margin: 0 0 8px; font-size: 14px; }
 .server-lan-card .lan-actions { margin-top: 10px; }
+
+@media (max-width: 900px) {
+  .server-player-grid { grid-template-columns: 1fr; }
+}

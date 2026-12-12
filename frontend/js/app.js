@@ -62,6 +62,10 @@ const state = {
   serverProps: [],
   serverPropsLoaded: false,
   serverFilesLoaded: { mods: false, plugins: false },
+  serverBackups: [],
+  serverBackupsLoaded: false,
+  serverPlayers: null,
+  serverPlayersLoaded: false,
   serverPoll: null,
   serverProgressText: '',
   serverWasReady: false,
@@ -5943,6 +5947,8 @@ async function loadServers(selectId = '') {
     state.serverWasReady = !!(state.serverStatus && state.serverStatus.ready);
     state.serverPropsLoaded = false;
     state.serverFilesLoaded = { mods: false, plugins: false };
+    state.serverBackupsLoaded = false;
+    state.serverPlayersLoaded = false;
     await loadServerConsole(state.serverSelected);
     render();
     startServerPolling();
@@ -5961,22 +5967,43 @@ async function loadServerConsole(id, limit = 400) {
   }
 }
 
-function serverLogLineHtml(line) {
+function serverLogClass(line) {
   const text = String(line ?? '');
   let cls = 'log-line';
   if (/\b(ERROR|FATAL|SEVERE)\b/i.test(text)) cls += ' log-error';
   else if (/\bWARN(ING)?\b/i.test(text)) cls += ' log-warn';
   else if (/joined the game|left the game|<[^>]+>\s/i.test(text)) cls += ' log-player';
   else if (/\bINFO\b/i.test(text)) cls += ' log-info';
-  return `<span class="${cls}">${esc(text)}</span>`;
+  return cls;
 }
 
-function paintServerConsole(forceBottom = false) {
+function serverLogLineHtml(line) {
+  const text = String(line ?? '');
+  return `<span class="${serverLogClass(text)}">${esc(text)}</span>`;
+}
+
+function paintServerConsole(forceBottom = false, rebuild = false) {
   const pre = document.getElementById('server-console');
   if (!pre) return;
+  const lines = state.serverLog || [];
   const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 24;
   const oldScroll = pre.scrollTop;
-  pre.innerHTML = (state.serverLog || []).map(serverLogLineHtml).join('\n');
+  const painted = Number(pre.dataset.lineCount || 0);
+  if (rebuild || painted > lines.length) {
+    pre.innerHTML = lines.map(serverLogLineHtml).join('\n');
+  } else if (painted < lines.length) {
+    // 只追加新行，避免每来一行日志都重建最多 1500 行 HTML。
+    const frag = document.createDocumentFragment();
+    for (let i = painted; i < lines.length; i += 1) {
+      if (i > painted) frag.appendChild(document.createTextNode('\n'));
+      const span = document.createElement('span');
+      span.className = serverLogClass(lines[i]);
+      span.textContent = String(lines[i] ?? '');
+      frag.appendChild(span);
+    }
+    pre.appendChild(frag);
+  }
+  pre.dataset.lineCount = String(lines.length);
   if (forceBottom || (!state.serverLogPaused && atBottom)) {
     pre.scrollTop = pre.scrollHeight;
   } else {
@@ -5987,7 +6014,12 @@ function paintServerConsole(forceBottom = false) {
 function appendServerLog(line) {
   if (line == null) return;
   state.serverLog.push(String(line));
-  if (state.serverLog.length > 1500) state.serverLog.splice(0, state.serverLog.length - 1500);
+  if (state.serverLog.length > 2000) {
+    // 一次裁掉 200 行再重建，避免到上限后每行都全量重绘。
+    state.serverLog.splice(0, state.serverLog.length - 1800);
+    paintServerConsole(false, true);
+    return;
+  }
   paintServerConsole();
 }
 
@@ -6058,6 +6090,8 @@ function renderServer(view) {
       state.serverCmdIndex = -1;
       state.serverPropsLoaded = false;
       state.serverFilesLoaded = { mods: false, plugins: false };
+      state.serverBackupsLoaded = false;
+      state.serverPlayersLoaded = false;
       const s = serverById(state.serverSelected);
       state.serverStatus = s ? s.status : null;
       render();
@@ -6091,6 +6125,8 @@ function serverDetailHtml(s) {
         <button class="server-tab ${state.serverTab === 'config' ? 'active' : ''}" data-srv-tab="config">服务器设置</button>
         <button class="server-tab ${state.serverTab === 'mods' ? 'active' : ''}" data-srv-tab="mods">模组</button>
         <button class="server-tab ${state.serverTab === 'plugins' ? 'active' : ''}" data-srv-tab="plugins">插件</button>
+        <button class="server-tab ${state.serverTab === 'players' ? 'active' : ''}" data-srv-tab="players">玩家</button>
+        <button class="server-tab ${state.serverTab === 'backups' ? 'active' : ''}" data-srv-tab="backups">备份</button>
         <button class="server-tab ${state.serverTab === 'lan' ? 'active' : ''}" data-srv-tab="lan">联机</button>
       </div>
       <div id="server-tab-body" class="server-tab-body"></div>
@@ -6229,7 +6265,7 @@ async function renderServerTab() {
       try {
         await call('clear_server_log', { id: s.id });
         state.serverLog = [];
-        paintServerConsole(true);
+        paintServerConsole(true, true);
       } catch (_) { /* call 已提示 */ }
     };
     return;
@@ -6237,6 +6273,34 @@ async function renderServerTab() {
   if (state.serverTab === 'lan') {
     body.innerHTML = serverLanHtml(s);
     bindServerLanTab(s);
+    return;
+  }
+  if (state.serverTab === 'players') {
+    if (!state.serverPlayersLoaded) {
+      body.innerHTML = '<div class="loading-text">正在读取玩家名单…</div><div class="loading-bar"></div>';
+      try {
+        state.serverPlayers = await call('get_server_players', { id: s.id });
+        state.serverPlayersLoaded = true;
+      } catch (_) {
+        state.serverPlayers = null;
+      }
+      return renderServerTab();
+    }
+    renderServerPlayers(body, s);
+    return;
+  }
+  if (state.serverTab === 'backups') {
+    if (!state.serverBackupsLoaded) {
+      body.innerHTML = '<div class="loading-text">正在读取备份列表…</div><div class="loading-bar"></div>';
+      try {
+        state.serverBackups = await call('list_server_backups', { id: s.id });
+        state.serverBackupsLoaded = true;
+      } catch (_) {
+        state.serverBackups = [];
+      }
+      return renderServerTab();
+    }
+    renderServerBackups(body, s);
     return;
   }
   if (state.serverTab === 'config') {
@@ -6284,6 +6348,166 @@ async function sendServerCommand(input) {
 
 function propValue(map, key, fallback = '') {
   return Object.prototype.hasOwnProperty.call(map, key) ? map[key] : fallback;
+}
+
+function serverPlayerChip(name, action, label) {
+  return `<span class="server-player-chip">${esc(name)}<button class="server-chip-x" data-player-action="${esc(action)}" data-player-name="${esc(name)}" title="${esc(label)}">×</button></span>`;
+}
+
+function renderServerPlayers(body, s) {
+  const p = state.serverPlayers || { whitelist: [], ops: [], banned: [], online: [], whitelist_enabled: false };
+  const online = (p.online || []).length
+    ? `<span class="server-player-online">在线：${p.online.map(esc).join('、')}</span>`
+    : '<span class="muted">当前没有玩家在线</span>';
+  body.innerHTML = `
+    <div class="server-files-head">
+      <div>
+        <div class="panel-title">玩家管理</div>
+        <div class="muted">白名单决定谁能进入；OP 拥有管理员权限；封禁会立即踢出并阻止再次进入。${online}</div>
+      </div>
+      <button class="btn secondary server-mini-btn" id="srv-players-refresh">刷新</button>
+    </div>
+    <div class="server-player-grid">
+      <section class="server-player-card">
+        <div class="server-player-title"><b>白名单</b><span class="muted">${(p.whitelist || []).length} 人</span></div>
+        <label class="server-player-toggle"><input type="checkbox" id="srv-whitelist-toggle" ${p.whitelist_enabled ? 'checked' : ''}> 开启白名单（white-list）</label>
+        <div class="server-player-list">${(p.whitelist || []).map((n) => serverPlayerChip(n, 'whitelist_remove', '移出白名单')).join('') || '<span class="server-empty-small">白名单为空。开启白名单后，只有这里的人能进。</span>'}</div>
+        <div class="server-player-add"><input id="srv-whitelist-name" maxlength="16" placeholder="玩家名"><button class="btn server-mini-btn" id="srv-whitelist-add">添加</button></div>
+      </section>
+      <section class="server-player-card">
+        <div class="server-player-title"><b>管理员 OP</b><span class="muted">${(p.ops || []).length} 人</span></div>
+        <div class="server-player-list">${(p.ops || []).map((n) => serverPlayerChip(n, 'deop', '取消 OP')).join('') || '<span class="server-empty-small">还没有管理员。</span>'}</div>
+        <div class="server-player-add"><input id="srv-op-name" maxlength="16" placeholder="玩家名"><button class="btn server-mini-btn" id="srv-op-add">设为 OP</button></div>
+      </section>
+      <section class="server-player-card">
+        <div class="server-player-title"><b>封禁名单</b><span class="muted">${(p.banned || []).length} 人</span></div>
+        <div class="server-player-list">${(p.banned || []).map((n) => serverPlayerChip(n, 'unban', '解除封禁')).join('') || '<span class="server-empty-small">没有被封禁的玩家。</span>'}</div>
+        <div class="server-player-add"><input id="srv-ban-name" maxlength="16" placeholder="玩家名"><input id="srv-ban-reason" maxlength="80" placeholder="原因（可选）"><button class="btn danger server-mini-btn" id="srv-ban-add">封禁</button></div>
+      </section>
+    </div>
+    <div class="muted" style="margin-top:10px;">服务器停止时直接修改 whitelist.json / ops.json / banned-players.json；正版模式会向 Mojang 查询 UUID，离线模式使用离线 UUID。</div>`;
+  const refresh = document.getElementById('srv-players-refresh');
+  if (refresh) refresh.onclick = () => { state.serverPlayersLoaded = false; renderServerTab(); };
+  const toggle = document.getElementById('srv-whitelist-toggle');
+  if (toggle) toggle.onchange = async () => {
+    try {
+      state.serverPlayers = await call('set_server_whitelist', { id: s.id, enabled: toggle.checked });
+      state.serverPlayersLoaded = true;
+      renderServerTab();
+      toast(toggle.checked ? '白名单已开启' : '白名单已关闭', 2500);
+    } catch (_) { toggle.checked = !toggle.checked; }
+  };
+  const addPlayer = async (inputId, action, reasonId = '') => {
+    const input = document.getElementById(inputId);
+    const name = input ? input.value.trim() : '';
+    if (!name) { toast('请先填写玩家名', 2500); return; }
+    const reason = reasonId ? (document.getElementById(reasonId)?.value || '') : '';
+    await runServerPlayerAction(s, action, name, reason);
+  };
+  const whitelistAdd = document.getElementById('srv-whitelist-add');
+  if (whitelistAdd) whitelistAdd.onclick = () => addPlayer('srv-whitelist-name', 'whitelist_add');
+  const opAdd = document.getElementById('srv-op-add');
+  if (opAdd) opAdd.onclick = () => addPlayer('srv-op-name', 'op');
+  const banAdd = document.getElementById('srv-ban-add');
+  if (banAdd) banAdd.onclick = () => addPlayer('srv-ban-name', 'ban', 'srv-ban-reason');
+  body.querySelectorAll('[data-player-action]').forEach((el) => {
+    el.onclick = () => runServerPlayerAction(s, el.dataset.playerAction, el.dataset.playerName);
+  });
+}
+
+async function runServerPlayerAction(s, action, name, reason = '') {
+  const labels = {
+    whitelist_add: '已加入白名单',
+    whitelist_remove: '已移出白名单',
+    op: '已设为 OP',
+    deop: '已取消 OP',
+    ban: '已封禁',
+    unban: '已解除封禁',
+  };
+  try {
+    state.serverPlayers = await call('server_player_action', {
+      id: s.id,
+      action,
+      name,
+      reason: reason || null,
+    });
+    state.serverPlayersLoaded = true;
+    renderServerTab();
+    toast(labels[action] || '玩家操作已完成', 2500);
+  } catch (_) { /* call 已提示 */ }
+}
+
+function renderServerBackups(body, s) {
+  const list = state.serverBackups || [];
+  const rows = list.map((b) => `
+    <div class="server-backup-row">
+      <div class="server-backup-main">
+        <b>${esc(b.name)}</b>
+        <span class="muted">${b.created_at ? new Date(Number(b.created_at)).toLocaleString() : '时间未知'} · ${formatBytes(b.size)}</span>
+      </div>
+      <div class="server-backup-actions">
+        <button class="btn secondary server-mini-btn" data-backup-restore="${esc(b.name)}">恢复</button>
+        <button class="btn danger server-mini-btn" data-backup-delete="${esc(b.name)}">删除</button>
+      </div>
+    </div>`).join('');
+  body.innerHTML = `
+    <div class="server-files-head">
+      <div>
+        <div class="panel-title">服务器备份</div>
+        <div class="muted">备份包含世界、模组、插件和配置，不包含服务端 jar 与日志。恢复前会自动再备份一次当前状态。</div>
+      </div>
+      <div class="server-files-actions">
+        <button class="btn" id="srv-backup-now">立即备份</button>
+        <button class="btn secondary" id="srv-backup-refresh">刷新</button>
+      </div>
+    </div>
+    <div class="server-backup-list">${rows || '<div class="server-empty-small">还没有备份。点“立即备份”保存当前世界。</div>'}</div>
+    <div class="muted" style="margin-top:10px;">恢复会覆盖同名文件，并清空备份中存在的世界 / 模组 / 插件目录。建议先停止服务器再恢复。</div>`;
+  const now = document.getElementById('srv-backup-now');
+  if (now) now.onclick = async () => {
+    now.disabled = true;
+    now.textContent = '备份中…';
+    try {
+      await call('create_server_backup', { id: s.id });
+      state.serverBackups = await call('list_server_backups', { id: s.id });
+      state.serverBackupsLoaded = true;
+      renderServerTab();
+      toast('服务器备份完成', 3000);
+    } catch (_) {
+      now.disabled = false;
+      now.textContent = '立即备份';
+    }
+  };
+  const refresh = document.getElementById('srv-backup-refresh');
+  if (refresh) refresh.onclick = () => { state.serverBackupsLoaded = false; renderServerTab(); };
+  body.querySelectorAll('[data-backup-restore]').forEach((el) => {
+    el.onclick = async () => {
+      const name = el.dataset.backupRestore;
+      const ok = await askConfirm('恢复这个备份？', `将用 ${name} 覆盖当前世界、模组和配置。恢复前会自动备份当前状态，但仍建议先确认服务器已停止。`, '恢复');
+      if (!ok) return;
+      try {
+        await call('restore_server_backup', { id: s.id, name });
+        state.serverBackupsLoaded = false;
+        state.serverFilesLoaded = { mods: false, plugins: false };
+        state.serverPropsLoaded = false;
+        await loadServers(s.id);
+        toast('备份已恢复', 3500);
+      } catch (_) { /* call 已提示 */ }
+    };
+  });
+  body.querySelectorAll('[data-backup-delete]').forEach((el) => {
+    el.onclick = async () => {
+      const name = el.dataset.backupDelete;
+      const ok = await askConfirm('删除备份？', `将删除 ${name}，无法恢复。`, '删除');
+      if (!ok) return;
+      try {
+        await call('delete_server_backup', { id: s.id, name });
+        state.serverBackups = await call('list_server_backups', { id: s.id });
+        renderServerTab();
+        toast('备份已删除', 2500);
+      } catch (_) { /* call 已提示 */ }
+    };
+  });
 }
 
 function serverLanHtml(s) {
@@ -6724,6 +6948,8 @@ async function openServerCreate() {
       state.serverTab = 'console';
       state.serverPropsLoaded = false;
       state.serverFilesLoaded = { mods: false, plugins: false };
+      state.serverBackupsLoaded = false;
+      state.serverPlayersLoaded = false;
       await loadServers(view.id);
     } catch (_) {
       submit.disabled = false;
@@ -6750,6 +6976,7 @@ async function openServerSettings(s) {
           <div class="field"><label>JVM 参数</label><input id="srv-set-jvm" value="${esc(s.jvm_args || '')}" placeholder="留空使用默认"></div>
           <div class="field"><label>实例 Java 路径（留空自动检测）</label><input id="srv-set-java" value="${esc(s.java || '')}" placeholder="例如 /usr/lib/jvm/java-21/bin/java"></div>
         </div>
+        <label class="server-eula-line"><input type="checkbox" id="srv-set-auto-restart" ${s.auto_restart !== false ? 'checked' : ''}> 服务器异常退出后自动重启（最多连续 3 次，每次等待 5 秒）</label>
         <div class="muted" style="margin-top:12px;">内存和 JVM 参数在下次启动时生效；端口会同步写入 server.properties。</div>
       </div>
       <div class="modal-actions">
@@ -6777,6 +7004,7 @@ async function openServerSettings(s) {
           max_memory_mb: Number(document.getElementById('srv-set-max').value),
           jvm_args: document.getElementById('srv-set-jvm').value,
           java: document.getElementById('srv-set-java').value.trim(),
+          auto_restart: document.getElementById('srv-set-auto-restart').checked,
         },
       });
       Object.assign(s, view.server || view);
@@ -6888,7 +7116,11 @@ async function init() {
       if (status.ready) state.serverWasReady = true;
       if (!status.running) state.serverWasReady = false;
       updateServerStatusUi();
-      if (!status.running && p.exitCode != null && p.exitCode !== 0) {
+      if (p.restarting) {
+        toast(`服务器异常退出，5 秒后自动重启（第 ${p.attempt || 1}/3 次）`, 5000);
+      } else if (p.autoRestartFailed) {
+        toast(p.message || '服务器自动重启失败，请查看控制台日志', 8000);
+      } else if (!status.running && p.exitCode != null && p.exitCode !== 0) {
         toast(`服务器进程已退出（退出码 ${p.exitCode}），请查看控制台日志`, 6000);
       }
     }).catch(() => {});

@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -54,6 +54,13 @@ pub struct ServerInstance {
     pub created_at: String,
     #[serde(default)]
     pub eula: bool,
+    /// 进程异常退出后自动重启（最多连续 3 次）。
+    #[serde(default = "default_auto_restart")]
+    pub auto_restart: bool,
+}
+
+fn default_auto_restart() -> bool {
+    true
 }
 
 /// 运行状态。
@@ -92,6 +99,25 @@ pub struct ServerFile {
     pub size: u64,
     pub enabled: bool,
     pub folder: String,
+}
+
+/// 服务器备份文件。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerBackup {
+    pub name: String,
+    pub size: u64,
+    /// Unix 毫秒时间戳。
+    pub created_at: u64,
+}
+
+/// 玩家管理面板一次返回白名单、OP、封禁和在线玩家。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ServerPlayers {
+    pub whitelist: Vec<String>,
+    pub ops: Vec<String>,
+    pub banned: Vec<String>,
+    pub online: Vec<String>,
+    pub whitelist_enabled: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -135,6 +161,8 @@ pub struct ServerSettings {
     pub jvm_args: Option<String>,
     #[serde(default)]
     pub java: Option<String>,
+    #[serde(default)]
+    pub auto_restart: Option<bool>,
 }
 
 struct ServerProcess {
@@ -145,6 +173,10 @@ struct ServerProcess {
     ready: Arc<AtomicBool>,
     players: Arc<Mutex<BTreeSet<String>>>,
     alive: Arc<AtomicBool>,
+    /// 用户主动停止/删除/强杀时置位，避免被自动重启。
+    stopping: Arc<AtomicBool>,
+    /// 本次启动前已经连续自动重启的次数，用于限制崩溃循环。
+    restart_attempt: u32,
     log_path: PathBuf,
 }
 
@@ -275,8 +307,14 @@ fn view_for(manager: &ServerManager, server: ServerInstance) -> Result<ServerVie
 }
 
 fn managed(manager: &ServerManager, id: &str) -> Result<Option<Arc<ServerProcess>>, String> {
-    Ok(manager
-        .inner
+    managed_map(&manager.inner, id)
+}
+
+fn managed_map(
+    map: &Arc<Mutex<HashMap<String, Arc<ServerProcess>>>>,
+    id: &str,
+) -> Result<Option<Arc<ServerProcess>>, String> {
+    Ok(map
         .lock()
         .map_err(|_| "服务器状态锁损坏".to_string())?
         .get(id)
@@ -493,6 +531,7 @@ pub async fn create_server(
         jvm_args: options.jvm_args.trim().to_string(),
         created_at: now_secs(),
         eula: options.eula,
+        auto_restart: true,
     };
     write_eula(&dir, server.eula)?;
     write_properties(
@@ -1234,6 +1273,7 @@ fn append_log_header(path: &Path, server: &ServerInstance) -> Result<fs::File, S
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
+    rotate_log_if_needed(path);
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -1250,6 +1290,45 @@ fn append_log_header(path: &Path, server: &ServerInstance) -> Result<fs::File, S
     );
     let _ = file.flush();
     Ok(file)
+}
+
+/// latest.log 超过 8MB 时归档，最多保留 5 份，避免长期开服把磁盘写满。
+fn rotate_log_if_needed(path: &Path) {
+    const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
+    const KEEP_ARCHIVES: usize = 5;
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    if meta.len() < MAX_LOG_BYTES {
+        return;
+    }
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    let archive = dir.join(format!("archive-{}.log", now_millis()));
+    let _ = fs::rename(path, &archive);
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut archives = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("archive-") && name.ends_with(".log") {
+                let modified = entry.metadata().ok()?.modified().ok()?;
+                Some((modified, entry.path()))
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    archives.sort_by_key(|(time, _)| *time);
+    while archives.len() > KEEP_ARCHIVES {
+        if let Some((_, old)) = archives.first() {
+            let _ = fs::remove_file(old);
+        }
+        archives.remove(0);
+    }
 }
 
 fn player_event(line: &str) -> Option<(bool, String)> {
@@ -1321,6 +1400,8 @@ fn spawn_monitor(
                 }
             };
             let Some(code) = exited else { continue };
+            let intentional = proc.stopping.load(Ordering::SeqCst);
+            let was_ready = proc.ready.load(Ordering::SeqCst);
             proc.alive.store(false, Ordering::SeqCst);
             if let Ok(mut stdin) = proc.stdin.lock() {
                 stdin.take();
@@ -1345,6 +1426,54 @@ fn spawn_monitor(
                 player_count: 0,
                 log_path: proc.log_path.to_string_lossy().into_owned(),
             };
+            let auto_restart = load_server(&id).map(|s| s.auto_restart).unwrap_or(false);
+            if !intentional && auto_restart && code != Some(0) {
+                let next_attempt = if was_ready {
+                    1
+                } else {
+                    proc.restart_attempt.saturating_add(1)
+                };
+                if next_attempt <= 3 {
+                    let _ = app.emit(
+                        "server-status",
+                        serde_json::json!({
+                            "id": id,
+                            "status": status.clone(),
+                            "exitCode": code,
+                            "restarting": true,
+                            "attempt": next_attempt,
+                        }),
+                    );
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    let result =
+                        start_server_inner(app.clone(), id.clone(), manager.clone(), next_attempt)
+                            .await;
+                    if let Err(err) = result {
+                        let _ = app.emit(
+                            "server-status",
+                            serde_json::json!({
+                                "id": id,
+                                "status": status.clone(),
+                                "exitCode": code,
+                                "autoRestartFailed": true,
+                                "message": format!("自动重启失败：{err}"),
+                            }),
+                        );
+                    }
+                    break;
+                }
+                let _ = app.emit(
+                    "server-status",
+                    serde_json::json!({
+                        "id": id,
+                        "status": status,
+                        "exitCode": code,
+                        "autoRestartFailed": true,
+                        "message": "服务器连续崩溃 3 次，已停止自动重启。请查看日志排查。",
+                    }),
+                );
+                break;
+            }
             let _ = app.emit(
                 "server-status",
                 serde_json::json!({"id": id, "status": status, "exitCode": code}),
@@ -1361,10 +1490,19 @@ pub async fn start_server(
     id: String,
     manager: State<'_, ServerManager>,
 ) -> Result<ServerStatus, String> {
+    start_server_inner(app, id, manager.inner.clone(), 0).await
+}
+
+async fn start_server_inner(
+    app: tauri::AppHandle,
+    id: String,
+    manager: Arc<Mutex<HashMap<String, Arc<ServerProcess>>>>,
+    restart_attempt: u32,
+) -> Result<ServerStatus, String> {
     let server = load_server(&id)?;
     let dir = server_dir(&id)?;
-    if managed(&manager, &id)?.is_some_and(|p| p.alive.load(Ordering::SeqCst)) {
-        return Ok(status_for(managed(&manager, &id)?.as_ref()));
+    if managed_map(&manager, &id)?.is_some_and(|p| p.alive.load(Ordering::SeqCst)) {
+        return Ok(status_for(managed_map(&manager, &id)?.as_ref()));
     }
     if !server.eula || !eula_accepted(&dir) {
         return Err("请先在服务器设置里同意 Minecraft EULA".into());
@@ -1448,6 +1586,7 @@ pub async fn start_server(
     let ready = Arc::new(AtomicBool::new(false));
     let players = Arc::new(Mutex::new(BTreeSet::new()));
     let alive = Arc::new(AtomicBool::new(true));
+    let stopping = Arc::new(AtomicBool::new(false));
     let proc = Arc::new(ServerProcess {
         child: Arc::new(Mutex::new(child)),
         stdin: Arc::new(Mutex::new(stdin)),
@@ -1456,10 +1595,11 @@ pub async fn start_server(
         ready: ready.clone(),
         players: players.clone(),
         alive: alive.clone(),
+        stopping,
+        restart_attempt,
         log_path: log_path.clone(),
     });
     manager
-        .inner
         .lock()
         .map_err(|_| "服务器状态锁损坏".to_string())?
         .insert(id.clone(), proc.clone());
@@ -1482,7 +1622,7 @@ pub async fn start_server(
         ready,
         players,
     );
-    spawn_monitor(manager.inner.clone(), id.clone(), proc.clone(), app.clone());
+    spawn_monitor(manager.clone(), id.clone(), proc.clone(), app.clone());
 
     let status = status_for(Some(&proc));
     let _ = app.emit("server-status", serde_json::json!({"id": id, "status": status}));
@@ -1498,6 +1638,7 @@ pub async fn stop_server(id: String, manager: State<'_, ServerManager>) -> Resul
     if !proc.alive.load(Ordering::SeqCst) {
         return Ok(());
     }
+    proc.stopping.store(true, Ordering::SeqCst);
     if let Ok(mut stdin) = proc.stdin.lock()
         && let Some(stdin) = stdin.as_mut()
     {
@@ -1526,6 +1667,7 @@ pub async fn kill_server(id: String, manager: State<'_, ServerManager>) -> Resul
     let Some(proc) = managed(&manager, &id)? else {
         return Ok(());
     };
+    proc.stopping.store(true, Ordering::SeqCst);
     if let Ok(mut child) = proc.child.lock() {
         let _ = child.kill();
     }
@@ -1550,22 +1692,36 @@ pub fn send_server_command(
     if command.is_empty() {
         return Ok(());
     }
-    if command.contains(['\r', '\n']) {
-        return Err("命令不能包含换行".into());
-    }
-    let mut stdin = proc.stdin.lock().map_err(|_| "控制台锁损坏".to_string())?;
-    let stdin = stdin.as_mut().ok_or("服务器标准输入不可用")?;
-    writeln!(stdin, "{command}").map_err(|e| format!("发送命令失败：{e}"))?;
-    stdin.flush().map_err(|e| format!("发送命令失败：{e}"))
+    write_server_command(&proc, command)
 }
 
-/// 读取控制台日志尾部。
+/// 读取控制台日志尾部。只读取文件末尾，避免大日志整文件进内存。
 #[tauri::command]
 pub fn get_server_log(id: String, limit: Option<usize>) -> Result<Vec<String>, String> {
     let dir = server_dir(&id)?;
     let path = dir.join("logs").join("latest.log");
-    let text = fs::read_to_string(path).unwrap_or_default();
     let limit = limit.unwrap_or(300).clamp(1, 5000);
+    let mut file = match fs::File::open(&path) {
+        Ok(file) => file,
+        Err(_) => return Ok(Vec::new()),
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    // 每行按 2KB 预留，最多回读 2MB，足够覆盖 5000 行控制台输出。
+    let max_bytes = (limit as u64)
+        .saturating_mul(2048)
+        .clamp(64 * 1024, 2 * 1024 * 1024);
+    let start = len.saturating_sub(max_bytes);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start))
+            .map_err(|e| format!("读取日志失败：{e}"))?;
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| format!("读取日志失败：{e}"))?;
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if start > 0 && let Some(pos) = text.find('\n') {
+        text = text[pos + 1..].to_string();
+    }
     let mut lines = text.lines().rev().take(limit).map(String::from).collect::<Vec<_>>();
     lines.reverse();
     Ok(lines)
@@ -1577,6 +1733,532 @@ pub fn clear_server_log(id: String) -> Result<(), String> {
     let dir = server_dir(&id)?;
     let path = dir.join("logs").join("latest.log");
     fs::write(path, "").map_err(|e| format!("清空日志失败：{e}"))
+}
+
+fn backup_dir(id: &str) -> Result<PathBuf, String> {
+    let dir = server_dir(id)?.join("backups");
+    fs::create_dir_all(&dir).map_err(|e| format!("创建备份目录失败：{e}"))?;
+    Ok(dir)
+}
+
+fn validate_backup_name(name: &str) -> Result<(), String> {
+    if !name.starts_with("backup-")
+        || !name.ends_with(".zip")
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+    {
+        return Err("备份文件名不合法".into());
+    }
+    Ok(())
+}
+
+fn backup_excluded(name: &str) -> bool {
+    matches!(
+        name,
+        "backups"
+            | "logs"
+            | "libraries"
+            | "versions"
+            | "cache"
+            | "crash-reports"
+            | "server.jar"
+            | "server.json"
+    )
+}
+
+fn zip_server_dir(
+    zip: &mut zip::ZipWriter<fs::File>,
+    root: &Path,
+    dir: &Path,
+) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("读取备份目录失败：{e}"))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if dir == root && backup_excluded(&name) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(root)
+            .map_err(|_| "备份路径异常".to_string())?
+            .to_string_lossy()
+            .replace('\\', "/");
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        if meta.is_dir() {
+            zip.add_directory(format!("{rel}/"), opts)
+                .map_err(|e| format!("写入备份目录失败：{e}"))?;
+            zip_server_dir(zip, root, &path)?;
+        } else if meta.is_file() {
+            zip.start_file(rel, opts)
+                .map_err(|e| format!("写入备份失败：{e}"))?;
+            let mut file = fs::File::open(&path)
+                .map_err(|e| format!("读取备份文件失败：{e}"))?;
+            std::io::copy(&mut file, zip).map_err(|e| format!("写入备份失败：{e}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn create_server_backup_inner(id: &str) -> Result<ServerBackup, String> {
+    let dir = server_dir(id)?;
+    let backups = backup_dir(id)?;
+    let name = format!("backup-{}.zip", now_millis());
+    let path = backups.join(&name);
+    let file = fs::File::create(&path).map_err(|e| format!("创建备份失败：{e}"))?;
+    let mut zip = zip::ZipWriter::new(file);
+    if let Err(err) = zip_server_dir(&mut zip, &dir, &dir) {
+        drop(zip);
+        let _ = fs::remove_file(&path);
+        return Err(err);
+    }
+    zip.finish().map_err(|e| format!("完成备份失败：{e}"))?;
+    let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    Ok(ServerBackup {
+        name,
+        size,
+        created_at: now_millis() as u64,
+    })
+}
+
+/// 列出服务器备份。
+#[tauri::command]
+pub fn list_server_backups(id: String) -> Result<Vec<ServerBackup>, String> {
+    let dir = backup_dir(&id)?;
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|e| format!("读取备份目录失败：{e}"))?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if validate_backup_name(&name).is_err() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let created_at = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        out.push(ServerBackup {
+            name,
+            size: meta.len(),
+            created_at,
+        });
+    }
+    out.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+    Ok(out)
+}
+
+/// 立即备份一次服务器（世界、模组、插件、配置；不含服务端 jar 和日志）。
+#[tauri::command]
+pub fn create_server_backup(id: String) -> Result<ServerBackup, String> {
+    create_server_backup_inner(&id)
+}
+
+/// 删除一个服务器备份。
+#[tauri::command]
+pub fn delete_server_backup(id: String, name: String) -> Result<(), String> {
+    validate_backup_name(&name)?;
+    let path = backup_dir(&id)?.join(name);
+    if !path.exists() {
+        return Ok(());
+    }
+    fs::remove_file(path).map_err(|e| format!("删除备份失败：{e}"))
+}
+
+fn restore_skip_name(name: &str) -> bool {
+    backup_excluded(name)
+}
+
+/// 从备份恢复。恢复前会自动再备份一次当前状态；运行中的服务器必须先停止。
+#[tauri::command]
+pub async fn restore_server_backup(
+    id: String,
+    name: String,
+    manager: State<'_, ServerManager>,
+) -> Result<ServerView, String> {
+    validate_backup_name(&name)?;
+    let dir = server_dir(&id)?;
+    if let Some(proc) = managed(&manager, &id)?
+        && proc.alive.load(Ordering::SeqCst)
+    {
+        return Err("请先停止服务器，再恢复备份".into());
+    }
+    let path = backup_dir(&id)?.join(&name);
+    if !path.exists() {
+        return Err("备份文件不存在".into());
+    }
+    // 恢复前先保存当前状态，避免误操作丢世界。
+    create_server_backup_inner(&id)?;
+    let file = fs::File::open(&path).map_err(|e| format!("打开备份失败：{e}"))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("解析备份失败：{e}"))?;
+    let mut names = Vec::new();
+    for i in 0..archive.len() {
+        if let Ok(entry) = archive.by_index(i)
+            && let Ok(name) = entry.name()
+        {
+            names.push(name.to_string());
+        }
+    }
+    // 备份里包含的顶层目录先清空，避免旧世界/旧模组残留。
+    for top in [
+        "world",
+        "world_nether",
+        "world_the_end",
+        "mods",
+        "plugins",
+        "config",
+        "defaultconfigs",
+    ] {
+        let prefix = format!("{top}/");
+        if names.iter().any(|n| n == top || n.starts_with(&prefix)) {
+            let target = dir.join(top);
+            if target.exists() {
+                fs::remove_dir_all(&target)
+                    .map_err(|e| format!("清理旧目录 {top} 失败：{e}"))?;
+            }
+        }
+    }
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("读取备份条目失败：{e}"))?;
+        let Some(rel) = entry.enclosed_name() else {
+            continue;
+        };
+        let Some(first) = rel.components().next() else {
+            continue;
+        };
+        let first = first.as_os_str().to_string_lossy();
+        if restore_skip_name(&first) {
+            continue;
+        }
+        let target = dir.join(&rel);
+        if entry.is_dir() {
+            fs::create_dir_all(&target).map_err(|e| format!("创建目录失败：{e}"))?;
+        } else {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
+            }
+            let mut out = fs::File::create(&target)
+                .map_err(|e| format!("写入恢复文件失败：{e}"))?;
+            std::io::copy(&mut entry, &mut out)
+                .map_err(|e| format!("写入恢复文件失败：{e}"))?;
+        }
+    }
+    view_for(&manager, load_server(&id)?)
+}
+
+fn validate_player_name(name: &str) -> Result<(), String> {
+    let count = name.chars().count();
+    if !(1..=16).contains(&count)
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err("玩家名只能包含字母、数字和下划线，长度 1–16".into());
+    }
+    Ok(())
+}
+
+fn read_json_names(path: &Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    let Some(list) = value.as_array() else {
+        return Vec::new();
+    };
+    let mut out = list
+        .iter()
+        .filter_map(|item| item.get("name").and_then(|v| v.as_str()))
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    out.sort_by_key(|name| name.to_ascii_lowercase());
+    out.dedup();
+    out
+}
+
+fn read_property_bool(dir: &Path, key: &str) -> bool {
+    let Ok(text) = fs::read_to_string(dir.join("server.properties")) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let line = line.trim();
+        line.split_once('=')
+            .is_some_and(|(k, v)| k.trim() == key && v.trim().eq_ignore_ascii_case("true"))
+    })
+}
+
+fn read_server_players_inner(
+    id: &str,
+    manager: &ServerManager,
+) -> Result<ServerPlayers, String> {
+    let dir = server_dir(id)?;
+    let online = managed(manager, id)?
+        .map(|p| {
+            p.players
+                .lock()
+                .map(|set| set.iter().cloned().collect::<Vec<_>>())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    Ok(ServerPlayers {
+        whitelist: read_json_names(&dir.join("whitelist.json")),
+        ops: read_json_names(&dir.join("ops.json")),
+        banned: read_json_names(&dir.join("banned-players.json")),
+        online,
+        whitelist_enabled: read_property_bool(&dir, "white-list"),
+    })
+}
+
+/// 读取白名单、OP、封禁与在线玩家。
+#[tauri::command]
+pub fn get_server_players(
+    id: String,
+    manager: State<'_, ServerManager>,
+) -> Result<ServerPlayers, String> {
+    read_server_players_inner(&id, &manager)
+}
+
+fn write_player_entries(path: &Path, list: Vec<serde_json::Value>) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(&serde_json::Value::Array(list))
+        .map_err(|e| format!("生成玩家配置失败：{e}"))?;
+    fs::write(path, text + "\n").map_err(|e| format!("保存玩家配置失败：{e}"))
+}
+
+fn read_player_entries(path: &Path) -> Result<Vec<serde_json::Value>, String> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let text = fs::read_to_string(path).map_err(|e| format!("读取玩家配置失败：{e}"))?;
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("玩家配置损坏：{e}"))?;
+    Ok(value.as_array().cloned().unwrap_or_default())
+}
+
+fn upsert_player_entry(
+    path: &Path,
+    name: &str,
+    uuid: &str,
+    extra: serde_json::Value,
+) -> Result<(), String> {
+    let mut list = read_player_entries(path)?;
+    list.retain(|item| {
+        item.get("name")
+            .and_then(|v| v.as_str())
+            .map(|n| !n.eq_ignore_ascii_case(name))
+            .unwrap_or(true)
+    });
+    let mut entry = serde_json::json!({"uuid": uuid, "name": name});
+    if let (Some(obj), Some(extra)) = (entry.as_object_mut(), extra.as_object()) {
+        for (key, value) in extra {
+            obj.insert(key.clone(), value.clone());
+        }
+    }
+    list.push(entry);
+    write_player_entries(path, list)
+}
+
+fn remove_player_entry(path: &Path, name: &str) -> Result<(), String> {
+    let mut list = read_player_entries(path)?;
+    list.retain(|item| {
+        item.get("name")
+            .and_then(|v| v.as_str())
+            .map(|n| !n.eq_ignore_ascii_case(name))
+            .unwrap_or(true)
+    });
+    write_player_entries(path, list)
+}
+
+fn offline_uuid(name: &str) -> String {
+    let digest = md5::compute(format!("OfflinePlayer:{name}"));
+    let mut bytes = digest.0;
+    bytes[6] = (bytes[6] & 0x0f) | 0x30;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+fn dashed_uuid(raw: &str) -> Option<String> {
+    let hex = raw.replace('-', "");
+    if hex.len() != 32 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    ))
+}
+
+async fn mojang_uuid(name: &str) -> Result<String, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .user_agent("MCWeatherLauncher/player-manager")
+        .build()
+        .map_err(|e| format!("创建请求失败：{e}"))?;
+    let url = format!("https://api.mojang.com/users/profiles/minecraft/{name}");
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("查询正版 UUID 失败：{e}"))?;
+    if !resp.status().is_success() {
+        return Err("找不到这个正版玩家名，请检查拼写；也可以启动服务器后用控制台添加".into());
+    }
+    let value: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析正版 UUID 失败：{e}"))?;
+    value
+        .get("id")
+        .and_then(|v| v.as_str())
+        .and_then(dashed_uuid)
+        .ok_or_else(|| "正版 UUID 格式异常".to_string())
+}
+
+fn write_server_command(proc: &ServerProcess, command: &str) -> Result<(), String> {
+    let command = command.trim();
+    if command.is_empty() {
+        return Ok(());
+    }
+    if command.contains(['\r', '\n']) {
+        return Err("命令不能包含换行".into());
+    }
+    let mut stdin = proc.stdin.lock().map_err(|_| "控制台锁损坏".to_string())?;
+    let stdin = stdin.as_mut().ok_or("服务器标准输入不可用")?;
+    writeln!(stdin, "{command}").map_err(|e| format!("发送命令失败：{e}"))?;
+    stdin.flush().map_err(|e| format!("发送命令失败：{e}"))
+}
+
+/// 玩家管理：白名单、OP、封禁。运行中走服务器命令，停止时直接改 JSON。
+#[tauri::command]
+pub async fn server_player_action(
+    id: String,
+    action: String,
+    name: String,
+    reason: Option<String>,
+    manager: State<'_, ServerManager>,
+) -> Result<ServerPlayers, String> {
+    let name = name.trim();
+    validate_player_name(name)?;
+    let server = load_server(&id)?;
+    let dir = server_dir(&id)?;
+    if let Some(proc) = managed(&manager, &id)?
+        && proc.alive.load(Ordering::SeqCst)
+    {
+        let command = match action.as_str() {
+            "whitelist_add" => format!("whitelist add {name}"),
+            "whitelist_remove" => format!("whitelist remove {name}"),
+            "op" => format!("op {name}"),
+            "deop" => format!("deop {name}"),
+            "ban" => {
+                let reason = reason.unwrap_or_default().replace(['\r', '\n'], " ");
+                if reason.trim().is_empty() {
+                    format!("ban {name}")
+                } else {
+                    format!("ban {name} {}", reason.trim())
+                }
+            }
+            "unban" => format!("pardon {name}"),
+            other => return Err(format!("不支持的玩家操作：{other}")),
+        };
+        write_server_command(&proc, &command)?;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        return read_server_players_inner(&id, &manager);
+    }
+    match action.as_str() {
+        "whitelist_remove" => remove_player_entry(&dir.join("whitelist.json"), name)?,
+        "deop" => remove_player_entry(&dir.join("ops.json"), name)?,
+        "unban" => remove_player_entry(&dir.join("banned-players.json"), name)?,
+        "whitelist_add" | "op" | "ban" => {
+            let uuid = if server.online_mode {
+                mojang_uuid(name).await?
+            } else {
+                offline_uuid(name)
+            };
+            match action.as_str() {
+                "whitelist_add" => upsert_player_entry(
+                    &dir.join("whitelist.json"),
+                    name,
+                    &uuid,
+                    serde_json::json!({}),
+                )?,
+                "op" => upsert_player_entry(
+                    &dir.join("ops.json"),
+                    name,
+                    &uuid,
+                    serde_json::json!({"level": 4, "bypassesPlayerLimit": false}),
+                )?,
+                "ban" => {
+                    let reason = reason.unwrap_or_default().replace(['\r', '\n'], " ");
+                    let reason = if reason.trim().is_empty() {
+                        "Banned by an operator".to_string()
+                    } else {
+                        reason.trim().to_string()
+                    };
+                    upsert_player_entry(
+                        &dir.join("banned-players.json"),
+                        name,
+                        &uuid,
+                        serde_json::json!({
+                            "created": chrono::Local::now().format("%Y-%m-%d %H:%M:%S %z").to_string(),
+                            "source": "Server",
+                            "expires": "forever",
+                            "reason": reason,
+                        }),
+                    )?;
+                }
+                _ => {}
+            }
+        }
+        other => return Err(format!("不支持的玩家操作：{other}")),
+    }
+    read_server_players_inner(&id, &manager)
+}
+
+/// 开启/关闭白名单；会同步 server.properties，运行中同时发给服务器。
+#[tauri::command]
+pub fn set_server_whitelist(
+    id: String,
+    enabled: bool,
+    manager: State<'_, ServerManager>,
+) -> Result<ServerPlayers, String> {
+    let dir = server_dir(&id)?;
+    let mut props = BTreeMap::new();
+    props.insert("white-list".to_string(), enabled.to_string());
+    merge_properties(&dir, &props)?;
+    if let Some(proc) = managed(&manager, &id)?
+        && proc.alive.load(Ordering::SeqCst)
+    {
+        write_server_command(&proc, if enabled { "whitelist on" } else { "whitelist off" })?;
+    }
+    read_server_players_inner(&id, &manager)
 }
 
 /// 读取 server.properties，按文件顺序返回键值。
@@ -1718,6 +2400,9 @@ pub fn update_server(
     if let Some(java) = settings.java {
         server.java = java.trim().to_string();
     }
+    if let Some(auto_restart) = settings.auto_restart {
+        server.auto_restart = auto_restart;
+    }
     if !props.is_empty() {
         merge_properties(&dir, &props)?;
     }
@@ -1746,6 +2431,7 @@ pub async fn delete_server(id: String, manager: State<'_, ServerManager>) -> Res
     if let Some(proc) = managed(&manager, &id)?
         && proc.alive.load(Ordering::SeqCst)
     {
+        proc.stopping.store(true, Ordering::SeqCst);
         let _ = proc.stdin.lock().map(|mut stdin| {
             if let Some(stdin) = stdin.as_mut() {
                 let _ = stdin.write_all(b"stop\n");
@@ -2054,4 +2740,81 @@ mod tests {
         assert!(!status.running);
         assert_eq!(status.player_count, 0);
     }
+    #[test]
+    fn offline_uuid_matches_minecraft_algorithm() {
+        assert_eq!(
+            offline_uuid("Notch"),
+            "b50ad385-829d-3141-a216-7e7d7539ba7f"
+        );
+        assert_eq!(
+            offline_uuid("TaijiSectLeader"),
+            "d1a13ee6-b857-3857-9123-cfeeed9aa3a8"
+        );
+    }
+
+    #[test]
+    fn dashed_uuid_formats_and_rejects_bad_input() {
+        assert_eq!(
+            dashed_uuid("b50ad385829d3141a2167e7d7539ba7f").as_deref(),
+            Some("b50ad385-829d-3141-a216-7e7d7539ba7f")
+        );
+        assert!(dashed_uuid("not-a-uuid").is_none());
+    }
+
+    #[test]
+    fn player_json_upsert_and_remove() {
+        let dir = std::env::temp_dir().join(format!("mcw-player-test-{}", now_millis()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("whitelist.json");
+        upsert_player_entry(
+            &path,
+            "Steve",
+            "5627dd98-e6be-3c21-b8a8-e92344183641",
+            serde_json::json!({}),
+        )
+        .unwrap();
+        upsert_player_entry(
+            &path,
+            "Steve",
+            "5627dd98-e6be-3c21-b8a8-e92344183641",
+            serde_json::json!({}),
+        )
+        .unwrap();
+        assert_eq!(read_json_names(&path), vec!["Steve".to_string()]);
+        remove_player_entry(&path, "steve").unwrap();
+        assert!(read_json_names(&path).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_zip_skips_logs_and_server_jar() {
+        let root = std::env::temp_dir().join(format!("mcw-backup-test-{}", now_millis()));
+        fs::create_dir_all(root.join("world")).unwrap();
+        fs::create_dir_all(root.join("mods")).unwrap();
+        fs::create_dir_all(root.join("logs")).unwrap();
+        fs::create_dir_all(root.join("backups")).unwrap();
+        fs::write(root.join("world/level.dat"), b"level").unwrap();
+        fs::write(root.join("mods/a.jar"), b"jar").unwrap();
+        fs::write(root.join("logs/latest.log"), b"log").unwrap();
+        fs::write(root.join("server.jar"), b"server").unwrap();
+        fs::write(root.join("backups/old.zip"), b"old").unwrap();
+        let zip_path = root.join("test.zip");
+        let file = fs::File::create(&zip_path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        zip_server_dir(&mut zip, &root, &root).unwrap();
+        zip.finish().unwrap();
+        let file = fs::File::open(&zip_path).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let mut names = Vec::new();
+        for i in 0..archive.len() {
+            names.push(archive.by_index(i).unwrap().name().unwrap().to_string());
+        }
+        assert!(names.iter().any(|n| n == "world/level.dat"));
+        assert!(names.iter().any(|n| n == "mods/a.jar"));
+        assert!(!names.iter().any(|n| n.starts_with("logs/")));
+        assert!(!names.iter().any(|n| n == "server.jar"));
+        assert!(!names.iter().any(|n| n.starts_with("backups/")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
 }

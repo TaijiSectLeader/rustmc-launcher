@@ -1,5 +1,16 @@
 # MC Weather Launcher
 
+## 0.9.9 更新
+
+- 服务器新增「备份」标签：一键把世界、模组、插件和配置打包成 zip，列表显示时间与大小，可恢复或删除；备份不包含日志、依赖库和 `server.jar`。
+- 恢复备份前会自动再备份一次当前状态，并清空备份中存在的世界、模组、插件和配置目录再解压；服务器运行中拒绝恢复，避免半写入。
+- 服务器新增「玩家」标签：白名单、管理员 OP、封禁名单三栏可视化管理，支持添加 / 移除、封禁原因、白名单总开关。
+- 玩家操作在服务器运行中通过控制台命令执行，停止时直接读写 `whitelist.json` / `ops.json` / `banned-players.json`；正版模式查询 Mojang UUID，离线模式使用离线 UUID。
+- 服务器运行设置新增「异常退出后自动重启」：非主动停止时最多连续重启 3 次，每次等待 5 秒；界面会提示正在重启第几次，失败或超限时给出原因。
+- 控制台改为增量渲染，只追加新日志行，长时间开服不再越用越卡；清空显示仍会完整重绘。
+- 读取服务器日志改为从文件末尾回读（最多 2MB），大日志不再整份读入；`latest.log` 超过 8MB 自动轮转为 `logs/archive-*.log`，最多保留 5 份。
+- README 同步服务器在线模组、Forge / NeoForge / Quilt 服务端自动安装等已实现能力。
+
 ## 0.9.8 更新
 
 - 微软正版登录默认改为「系统公共浏览器 + 一次性设备码」，不再打开启动器内嵌 WebView。默认使用微软官方 Minecraft 公共客户端的 v1 Live Connect 设备码接口，授权页显示 “Minecraft”，不会出现 HMCL 等第三方启动器名称。
@@ -326,12 +337,11 @@ base64 -w0 codesign.pfx > codesign.pfx.b64
 
 ## 数据目录
 
-`~/.config/mcweather-launcher/`（Windows 为 `%APPDATA%\mcweather-launcher`，macOS 为 `~/Library/Application Support/mcweather-launcher`）：`versions/`、`libraries/`、`assets/`、`jre/`、`logs/`、`skins/`、`lan/core/`、`servers/`、`launcher.json`、`accounts.json`。`lan/core/` 存放联机内核，`lan/core.log` 是内核启动日志；`servers/<id>/` 是独立服务端目录，含 `server.jar`、`server.properties`、`eula.txt`、`mods/`、`plugins/`、`logs/` 和世界。
+`~/.config/mcweather-launcher/`（Windows 为 `%APPDATA%\mcweather-launcher`，macOS 为 `~/Library/Application Support/mcweather-launcher`）：`versions/`、`libraries/`、`assets/`、`jre/`、`logs/`、`skins/`、`lan/core/`、`servers/`、`launcher.json`、`accounts.json`。`lan/core/` 存放联机内核，`lan/core.log` 是内核启动日志；`servers/<id>/` 是独立服务端目录，含 `server.jar`、`server.properties`、`eula.txt`、`mods/`、`plugins/`、`logs/`、`backups/` 和世界。
 
 ## 尚未接入
 
 - Fabric / Quilt + OptiFine 的组合整合包安装（需要 OptiFabric 兼容层；Forge / 原版 + OptiFine 已在 0.8.2 支持）
-- Forge / NeoForge / Quilt 服务端的自动安装（当前请选「自定义 server.jar」）
-- 服务器模组 / 插件的 Modrinth / CurseForge 在线安装（当前只支持本地 jar）
 - 服务器端口自动递增、防火墙规则提示与 RCON 管理
+- 定时备份与备份云同步（当前只支持手动立即备份）
 - Windows / macOS 产物签名：没有可用证书，SmartScreen 与 Gatekeeper 会提示

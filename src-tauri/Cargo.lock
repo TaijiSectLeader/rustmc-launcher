@@ -414,8 +414,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
 dependencies = [
  "iana-time-zone",
+ "js-sys",
  "num-traits",
  "serde",
+ "wasm-bindgen",
  "windows-link 0.2.1",
 ]
 
@@ -2122,15 +2124,17 @@ dependencies = [
 
 [[package]]
 name = "mc-weather-launcher"
-version = "0.9.8"
+version = "0.9.9"
 dependencies = [
  "aes-gcm",
  "anyhow",
  "base64 0.22.1",
+ "chrono",
  "dirs",
  "flate2",
  "futures",
  "hex",
+ "md5",
  "rand",
  "reqwest",
  "serde",
@@ -2147,6 +2151,12 @@ dependencies = [
  "toml 0.8.23",
  "zip",
 ]
+
+[[package]]
+name = "md5"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ebb8d8732c6a6df3d8f032a82911cfc747e00efb95cc46e8d0acd5b5b88570c"
 
 [[package]]
 name = "memchr"
