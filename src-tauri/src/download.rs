@@ -9,6 +9,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures::StreamExt;
 use sha1::{Digest, Sha1};
@@ -19,6 +20,8 @@ const SEG_MIN_SIZE: u64 = 1024 * 1024;
 const SEG_MIN_CHUNK: u64 = 256 * 1024;
 /// 线程数硬上限，与设置页保持一致。
 pub const MAX_THREADS: usize = 256;
+/// 下载临时目录序号，保证同一纳秒内并发下载也不会共用目录。
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 把线程数收敛到合法区间。
 pub fn clamp_threads(threads: usize) -> usize {
@@ -410,7 +413,8 @@ pub async fn fetch_to_file_any(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let temp_dir = parent.join(format!(".mcw-dl-{}-{stamp}", std::process::id()));
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_dir = parent.join(format!(".mcw-dl-{}-{stamp}-{seq}", std::process::id()));
     fs::create_dir_all(&temp_dir).map_err(|e| format!("创建下载临时目录失败：{e}"))?;
     let file_name = dest
         .file_name()

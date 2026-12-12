@@ -1581,10 +1581,10 @@ async function openContentManager(instanceId, initialKind = 'mod') {
   };
 
   const updateSelectionUi = () => {
-    const checks = list.querySelectorAll('[data-check]');
-    const total = checks.length;
+    // 虚拟滚动时 DOM 里只有可视区的行，计数和全选状态必须按完整列表算。
+    const total = isLog() ? 0 : currentItems.length;
     selCount.textContent = selected.size ? `已选 ${selected.size} / ${total} 项` : (total ? `共 ${total} 项` : '');
-    selectAllBtn.textContent = total > 0 && selected.size === total ? '取消全选' : '全选';
+    selectAllBtn.textContent = total > 0 && selected.size >= total ? '取消全选' : '全选';
     selectAllBtn.classList.toggle('hidden', isLog());
     const disabled = batchBusy || selected.size === 0;
     batchEnable.disabled = disabled;
@@ -1880,7 +1880,7 @@ async function openContentManager(instanceId, initialKind = 'mod') {
     };
   });
   selectAllBtn.onclick = () => {
-    const all = currentItems.length > 0 && selected.size === currentItems.length;
+    const all = currentItems.length > 0 && currentItems.every((it) => selected.has(it.name));
     selected.clear();
     if (!all) currentItems.forEach((it) => selected.add(it.name));
     list.querySelectorAll('[data-check]').forEach((cb) => { cb.checked = !all; });
@@ -5257,6 +5257,7 @@ async function renderJava(view) {
         <button class="btn" id="java-dl-8" style="width:auto;">下载 JRE 8</button>
         <button class="btn" id="java-dl-17" style="width:auto;">下载 JRE 17</button>
         <button class="btn" id="java-dl-21" style="width:auto;">下载 JRE 21</button>
+        <button class="btn" id="java-dl-25" style="width:auto;">下载 JRE 25</button>
       </div>
       <div class="entry-list" id="java-list"><div class="loading-text">正在检测…</div></div>
     </div>`;
@@ -5298,6 +5299,7 @@ async function renderJava(view) {
   $('#java-dl-8').onclick = dl(8);
   $('#java-dl-17').onclick = dl(17);
   $('#java-dl-21').onclick = dl(21);
+  $('#java-dl-25').onclick = dl(25);
   refresh();
 }
 

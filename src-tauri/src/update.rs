@@ -225,6 +225,7 @@ async fn try_differential_download(
         || map.version != BLOCKMAP_VERSION
         || map.sha256.len() != 64
         || map.block_size == 0
+        || map.block_size > 16 * 1024 * 1024
         || map.blocks.is_empty()
     {
         return Ok(false);
@@ -593,7 +594,19 @@ fn arch_tokens() -> &'static [&'static str] {
     }
 }
 
+fn is_aux_asset(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".blockmap") || lower.ends_with(".sha256") || lower.ends_with(".sig")
+}
+
 fn pick_asset(assets: &[GhAsset]) -> Option<(GhAsset, String)> {
+    // `.blockmap` 等辅助文件和安装包同名（xxx.AppImage.blockmap），必须先排除，
+    // 否则更新时可能把索引文件当成安装包下载。
+    let assets: Vec<GhAsset> = assets
+        .iter()
+        .filter(|a| !is_aux_asset(&a.name))
+        .cloned()
+        .collect();
     let arch = arch_tokens();
     let matching_arch = |name: &str| {
         if arch.is_empty() {
@@ -1024,6 +1037,27 @@ pub fn install_launcher_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ignores_blockmap_assets_when_picking_installer() {
+        assert!(is_aux_asset("MC.Weather.Launcher_0.10.0_amd64.AppImage.blockmap"));
+        assert!(is_aux_asset("MC.Weather.Launcher_0.10.0_x64-setup.exe.sha256"));
+        assert!(!is_aux_asset("MC.Weather.Launcher_0.10.0_amd64.AppImage"));
+        let assets = vec![
+            GhAsset {
+                name: "MC.Weather.Launcher_0.10.0_amd64.AppImage.blockmap".into(),
+                size: 100,
+                browser_download_url: "https://github.com/x/y.blockmap".into(),
+            },
+            GhAsset {
+                name: "MC.Weather.Launcher_0.10.0_amd64.AppImage".into(),
+                size: 90_000_000,
+                browser_download_url: "https://github.com/x/y.AppImage".into(),
+            },
+        ];
+        let picked = pick_asset(&assets).expect("应选中安装包");
+        assert_eq!(picked.0.name, "MC.Weather.Launcher_0.10.0_amd64.AppImage");
+    }
 
     #[test]
     fn blockmap_parses_and_indexes_old_blocks() {
