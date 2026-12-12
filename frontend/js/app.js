@@ -2527,6 +2527,8 @@ async function addAccountDialog() {
   stopMsPoll();
   const cfg = state.config || {};
   const customClientId = (cfg.microsoft_client_id || '').trim();
+  // 官方公共客户端 ID 即使被显式填进设置，也仍然走设备码，不当作自定义 Azure 应用。
+  const hasCustomClientId = !!customClientId && customClientId !== '00000000402b5328';
 
   const mask = document.createElement('div');
   mask.id = 'modal-mask';
@@ -2565,7 +2567,11 @@ async function addAccountDialog() {
         </div>
 
         <div class="acc-pane hidden" data-pane="microsoft">
-          <div class="dim">点击「微软登录」会打开启动器内的微软官方授权页；默认显示 “Minecraft”，授权后自动返回，无需输入密码。</div>
+          <div class="dim">
+            ${hasCustomClientId
+              ? '点击「微软登录」会用系统默认浏览器打开微软官方授权页，授权完成后自动回到启动器；不会使用启动器内嵌浏览器。'
+              : '点击「微软登录」会用系统默认浏览器打开微软官方页面，并显示一次性代码；输入代码完成授权后自动回到启动器。不会使用启动器内嵌浏览器，也不需要自己注册 Azure 应用。'}
+          </div>
           <div id="ms-browser-box" class="ms-box hidden">
             <div id="ms-browser-fallback">浏览器没有自动打开？<a href="#" id="ms-auth-link">点此打开微软登录页</a></div>
             <div class="dim" id="ms-browser-status">等待微软授权…</div>
@@ -2579,13 +2585,10 @@ async function addAccountDialog() {
             </div>
             <div class="dim" id="ms-status">等待授权…</div>
           </div>
-          <div class="row" style="margin-top:8px;">
-            <button class="btn secondary btn-sm" id="ms-use-device">公共浏览器登录（兼容模式）</button>
-          </div>
           <div class="dim" style="margin-top:8px;">
-            ${customClientId
+            ${hasCustomClientId
               ? `当前使用自定义 Client ID：${esc(customClientId)}`
-              : '默认走启动器内官方 Minecraft 授权页。若内嵌窗口打不开或一直报 TLS/加载错误，点上面的“公共浏览器登录”：会打开系统浏览器并显示设备码，微软页面可能显示社区启动器名称，但登录的是同一个微软账号。'}
+              : '使用微软官方 Minecraft 公共客户端，授权页显示 “Minecraft”，不会显示其他启动器名称。'}
           </div>
         </div>
       </div>
@@ -2602,7 +2605,7 @@ async function addAccountDialog() {
 
   const syncFooter = () => {
     submit.disabled = false;
-    submit.textContent = activeTab === 'microsoft' ? '启动器内登录' : '确认添加';
+    submit.textContent = activeTab === 'microsoft' ? '微软登录' : '确认添加';
   };
 
   mask.querySelectorAll('.tab').forEach((btn) => {
@@ -2616,7 +2619,6 @@ async function addAccountDialog() {
   });
   syncFooter();
   closeBtnHandler(mask);
-  mask.querySelector('#ms-use-device').onclick = () => startMsLogin(mask, submit, true);
 
   submit.onclick = async () => {
     try {
@@ -2633,13 +2635,19 @@ async function addAccountDialog() {
         submit.textContent = '登录中…';
         await call('third_party_login', { server, username: user, password: pass });
       } else {
-        await startMsBrowserLogin(mask, submit);
+        // 官方公共客户端走系统浏览器设备码；自定义 Azure 应用走本机回调，
+        // 两条路径都不会打开启动器内嵌浏览器。
+        if (hasCustomClientId) {
+          await startMsBrowserLogin(mask, submit);
+        } else {
+          await startMsLogin(mask, submit);
+        }
         return;
       }
       await refreshAccountsAndClose('账号已添加');
     } catch (_) {
       submit.disabled = false;
-      submit.textContent = activeTab === 'microsoft' ? '启动器内登录' : '确认添加';
+      submit.textContent = activeTab === 'microsoft' ? '微软登录' : '确认添加';
     }
   };
 }
@@ -2688,7 +2696,6 @@ async function startMsBrowserLogin(mask, submit) {
   const statusEl = mask.querySelector('#ms-browser-status');
   const link = mask.querySelector('#ms-auth-link');
   const fallback = mask.querySelector('#ms-browser-fallback');
-  const deviceBtn = mask.querySelector('#ms-use-device');
   if (msPollTimer) stopMsPoll();
   const seq = ++msAuthSeq;
 
@@ -2709,21 +2716,21 @@ async function startMsBrowserLogin(mask, submit) {
     return;
   }
   if (seq !== msAuthSeq) return;
+  if (info.embedded) {
+    statusEl.textContent = '登录会话异常，请重新登录';
+    submit.disabled = false;
+    submit.textContent = '重新登录';
+    return;
+  }
   activeMsAuthId = info.loginId;
 
-  if (info.embedded) {
-    if (fallback) fallback.classList.add('hidden');
-    if (deviceBtn) deviceBtn.classList.add('hidden');
-    statusEl.textContent = '已打开启动器内的微软登录窗口，请完成授权…';
-  } else {
-    const opened = await openMsLoginPage(info.authUrl);
-    link.href = info.authUrl;
-    link.onclick = (e) => { e.preventDefault(); openMsLoginPage(info.authUrl); };
-    if (fallback) fallback.classList.remove('hidden');
-    statusEl.textContent = opened
-      ? '已打开系统浏览器，请在微软页面完成授权…'
-      : '浏览器没有自动打开，请点击上面的链接完成授权…';
-  }
+  const opened = await openMsLoginPage(info.authUrl);
+  link.href = info.authUrl;
+  link.onclick = (e) => { e.preventDefault(); openMsLoginPage(info.authUrl); };
+  if (fallback) fallback.classList.remove('hidden');
+  statusEl.textContent = opened
+    ? '已打开系统浏览器，请在微软页面完成授权…'
+    : '浏览器没有自动打开，请点击上面的链接完成授权…';
   submit.textContent = '等待浏览器授权…';
 
   try {
@@ -2741,7 +2748,7 @@ async function startMsBrowserLogin(mask, submit) {
   }
 }
 
-async function startMsLogin(mask, submit, compat = false) {
+async function startMsLogin(mask, submit) {
   const box = mask.querySelector('#ms-box');
   const browserBox = mask.querySelector('#ms-browser-box');
   const codeEl = mask.querySelector('#ms-code');
@@ -2749,18 +2756,19 @@ async function startMsLogin(mask, submit, compat = false) {
   const statusEl = mask.querySelector('#ms-status');
   if (msPollTimer) { stopMsPoll(); }
   browserBox.classList.add('hidden');
+  box.classList.remove('hidden');
 
   submit.disabled = true;
   submit.textContent = '获取代码…';
   let info;
   try {
-    info = await call('ms_login_start', { compat });
-  } catch (_) {
+    info = await call('ms_login_start');
+  } catch (err) {
+    statusEl.textContent = typeof err === 'string' ? err : '无法获取微软登录代码';
     submit.disabled = false;
     submit.textContent = '重新登录';
     return;
   }
-  box.classList.remove('hidden');
   codeEl.textContent = info.userCode;
   uriEl.textContent = info.verificationUri;
   statusEl.textContent = `等待授权…（${Math.round(info.expiresIn / 60)} 分钟内有效）`;
@@ -5079,7 +5087,7 @@ function renderSettings(view) {
         <label>微软登录 Client ID（可选，留空用官方 Minecraft 公共客户端）</label>
         <input type="text" id="cfg-msid" value="${esc(c.microsoft_client_id || '')}" placeholder="留空使用官方 Minecraft 公共客户端" />
         <div class="dim">
-          留空时使用微软官方 Minecraft 公共客户端 ID，授权页显示 “Minecraft”，走启动器内登录窗口。
+          留空时使用微软官方 Minecraft 公共客户端 ID，授权页显示 “Minecraft”，登录走系统浏览器 + 一次性代码，不使用启动器内嵌窗口。
           若想显示自己的应用名，需在 Azure 注册应用：账户类型选「个人 Microsoft 账户」，
           开启「允许公共客户端流」，回调填 <code>http://localhost:29111/auth-response</code>，再把客户端 ID 填到这里。
         </div>

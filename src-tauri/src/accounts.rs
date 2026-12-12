@@ -16,7 +16,6 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -393,23 +392,24 @@ pub fn set_cape_id(id: &str, cape_id: &str) {
 
 /// 微软账号登录使用的公共 Client ID。
 ///
-/// 默认值使用微软官方 Minecraft 启动器的公开 Client ID，授权页显示的是
-/// “Minecraft”，不再出现 HMCL。该应用只登记了 `oauth20_desktop.srf` 回调，
-/// 所以默认走内嵌登录窗口；用户配置自己的 Azure 应用后，则走本地回调浏览器登录。
+/// 默认值使用微软官方 Minecraft 启动器的公开 Client ID。它只登记了
+/// `oauth20_desktop.srf` 回调，不能绑定任意 `http://localhost`，但支持
+/// Live Connect 的设备码接口 `oauth20_connect.srf`。因此默认登录走
+/// “系统浏览器 + 一次性设备码”，授权页显示 “Minecraft”，既不使用内嵌
+/// WebView，也不需要用户自己注册 Azure 应用。
 const DEFAULT_MS_CLIENT_ID: &str = "00000000402b5328";
 /// 旧版本默认使用的 HMCL 公共 Client ID，仅用于兼容已经登录的旧账号续期。
 const HMCL_MS_CLIENT_ID: &str = "6a3728d6-27a3-4180-99bb-479895b8f88e";
-const MS_AUTHORIZE: &str = "https://login.live.com/oauth20_authorize.srf";
-/// 消费者账号的 v2 授权入口；会带上 uaid/msproxy 上下文再跳转到
-/// Live Connect，和 PCL2 / HMCL 的登录流程一致。
 const MS_AUTHORIZE_V2: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize";
 const MS_LIVE_TOKEN: &str = "https://login.live.com/oauth20_token.srf";
+/// 官方 Minecraft 公共客户端（v1 Live Connect）的设备码入口。
+/// 这个入口不要求 Azure 应用注册，也不会打开内嵌浏览器。
+const MS_LEGACY_DEVICECODE: &str = "https://login.live.com/oauth20_connect.srf";
 const MS_DEVICECODE: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode";
 const MS_TOKEN: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token";
 const MS_SCOPE: &str = "XboxLive.signin offline_access";
 /// 官方 Minecraft 启动器的 v1 Live Connect 权限。
 const MS_LEGACY_SCOPE: &str = "service::user.auth.xboxlive.com::MBI_SSL";
-const MS_LEGACY_REDIRECT: &str = "https://login.live.com/oauth20_desktop.srf";
 const MS_REDIRECT_PORTS: [u16; 5] = [29111, 29112, 29113, 29114, 29115];
 
 struct PendingAuth {
@@ -419,8 +419,6 @@ struct PendingAuth {
     redirect_uri: String,
     /// true 表示 v1 Live Connect（官方 Minecraft 客户端 ID），false 为 v2 + PKCE。
     legacy: bool,
-    /// 内嵌登录窗口的 label；关闭/取消时需要主动销毁窗口。
-    window_label: Option<String>,
 }
 
 /// 浏览器授权码登录的待完成会话。Tauri 关闭窗口后进程结束，无需额外清理。
@@ -618,17 +616,17 @@ async fn wait_oauth_callback(
 
 /// 浏览器授权码登录第一步：启动本地回调服务并返回微软授权页。
 ///
-/// 没有配置自定义 Azure 应用时，使用微软官方 Minecraft 公共客户端 ID，
-/// 打开内嵌登录窗口并截获 `oauth20_desktop.srf?code=...` 回调；这样授权页
-/// 显示的是 “Minecraft”，不会出现 HMCL。
+/// 这条路径只用于用户配置了自己的 Azure Client ID 的场景：系统浏览器
+/// 完成授权后回调 `http://localhost:29111/auth-response`，自动返回启动器。
+/// 未配置自定义 Client ID 时使用官方 Minecraft 公共客户端，前端会走
+/// `ms_login_start` 的设备码流程，不再打开任何内嵌窗口。
 #[tauri::command]
 pub async fn ms_login_authorization_start(
-    app: tauri::AppHandle,
     state: tauri::State<'_, MsAuthState>,
 ) -> Result<MsAuthStart, String> {
     let configured = configured_client_id();
     if configured.is_empty() || configured == DEFAULT_MS_CLIENT_ID {
-        return start_embedded_ms_login(app, state).await;
+        return Err("官方 Minecraft 公共客户端请使用系统浏览器设备码登录".into());
     }
     start_local_ms_login(configured, state).await
 }
@@ -643,7 +641,7 @@ async fn start_local_ms_login(
     let code_verifier = random_urlsafe(64);
     let challenge = pkce_challenge(&code_verifier);
 
-    let mut url = reqwest::Url::parse(MS_AUTHORIZE).map_err(|e| e.to_string())?;
+    let mut url = reqwest::Url::parse(MS_AUTHORIZE_V2).map_err(|e| e.to_string())?;
     url.query_pairs_mut()
         .append_pair("client_id", &client_id)
         .append_pair("response_type", "code")
@@ -676,7 +674,6 @@ async fn start_local_ms_login(
             code_verifier,
             redirect_uri: redirect_uri.clone(),
             legacy: false,
-            window_label: None,
         },
     );
 
@@ -688,132 +685,9 @@ async fn start_local_ms_login(
     })
 }
 
-/// 官方 Minecraft 客户端 ID + 内嵌授权窗口。
-async fn start_embedded_ms_login(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, MsAuthState>,
-) -> Result<MsAuthStart, String> {
-    let client_id = DEFAULT_MS_CLIENT_ID.to_string();
-    let redirect_uri = MS_LEGACY_REDIRECT.to_string();
-    let state_token = random_urlsafe(32);
-    let login_id = random_urlsafe(18);
-    let window_label = format!("ms-login-{}", &login_id[..8.min(login_id.len())]);
-
-    let mut url = reqwest::Url::parse(MS_AUTHORIZE_V2).map_err(|e| e.to_string())?;
-    // 对齐微软官方 Minecraft 启动器的授权请求：Live Connect 的
-    // `lw/fl/xsup` 兼容参数。官方这个公共客户端是旧版 Live Connect
-    // 应用，服务端不接受 PKCE 的 code_verifier（会返回
-    // invalid_grant: code_verifier does not match code_challenge），
-    // 因此这里只保留授权码 + state 校验，不再发送 code_challenge。
-    url.query_pairs_mut()
-        .append_pair("client_id", &client_id)
-        .append_pair("response_type", "code")
-        .append_pair("redirect_uri", &redirect_uri)
-        .append_pair("scope", MS_LEGACY_SCOPE)
-        .append_pair("response_mode", "query")
-        .append_pair("prompt", "select_account")
-        .append_pair("lw", "1")
-        .append_pair("fl", "dob,easi2")
-        .append_pair("xsup", "1")
-        .append_pair("state", &state_token);
-
-    let (tx, receiver) = oneshot::channel();
-    let slot = Arc::new(Mutex::new(Some(tx)));
-    let slot_nav = slot.clone();
-    let expected_state = state_token.clone();
-
-    let label = window_label.clone();
-    let window = WebviewWindowBuilder::new(
-        &app,
-        &label,
-        WebviewUrl::External(
-            url.to_string()
-                .parse()
-                .map_err(|e| format!("登录地址无效：{e}"))?,
-        ),
-    )
-    .title("微软账号登录")
-    .inner_size(560.0, 760.0)
-    .center()
-    .on_navigation(move |url| {
-        if !url.as_str().starts_with(MS_LEGACY_REDIRECT) {
-            return true;
-        }
-        let mut code = None;
-        let mut state_ok = false;
-        let mut oauth_error = None;
-        for (key, value) in url.query_pairs() {
-            match key.as_ref() {
-                "code" => code = Some(value.into_owned()),
-                "state" if value == expected_state => state_ok = true,
-                "error" => oauth_error = Some(value.into_owned()),
-                "error_description" if oauth_error.is_none() => {
-                    oauth_error = Some(value.into_owned())
-                }
-                _ => {}
-            }
-        }
-        let result = if let Some(err) = oauth_error {
-            Err(format!("微软授权失败：{err}"))
-        } else if !state_ok {
-            Err("微软回调 state 校验失败，请重新登录".to_string())
-        } else {
-            code.ok_or_else(|| "微软没有返回授权码".to_string())
-        };
-        if let Ok(mut guard) = slot_nav.lock()
-            && let Some(sender) = guard.take()
-        {
-            let _ = sender.send(result);
-        }
-        false
-    })
-    .build()
-    .map_err(|e| format!("无法打开微软登录窗口：{e}"))?;
-
-    // 用户点窗口右上角关闭时，也要立即结束等待，不能把登录弹窗卡在“等待中”。
-    let slot_close = slot.clone();
-    window.on_window_event(move |event| {
-        if matches!(
-            event,
-            tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
-        ) && let Ok(mut guard) = slot_close.lock()
-            && let Some(sender) = guard.take()
-        {
-            let _ = sender.send(Err("登录窗口已关闭，请重新发起".to_string()));
-        }
-    });
-
-    state.pending.lock().map_err(|e| e.to_string())?.insert(
-        login_id.clone(),
-        PendingAuth {
-            receiver,
-            client_id,
-            code_verifier: String::new(),
-            redirect_uri: redirect_uri.clone(),
-            legacy: true,
-            window_label: Some(window_label.clone()),
-        },
-    );
-
-    // 用户直接关窗口时 sender 会随闭包销毁，等待端会收到取消错误；
-    // 这里再兜底 15 分钟超时后销毁窗口。
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(900)).await;
-        let _ = window.close();
-    });
-
-    Ok(MsAuthStart {
-        login_id,
-        auth_url: url.to_string(),
-        redirect_uri,
-        embedded: true,
-    })
-}
-
 /// 取消尚未完成的浏览器授权会话：前端关闭弹窗时调用，立即释放本地回调端口。
 #[tauri::command]
 pub fn ms_login_authorization_cancel(
-    app: tauri::AppHandle,
     login_id: String,
     state: tauri::State<'_, MsAuthState>,
 ) -> Result<(), String> {
@@ -825,24 +699,17 @@ pub fn ms_login_authorization_cancel(
     {
         cancel.store(true, Ordering::Relaxed);
     }
-    let pending = state
+    let _ = state
         .pending
         .lock()
         .map_err(|e| e.to_string())?
         .remove(&login_id);
-    if let Some(pending) = pending
-        && let Some(label) = pending.window_label
-        && let Some(window) = app.get_webview_window(&label)
-    {
-        let _ = window.close();
-    }
     Ok(())
 }
 
 /// 浏览器授权码登录第二步：等待回调、兑换令牌并完成 Xbox/Minecraft 链路。
 #[tauri::command]
 pub async fn ms_login_authorization_wait(
-    app: tauri::AppHandle,
     login_id: String,
     state: tauri::State<'_, MsAuthState>,
 ) -> Result<AccountView, String> {
@@ -852,38 +719,12 @@ pub async fn ms_login_authorization_wait(
         .map_err(|e| e.to_string())?
         .remove(&login_id)
         .ok_or_else(|| "登录会话不存在或已过期，请重新发起".to_string())?;
-    let window_label = pending.window_label.clone();
-
-    let result = if let Some(label) = window_label.clone() {
-        // 不依赖窗口事件是否送达：直接盯住窗口是否存在，用户点右上角关闭时立即结束等待。
-        let app_check = app.clone();
-        let wait = finish_authorization(pending);
-        tokio::pin!(wait);
-        let closed = async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                if app_check.get_webview_window(&label).is_none() {
-                    return;
-                }
-            }
-        };
-        tokio::select! {
-            result = &mut wait => result,
-            _ = closed => Err("微软登录窗口已关闭，请重新发起".to_string()),
-        }
-    } else {
-        finish_authorization(pending).await
-    };
+    let result = finish_authorization(pending).await;
     let _ = state
         .cancels
         .lock()
         .map_err(|e| e.to_string())?
         .remove(&login_id);
-    if let Some(label) = window_label
-        && let Some(window) = app.get_webview_window(&label)
-    {
-        let _ = window.close();
-    }
     result
 }
 
@@ -908,8 +749,13 @@ async fn finish_authorization(pending: PendingAuth) -> Result<AccountView, Strin
         form.push(("code_verifier", pending.code_verifier.as_str()));
         form.push(("scope", MS_SCOPE));
     }
+    let token_url = if pending.legacy {
+        MS_LIVE_TOKEN
+    } else {
+        MS_TOKEN
+    };
     let resp = client
-        .post(MS_LIVE_TOKEN)
+        .post(token_url)
         .form(&form)
         .send()
         .await
@@ -941,6 +787,7 @@ async fn finish_authorization(pending: PendingAuth) -> Result<AccountView, Strin
         &refresh_token,
         expires_in,
         &pending.client_id,
+        pending.legacy,
     )
     .await?;
     let saved = upsert(account)?;
@@ -949,26 +796,35 @@ async fn finish_authorization(pending: PendingAuth) -> Result<AccountView, Strin
 
 /// 发起微软设备码登录。
 ///
-/// `compat = true` 时，在未配置自定义 Client ID 的情况下使用 HMCL 公共客户端，
-/// 走系统浏览器 + 设备码；这条路径不依赖内嵌 WebView，适合登录窗口打不开的机器。
+/// 默认使用微软官方 Minecraft 公共客户端的 v1 Live Connect 设备码接口：
+/// 浏览器打开 `microsoft.com/link` 输入一次性代码即可，不依赖内嵌 WebView，
+/// 也不需要用户自己注册 Azure 应用。配置了自定义 Azure Client ID 时，
+/// 改用 v2 设备码接口。
 #[tauri::command]
 pub async fn ms_login_start(compat: Option<bool>) -> Result<MsDeviceCode, String> {
+    // 保留 compat 参数以兼容旧前端；现在官方客户端和自定义 Azure 应用
+    // 都统一走系统浏览器，不再区分“兼容模式”。
+    let _ = compat;
     let configured = configured_client_id();
-    let client_id = if compat.unwrap_or(false) && configured.is_empty() {
-        HMCL_MS_CLIENT_ID.to_string()
+    let (client_id, legacy) = if configured.is_empty() || configured == DEFAULT_MS_CLIENT_ID {
+        (DEFAULT_MS_CLIENT_ID.to_string(), true)
     } else {
-        client_id()?
+        (configured, false)
     };
-    if client_id == DEFAULT_MS_CLIENT_ID {
-        return Err(
-            "官方 Minecraft 公共客户端不支持设备码登录。请点“公共浏览器登录（兼容模式）”，或在设置里填写自己的 Azure Client ID"
-                .into(),
-        );
-    }
+    let (device_code_url, scope) = if legacy {
+        (MS_LEGACY_DEVICECODE, MS_LEGACY_SCOPE)
+    } else {
+        (MS_DEVICECODE, MS_SCOPE)
+    };
+
     let client = reqwest::Client::new();
+    let mut form = vec![("client_id", client_id.as_str()), ("scope", scope)];
+    if legacy {
+        form.push(("response_type", "device_code"));
+    }
     let resp = client
-        .post(MS_DEVICECODE)
-        .form(&[("client_id", client_id.as_str()), ("scope", MS_SCOPE)])
+        .post(device_code_url)
+        .form(&form)
         .send()
         .await
         .map_err(|e| format!("连接微软登录服务失败：{e}"))?;
@@ -981,7 +837,7 @@ pub async fn ms_login_start(compat: Option<bool>) -> Result<MsDeviceCode, String
         device_code: d.device_code,
         user_code: d.user_code,
         verification_uri: if d.verification_uri.is_empty() {
-            "https://microsoft.com/link".into()
+            "https://www.microsoft.com/link".into()
         } else {
             d.verification_uri
         },
@@ -1045,12 +901,22 @@ pub async fn ms_login_poll(
     let cid = client_id
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(crate::accounts::client_id()?);
+    // 官方 Minecraft 公共客户端是 v1 Live Connect 应用，设备码在
+    // login.live.com 获取，也必须回到 login.live.com 轮询。
+    let legacy = cid == DEFAULT_MS_CLIENT_ID;
+    let token_url = if legacy { MS_LIVE_TOKEN } else { MS_TOKEN };
+    // v1 Live Connect 的设备码轮询使用短 grant_type；v2 Azure AD 使用标准 URN。
+    let grant_type = if legacy {
+        "device_code"
+    } else {
+        "urn:ietf:params:oauth:grant-type:device_code"
+    };
     let client = reqwest::Client::new();
     let resp = client
-        .post(MS_TOKEN)
+        .post(token_url)
         .form(&[
             ("client_id", cid.as_str()),
-            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+            ("grant_type", grant_type),
             ("device_code", device_code.as_str()),
         ])
         .send()
@@ -1083,19 +949,33 @@ pub async fn ms_login_poll(
         .to_string();
     let expires_in = v.get("expires_in").and_then(|t| t.as_u64()).unwrap_or(3600);
 
-    let account = complete_xbox_chain(&ms_token, &refresh_token, expires_in, &cid).await?;
+    let account = complete_xbox_chain(&ms_token, &refresh_token, expires_in, &cid, legacy).await?;
     let saved = upsert(account)?;
     Ok(MsPoll::Done {
         account: Box::new(AccountView::from(&saved)),
     })
 }
 
+/// 官方 v1 设备码返回的 MSA 令牌直接作为 RpsTicket；v2 / HMCL 令牌需要 `d=` 前缀。
+fn xbl_rps_ticket(ms_token: &str, raw: bool) -> String {
+    if raw {
+        ms_token.to_string()
+    } else {
+        format!("d={ms_token}")
+    }
+}
+
 /// Xbox Live → XSTS → Minecraft Services → 玩家档案，最终落成账号。
+///
+/// `raw_rps_ticket` 为 true 时表示微软令牌来自官方 Minecraft 公共客户端的
+/// v1 Live Connect 设备码流程。该流程的 RpsTicket 必须使用原始令牌，
+/// 不能加 `d=` 前缀，否则 Xbox Live 会返回 401。
 async fn complete_xbox_chain(
     ms_token: &str,
     refresh_token: &str,
     expires_in: u64,
     oauth_client_id: &str,
+    raw_rps_ticket: bool,
 ) -> Result<Account, String> {
     let client = reqwest::Client::builder()
         .user_agent("MCWeatherLauncher/0.1")
@@ -1104,13 +984,14 @@ async fn complete_xbox_chain(
         .map_err(|e| e.to_string())?;
 
     // 1. Xbox Live 用户认证
+    let rps_ticket = xbl_rps_ticket(ms_token, raw_rps_ticket);
     let xbl_resp = client
         .post("https://user.auth.xboxlive.com/user/authenticate")
         .json(&serde_json::json!({
             "Properties": {
                 "AuthMethod": "RPS",
                 "SiteName": "user.auth.xboxlive.com",
-                "RpsTicket": format!("d={ms_token}")
+                "RpsTicket": rps_ticket
             },
             "RelyingParty": "http://auth.xboxlive.com",
             "TokenType": "JWT"
@@ -1268,14 +1149,32 @@ pub async fn refresh_microsoft(account: &Account) -> Result<Account, String> {
     if account.refresh_token.is_empty() {
         return Err("微软账号缺少 refresh_token，请重新登录".into());
     }
+    // 官方 Minecraft 公共客户端（v1）和旧 HMCL 客户端都走 Live Connect
+    // 令牌端点；只有官方 v1 设备码的 RpsTicket 是原始值，HMCL 仍用 `d=`。
+    let live_connect = client_id == DEFAULT_MS_CLIENT_ID || client_id == HMCL_MS_CLIENT_ID;
+    let raw_rps_ticket = client_id == DEFAULT_MS_CLIENT_ID;
+    let token_url = if live_connect {
+        MS_LIVE_TOKEN
+    } else {
+        MS_TOKEN
+    };
     let client = reqwest::Client::new();
+    let mut form = vec![
+        ("client_id", client_id.as_str()),
+        ("grant_type", "refresh_token"),
+        ("refresh_token", account.refresh_token.as_str()),
+    ];
+    form.push((
+        "scope",
+        if raw_rps_ticket {
+            MS_LEGACY_SCOPE
+        } else {
+            MS_SCOPE
+        },
+    ));
     let resp = client
-        .post(MS_LIVE_TOKEN)
-        .form(&[
-            ("client_id", client_id.as_str()),
-            ("grant_type", "refresh_token"),
-            ("refresh_token", account.refresh_token.as_str()),
-        ])
+        .post(token_url)
+        .form(&form)
         .send()
         .await
         .map_err(|e| format!("刷新令牌失败：{e}"))?;
@@ -1295,7 +1194,14 @@ pub async fn refresh_microsoft(account: &Account) -> Result<Account, String> {
         .unwrap_or(&account.refresh_token)
         .to_string();
     let expires_in = v.get("expires_in").and_then(|t| t.as_u64()).unwrap_or(3600);
-    let mut fresh = complete_xbox_chain(&ms_token, &new_refresh, expires_in, &client_id).await?;
+    let mut fresh = complete_xbox_chain(
+        &ms_token,
+        &new_refresh,
+        expires_in,
+        &client_id,
+        raw_rps_ticket,
+    )
+    .await?;
     fresh.id = account.id.clone();
     fresh.selected = account.selected;
     upsert(fresh.clone())?;
@@ -1356,6 +1262,12 @@ mod tests {
             pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
             "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
         );
+    }
+
+    #[test]
+    fn v1_rps_ticket_is_raw_and_v2_uses_d_prefix() {
+        assert_eq!(xbl_rps_ticket("M.C123", true), "M.C123");
+        assert_eq!(xbl_rps_ticket("M.C123", false), "d=M.C123");
     }
 
     #[test]
