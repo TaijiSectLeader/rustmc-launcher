@@ -37,6 +37,7 @@ mod options;
 mod paths;
 mod profile;
 mod provision;
+mod secret;
 mod server;
 mod system;
 mod update;
@@ -45,6 +46,10 @@ mod weather;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // 旧版本可能把 AI Key 以明文写进 launcher.json；启动时迁移一次。
+    if let Err(err) = config::migrate_legacy_key() {
+        eprintln!("迁移旧版 AI Key 失败：{err}");
+    }
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(accounts::MsAuthState::default())

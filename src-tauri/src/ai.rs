@@ -58,5 +58,8 @@ pub async fn ai_chat(message: String) -> Result<String, String> {
 /// 校验当前配置是否完整（供前端提示）。
 #[tauri::command]
 pub fn ai_config_status() -> AppConfig {
-    crate::config::load()
+    let mut cfg = crate::config::load();
+    cfg.ai_key.clear();
+    cfg.ai_key_enc.clear();
+    cfg
 }

@@ -195,6 +195,23 @@ body::before {
 
 /* 右侧画布 */
 .canvas-col { position: relative; border-radius: 12px; min-height: 300px; }
+.canvas-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.instance-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.instance-tools input { width: 200px; max-width: 46vw; }
+.instance-tools select { width: auto; min-width: 108px; }
+.instance-actionbar {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  margin-top: 12px; padding: 10px 12px; border: 1px solid var(--line);
+  border-radius: 9px; background: rgba(39,214,230,0.07); flex-wrap: wrap;
+}
+.instance-actionbar.muted { color: var(--text-dim); justify-content: flex-start; }
+.instance-current { min-width: 0; }
+.instance-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.instance-actions .btn { width: auto; padding: 8px 14px; }
+.instance-actions .btn-launch-main { min-width: 138px; background: #2ea043; font-weight: 600; }
+.instance-actions .btn-launch-main:hover { background: #3fb950; }
+.instance-actionbar + .launch-progress { margin-top: 10px; }
+.instance-actionbar + .launch-progress.hidden + .instance-list { margin-top: 12px; }
 
 /* ============ 下载页布局 ============ */
 .dl-layout {
@@ -315,6 +332,10 @@ body::before {
 }
 .task .task-head { display: flex; justify-content: space-between; font-size: 13px; margin-bottom: 8px; }
 .task .task-detail { font-size: 12px; color: var(--text-dim); margin-top: 6px; }
+.task-error { margin-top: 8px; border: 1px solid rgba(255,143,122,0.28); border-radius: 7px; background: rgba(255,143,122,0.06); padding: 7px 9px; }
+.task-error summary { cursor: pointer; color: #ffb4a6; font-size: 12px; }
+.task-error pre { margin: 7px 0; max-height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-word; font-size: 11px; line-height: 1.5; color: var(--text-dim); }
+.task-error .btn { width: auto; padding: 5px 9px; font-size: 11px; }
 .progress { height: 8px; background: rgba(255,255,255,0.12); border-radius: 4px; overflow: hidden; }
 .progress > i { display: block; height: 100%; background: var(--cyan); width: 0; transition: width 0.2s; }
 
@@ -1164,6 +1185,7 @@ body::before {
 .server-tab.active { color: var(--cyan); border-bottom-color: var(--cyan); }
 .server-tab-body { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: auto; padding-top: 12px; }
 .server-console-head, .server-files-head, .server-config-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.server-console-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .server-mini-btn { width: auto !important; padding: 6px 10px !important; font-size: 12px; }
 .server-console {
   flex: 1; min-height: 220px; margin: 10px 0 0; padding: 12px;
@@ -1172,6 +1194,11 @@ body::before {
   font-family: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
   font-size: 11px; line-height: 1.55; white-space: pre-wrap; overflow: auto;
 }
+.server-console .log-line { color: #d6e7ee; }
+.server-console .log-info { color: #a9c7d6; }
+.server-console .log-warn { color: #ffd27a; }
+.server-console .log-error { color: #ff8f7a; font-weight: 600; }
+.server-console .log-player { color: #7ee787; }
 .server-command-row { display: flex; gap: 8px; margin-top: 10px; }
 .server-command-input {
   flex: 1; min-width: 0; background: rgba(0,0,0,0.3); border: 1px solid var(--line);

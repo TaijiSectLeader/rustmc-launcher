@@ -1,6 +1,6 @@
 [package]
 name = "mc-weather-launcher"
-version = "0.9.3"
+version = "0.9.4"
 description = "MC 天气启动器 —— Tauri 2 桌面端（Rust 后端 + 原生 Web 前端，全新重写）"
 edition = "2024"
 
@@ -28,6 +28,7 @@ base64 = "0.22"
 dirs = "7"
 sysinfo = "0.33"
 rand = "0.10"
+aes-gcm = "0.10"
 
 [features]
 # 正式发布启用；开发期关闭以保留控制台输出。

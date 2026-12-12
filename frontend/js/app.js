@@ -9,6 +9,10 @@ const state = {
   accounts: [],
   localVersions: [],
   selectedInstance: null,
+  // 启动页实例列表：搜索、排序与最近启动时间
+  instanceQuery: '',
+  instanceSort: 'recent',
+  lastPlayed: loadLastPlayed(),
   config: null,
   contentDownloadDir: '',
   tasks: [],
@@ -50,6 +54,9 @@ const state = {
   serverTab: 'console',
   serverFiles: { mods: [], plugins: [] },
   serverLog: [],
+  serverLogPaused: false,
+  serverCmdHistory: [],
+  serverCmdIndex: -1,
   serverVersions: [],
   serverLoaded: false,
   serverProps: [],
@@ -360,6 +367,7 @@ function addTask(name, channel = '') {
   state.tasks.unshift({
     id, name, channel, status: 'running', progress: 0, detail: '排队中',
     createdAt: Date.now(), finishedAt: 0, speed: 0, bytesDone: 0, bytesTotal: 0, bytesBase: 0, bytesPhaseTotal: 0, bytesAt: 0,
+    error: '',
   });
   state.dockOpen = true;
   renderTasks();
@@ -374,6 +382,8 @@ function updateTask(id, progress, detail, status, bytes = null) {
   t.progress = Math.max(t.progress || 0, Math.max(0, Math.min(100, Math.round(progress || 0))));
   t.detail = detail;
   if (status) t.status = status;
+  if (status === 'failed') t.error = detail || t.error || '';
+  if (status === 'running') t.error = '';
   if (bytes) applyTaskBytes(t, bytes.done, bytes.total);
   if (status === 'done' || status === 'failed' || status === 'cancelled') {
     t.finishedAt = Date.now();
@@ -843,18 +853,110 @@ function render() {
 }
 
 /* ---------------- 启动页 ---------------- */
-function renderPlay(view) {
-  const acc = state.accounts.find((a) => a.selected) || state.accounts[0];
-  const instanceRows = state.localVersions
-    .map((v) => `
+let instanceClickTimer = null;
+
+function loadLastPlayed() {
+  try {
+    const raw = localStorage.getItem('mcw.lastPlayed');
+    const map = raw ? JSON.parse(raw) : {};
+    return map && typeof map === 'object' ? map : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function markInstancePlayed(id) {
+  if (!id) return;
+  state.lastPlayed[id] = Date.now();
+  try { localStorage.setItem('mcw.lastPlayed', JSON.stringify(state.lastPlayed)); } catch (_) { /* 隐私模式忽略 */ }
+}
+
+function instanceSortTime(v) {
+  const played = Number(state.lastPlayed[v.id] || 0);
+  const installed = Date.parse(v.installed_at || '') || 0;
+  return Math.max(played, installed);
+}
+
+function compareMcVersion(a, b) {
+  const pa = String(a || '').split(/[.\-+]/).map((x) => parseInt(x, 10) || 0);
+  const pb = String(b || '').split(/[.\-+]/).map((x) => parseInt(x, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i += 1) {
+    const d = (pa[i] || 0) - (pb[i] || 0);
+    if (d) return d;
+  }
+  return 0;
+}
+
+function filteredInstances() {
+  const q = String(state.instanceQuery || '').trim().toLowerCase();
+  let list = (state.localVersions || []).slice();
+  if (q) {
+    list = list.filter((v) => [v.name, v.mc_version, v.loader, v.loader_version, v.source]
+      .filter(Boolean).join(' ').toLowerCase().includes(q));
+  }
+  list.sort((a, b) => {
+    if (state.instanceSort === 'name') return String(a.name || '').localeCompare(String(b.name || ''), 'zh-Hans-CN');
+    if (state.instanceSort === 'version') {
+      const d = compareMcVersion(b.mc_version, a.mc_version);
+      return d || String(a.name || '').localeCompare(String(b.name || ''), 'zh-Hans-CN');
+    }
+    return instanceSortTime(b) - instanceSortTime(a);
+  });
+  return list;
+}
+
+function instanceRowsHtml(list) {
+  return list.map((v) => `
       <div class="instance-item ${state.selectedInstance === v.id ? 'selected' : ''}" data-id="${esc(v.id)}">
         <span class="check"></span>
         <div>
           <div class="instance-name">${esc(v.name)}${v.external ? `<span class="badge-ext">外部 · ${esc(v.source || '其他启动器')}</span>` : ''}</div>
           <div class="muted">${esc(v.mc_version)} · ${esc(v.loader)}${v.loader_version ? ' ' + esc(v.loader_version) : ''}</div>
         </div>
-      </div>`)
-    .join('');
+      </div>`).join('');
+}
+
+function selectInstance(id, view) {
+  state.selectedInstance = id;
+  // 切换实例时收起上一个实例的启动结果，避免把“未找到 Java”之类的
+  // 旧错误留在新实例下面，让用户误以为新实例也启动失败。
+  state.launchProgress = { active: false, pct: 0, text: '' };
+  renderPlay(view);
+}
+
+function bindInstanceRows(root, view) {
+  root.querySelectorAll('.instance-item[data-id]').forEach((el) => {
+    el.addEventListener('click', () => {
+      if (instanceClickTimer) clearTimeout(instanceClickTimer);
+      // 延迟一点再重绘，给双击留出时间；否则第一次点击就把节点换掉，
+      // WebKit 不会再派发 dblclick。
+      instanceClickTimer = setTimeout(() => {
+        instanceClickTimer = null;
+        selectInstance(el.dataset.id, view);
+      }, 300);
+    });
+    el.addEventListener('dblclick', () => {
+      if (instanceClickTimer) { clearTimeout(instanceClickTimer); instanceClickTimer = null; }
+      selectInstance(el.dataset.id, view);
+      launchSelected();
+    });
+  });
+}
+
+function renderInstanceList(view) {
+  const list = document.getElementById('instance-list');
+  if (!list) return;
+  const rows = filteredInstances();
+  list.innerHTML = rows.length
+    ? instanceRowsHtml(rows)
+    : `<div class="muted">${state.instanceQuery ? `没有匹配「${esc(state.instanceQuery)}」的实例。` : '暂无已安装版本，请到下载页下载。'}</div>`;
+  bindInstanceRows(list, view);
+}
+
+function renderPlay(view) {
+  const acc = state.accounts.find((a) => a.selected) || state.accounts[0];
+  const instanceRows = instanceRowsHtml(filteredInstances());
+  const selected = state.localVersions.find((v) => v.id === state.selectedInstance);
 
   const accRows = state.accounts
     .map((a) => `
@@ -898,32 +1000,65 @@ function renderPlay(view) {
         <button class="btn secondary" id="btn-instance-set">实例设置</button>
         <button class="btn secondary" id="btn-export-modpack">导出整合包</button>
         <button class="btn secondary" id="btn-local-modpack">安装本地整合包</button>
-        <button class="btn" id="btn-launch">▶ 启动游戏</button>
+      </aside>
+
+      <section class="canvas-col card">
+        <div class="canvas-head">
+          <div>
+            <div class="detail-title">本机已安装版本</div>
+            <div class="dim">单击选择，双击直接启动。</div>
+          </div>
+          <div class="instance-tools">
+            <input type="text" id="instance-search" placeholder="搜索实例…" value="${esc(state.instanceQuery)}" autocomplete="off" />
+            <select id="instance-sort" title="实例排序">
+              <option value="recent" ${state.instanceSort === 'recent' ? 'selected' : ''}>最近使用</option>
+              <option value="name" ${state.instanceSort === 'name' ? 'selected' : ''}>名称</option>
+              <option value="version" ${state.instanceSort === 'version' ? 'selected' : ''}>游戏版本</option>
+            </select>
+          </div>
+        </div>
+
+        ${selected ? `
+        <div class="instance-actionbar">
+          <div class="instance-current">
+            <div class="instance-name">${esc(selected.name)}</div>
+            <div class="muted">MC ${esc(selected.mc_version)} · ${esc(selected.loader)}${selected.loader_version ? ' ' + esc(selected.loader_version) : ''}</div>
+          </div>
+          <div class="instance-actions">
+            <button class="btn btn-launch-main" id="btn-launch-main">▶ 启动游戏</button>
+            <button class="btn secondary" id="btn-content-mgr-main">管理内容</button>
+            <button class="btn secondary" id="btn-instance-set-main">实例设置</button>
+          </div>
+        </div>` : '<div class="instance-actionbar muted">选择一个实例后可直接启动。</div>'}
+
         <div class="launch-progress ${state.launchProgress.active ? '' : 'hidden'}" id="launch-progress">
           <div class="task-head"><span>启动进度</span><span id="launch-progress-pct">${esc(state.launchProgress.pct)}%</span></div>
           <div class="progress"><i id="launch-progress-bar" style="width:${esc(state.launchProgress.pct)}%"></i></div>
           <div class="task-detail" id="launch-progress-text">${esc(state.launchProgress.text || '准备启动…')}</div>
         </div>
-      </aside>
 
-      <section class="canvas-col card">
-        <div class="detail-title">本机已安装版本</div>
-        <div class="instance-list" style="margin-top:12px;">
+        <div class="instance-list" id="instance-list" style="margin-top:12px;">
           ${instanceRows || '<div class="muted">暂无已安装版本，请到下载页下载。</div>'}
         </div>
       </section>
     </div>`;
 
   // 事件绑定
-  view.querySelectorAll('.instance-item[data-id]').forEach((el) => {
-    el.addEventListener('click', () => {
-      state.selectedInstance = el.dataset.id;
-      // 切换实例时收起上一个实例的启动结果，避免把“未找到 Java”之类的
-      // 旧错误留在新实例下面，让用户误以为新实例也启动失败。
-      state.launchProgress = { active: false, pct: 0, text: '' };
-      renderPlay(view);
-    });
-  });
+  bindInstanceRows(view, view);
+  const search = $('#instance-search');
+  if (search) {
+    search.oninput = () => {
+      state.instanceQuery = search.value;
+      renderInstanceList(view);
+    };
+  }
+  const sort = $('#instance-sort');
+  if (sort) {
+    sort.onchange = () => {
+      state.instanceSort = sort.value;
+      renderInstanceList(view);
+    };
+  }
   view.querySelectorAll('.account-item[data-acc]').forEach((el) => {
     el.addEventListener('click', async () => {
       try {
@@ -955,7 +1090,15 @@ function renderPlay(view) {
     if (!state.selectedInstance) { toast('请先选择实例'); return; }
     openContentManager(state.selectedInstance, 'log');
   };
-  $('#btn-launch').onclick = launchSelected;
+  const mainContent = $('#btn-content-mgr-main');
+  if (mainContent) mainContent.onclick = () => {
+    if (!state.selectedInstance) { toast('请先选择实例'); return; }
+    openContentManager(state.selectedInstance);
+  };
+  const mainSettings = $('#btn-instance-set-main');
+  if (mainSettings) mainSettings.onclick = () => openInstanceSettings();
+  const mainLaunch = $('#btn-launch-main');
+  if (mainLaunch) mainLaunch.onclick = launchSelected;
 }
 
 function instanceDetailHtml() {
@@ -2693,7 +2836,7 @@ async function launchSelected() {
   // 启动前预检只做提示，不强制拦截；用户可以选择“仍然启动”。
   if (!(await confirmPreflight(state.selectedInstance))) return;
   state.launching = true;
-  const launchBtn = $('#btn-launch');
+  const launchBtn = $('#btn-launch-main');
   if (launchBtn) { launchBtn.disabled = true; launchBtn.textContent = '正在启动…'; }
   const acc = state.accounts.find((a) => a.selected) || state.accounts[0];
   const versionId = state.selectedInstance;
@@ -2713,6 +2856,7 @@ async function launchSelected() {
     });
     state.lastLaunchId = versionId;
     state.lastLaunchAt = Date.now();
+    markInstancePlayed(versionId);
     updateTask(taskId, 100, '游戏进程已拉起', 'done');
     delete state.taskChannels.launch;
     state.provisionChannel = '';
@@ -2735,7 +2879,7 @@ async function launchSelected() {
     // 保留一小段冷却，覆盖“启动请求返回后用户立刻又点一次”的情况。
     setTimeout(() => {
       state.launching = false;
-      const btn = $('#btn-launch');
+      const btn = $('#btn-launch-main');
       if (btn) { btn.disabled = false; btn.textContent = '▶ 启动游戏'; }
     }, 1500);
   }
@@ -3459,10 +3603,15 @@ function renderEntryList(list) {
       : '<div class="cube"></div>';
     let action = '';
     if (isGame) {
-      const installed = state.localVersions.some((v) => v.id === e.id || v.mc_version === e.id);
+      const sameMc = state.localVersions.filter((v) => v.mc_version === e.id);
+      const installed = sameMc.length > 0;
+      const exact = sameMc.some((v) => v.id === e.id);
+      const hint = installed
+        ? (exact ? '已有同版本实例；新建会在独立目录再装一份，不会覆盖现有实例' : `已有 MC ${e.id} 的实例；新建会在独立目录再装一份，不会共用存档和模组`)
+        : '下载到新的独立实例目录';
       action = `<div style="display:flex;align-items:center;gap:8px;">
-        ${installed ? '<span class="entry-tag installed">已安装</span>' : ''}
-        <button class="btn secondary" style="width:auto;" data-dl="${esc(e.id)}">${installed ? '新建安装' : '下载'}</button>
+        ${installed ? `<span class="entry-tag installed" title="${esc(hint)}">已有实例</span>` : ''}
+        <button class="btn secondary" style="width:auto;" data-dl="${esc(e.id)}" title="${esc(hint)}">${installed ? '新建副本' : '下载'}</button>
       </div>`;
     } else if (contentKind && e.project_id) {
       action = `<button class="btn secondary" style="width:auto;" data-content="${esc(e.project_id)}">下载</button>`;
@@ -4732,7 +4881,8 @@ function renderAi(view) {
       </div>
       <div class="field">
         <label>API Key</label>
-        <input type="password" id="ai-key" placeholder="sk-…" value="${esc(c.ai_key || '')}" />
+        <input type="password" id="ai-key" placeholder="${c.ai_key_set ? '已加密保存，留空保持不变' : 'sk-…'}" value="" autocomplete="new-password" />
+        <div class="dim" style="margin-top:6px;">${c.ai_key_set ? '密钥已用 AES-256-GCM 加密保存在本机，不会回传到页面；输入新值可替换。' : '密钥只保存在本机，使用 AES-256-GCM 加密，不上传。'}</div>
       </div>
       <div class="field">
         <label>模型名</label>
@@ -4767,6 +4917,11 @@ function renderAi(view) {
     };
     await call('save_config', { config: next });
     state.config = await call('get_config');
+    const keyInput = $('#ai-key');
+    if (keyInput) {
+      keyInput.value = '';
+      keyInput.placeholder = '已加密保存，留空保持不变';
+    }
     toast('AI 配置已保存');
   };
   $('#ai-send').onclick = sendAi;
@@ -4859,6 +5014,13 @@ async function runLauncherCommand(raw) {
       if (state.taskChannels.content) return '已有内容正在下载，请等它完成再继续。';
       const title = entry.title || query;
       const verb = toLocal ? '下载到本地' : '下载';
+      const targetText = toLocal ? '启动器默认下载目录' : `实例「${inst.name}」`;
+      const ok = await askConfirm(
+        'AI 请求下载内容',
+        `AI 准备把「${title}」的 ${ver.file_name || '文件'} ${verb}到${targetText}。\n\n这是会写入磁盘的操作，请确认来源和版本无误。`,
+        '确认下载',
+      );
+      if (!ok) return '已取消这次下载。';
       const taskTitle = toLocal ? `下载${contentMatch[1]}到本地 ${title}` : `下载${contentMatch[1]} ${title}`;
       const taskId = startTask(taskTitle, 'content', '正在解析下载地址…', true);
       const params = { projectId: entry.project_id, versionId: ver.version_id, kind, source: 'modrinth' };
@@ -4904,6 +5066,12 @@ async function runLauncherCommand(raw) {
         if (!first) return `${type} 没有适用于 MC ${mc} 的版本。`;
         version = first.version;
       }
+      const ok = await askConfirm(
+        'AI 请求安装加载器',
+        `AI 准备在 MC ${mc} 上安装 ${type} ${version}。\n\n安装会写入游戏实例的版本文件，请确认加载器和版本匹配。`,
+        '确认安装',
+      );
+      if (!ok) return '已取消这次加载器安装。';
       installLoader(type, mc, version, null);
       return `已开始安装 ${type} ${version}（MC ${mc}）；只下载加载器必要文件，首次启动再补齐资源。`;
     } catch (err) {
@@ -4914,6 +5082,12 @@ async function runLauncherCommand(raw) {
   // 下载游戏版本：下载游戏 1.20.1。
   const gameMatch = text.match(/(?:下载|安装|获取)\s*(?:游戏|原版|版本)\s*[：:]?\s*(1\.[0-9]+(?:\.[0-9]+)?)/);
   if (gameMatch) {
+    const ok = await askConfirm(
+      'AI 请求下载游戏',
+      `AI 准备下载 Minecraft ${gameMatch[1]} 到新的独立实例目录，不会覆盖现有实例。\n\n下载会占用磁盘空间并写入版本文件。`,
+      '确认下载',
+    );
+    if (!ok) return '已取消这次下载。';
     downloadVersion(gameMatch[1]);
     return `已开始下载 Minecraft ${gameMatch[1]}，进度在后台任务列表。`;
   }
@@ -4994,6 +5168,7 @@ function renderTasks(view) {
           : t.status === 'queued' ? '排队中' : '进行中';
     const byteLine = taskByteLine(t);
     const canCancel = t.status === 'queued' || (t.status === 'running' && t.cancelable);
+    const failed = t.status === 'failed';
     const action = canCancel
       ? `<button class="btn secondary btn-sm" data-cancel-task="${esc(t.id)}">${t.status === 'running' ? '取消' : '取消排队'}</button>`
       : (t.status === 'failed' || t.status === 'cancelled')
@@ -5007,6 +5182,11 @@ function renderTasks(view) {
       </div>
       <div class="progress"><i style="width:${esc(t.progress)}%"></i></div>
       <div class="task-detail">${esc(t.detail)}</div>
+      ${failed ? `<details class="task-error">
+        <summary>查看完整失败原因</summary>
+        <pre>${esc(t.error || t.detail || '没有更多错误信息')}</pre>
+        <button class="btn secondary btn-sm" data-copy-error="${esc(t.id)}">复制错误</button>
+      </details>` : ''}
       <div class="task-foot">
         <span>${byteLine ? esc(byteLine) : ''}</span>
         <span>${action || esc(formatDuration(elapsed))}</span>
@@ -5018,6 +5198,18 @@ function renderTasks(view) {
   });
   box.querySelectorAll('[data-retry-task]').forEach((btn) => {
     btn.onclick = () => retryTask(btn.dataset.retryTask);
+  });
+  box.querySelectorAll('[data-copy-error]').forEach((btn) => {
+    btn.onclick = async () => {
+      const task = state.tasks.find((x) => x.id === btn.dataset.copyError);
+      const text = (task && (task.error || task.detail)) || '';
+      try {
+        await navigator.clipboard.writeText(text);
+        toast('失败原因已复制');
+      } catch (_) {
+        toast('复制失败，可手动选中文本');
+      }
+    };
   });
 }
 
@@ -5401,22 +5593,34 @@ async function loadServerConsole(id, limit = 400) {
   }
 }
 
-function paintServerConsole() {
+function serverLogLineHtml(line) {
+  const text = String(line ?? '');
+  let cls = 'log-line';
+  if (/\b(ERROR|FATAL|SEVERE)\b/i.test(text)) cls += ' log-error';
+  else if (/\bWARN(ING)?\b/i.test(text)) cls += ' log-warn';
+  else if (/joined the game|left the game|<[^>]+>\s/i.test(text)) cls += ' log-player';
+  else if (/\bINFO\b/i.test(text)) cls += ' log-info';
+  return `<span class="${cls}">${esc(text)}</span>`;
+}
+
+function paintServerConsole(forceBottom = false) {
   const pre = document.getElementById('server-console');
   if (!pre) return;
-  pre.textContent = (state.serverLog || []).join('\n');
-  pre.scrollTop = pre.scrollHeight;
+  const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 24;
+  const oldScroll = pre.scrollTop;
+  pre.innerHTML = (state.serverLog || []).map(serverLogLineHtml).join('\n');
+  if (forceBottom || (!state.serverLogPaused && atBottom)) {
+    pre.scrollTop = pre.scrollHeight;
+  } else {
+    pre.scrollTop = oldScroll;
+  }
 }
 
 function appendServerLog(line) {
   if (line == null) return;
   state.serverLog.push(String(line));
   if (state.serverLog.length > 1500) state.serverLog.splice(0, state.serverLog.length - 1500);
-  const pre = document.getElementById('server-console');
-  if (pre) {
-    pre.textContent += `${pre.textContent ? '\n' : ''}${line}`;
-    pre.scrollTop = pre.scrollHeight;
-  }
+  paintServerConsole();
 }
 
 function renderServer(view) {
@@ -5481,6 +5685,9 @@ function renderServer(view) {
       state.serverTab = 'console';
       state.serverWasReady = false;
       state.serverLog = [];
+      state.serverLogPaused = false;
+      state.serverCmdHistory = [];
+      state.serverCmdIndex = -1;
       state.serverPropsLoaded = false;
       state.serverFilesLoaded = { mods: false, plugins: false };
       const s = serverById(state.serverSelected);
@@ -5608,25 +5815,52 @@ async function renderServerTab() {
     body.innerHTML = `
       <div class="server-console-head">
         <span>服务器控制台</span>
-        <button class="btn secondary server-mini-btn" id="srv-log-clear">清空显示</button>
+        <div class="server-console-actions">
+          <button class="btn secondary server-mini-btn" id="srv-log-pause">${state.serverLogPaused ? '继续滚动' : '暂停滚动'}</button>
+          <button class="btn secondary server-mini-btn" id="srv-log-clear">清空显示</button>
+        </div>
       </div>
       <pre class="server-console" id="server-console"></pre>
       <div class="server-command-row">
-        <input id="srv-command" class="server-command-input" placeholder="输入服务器命令，例如 list、say 你好、op 玩家名" autocomplete="off">
+        <input id="srv-command" class="server-command-input" placeholder="输入服务器命令，例如 list、say 你好、op 玩家名（↑↓ 翻历史）" autocomplete="off">
         <button class="btn" id="srv-send">发送</button>
       </div>`;
-    paintServerConsole();
+    paintServerConsole(true);
     const input = document.getElementById('srv-command');
     const send = () => sendServerCommand(input);
     const sendBtn = document.getElementById('srv-send');
     if (sendBtn) sendBtn.onclick = send;
-    if (input) input.onkeydown = (e) => { if (e.key === 'Enter') send(); };
+    if (input) {
+      input.onkeydown = (e) => {
+        if (e.key === 'Enter') { send(); return; }
+        if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+        if (!state.serverCmdHistory.length) return;
+        e.preventDefault();
+        if (e.key === 'ArrowUp') {
+          state.serverCmdIndex = state.serverCmdIndex < 0
+            ? state.serverCmdHistory.length - 1
+            : Math.max(0, state.serverCmdIndex - 1);
+        } else {
+          state.serverCmdIndex = Math.min(state.serverCmdHistory.length - 1, state.serverCmdIndex + 1);
+          if (state.serverCmdIndex >= state.serverCmdHistory.length - 1) state.serverCmdIndex = -1;
+        }
+        input.value = state.serverCmdIndex >= 0 ? state.serverCmdHistory[state.serverCmdIndex] : '';
+        const end = input.value.length;
+        setTimeout(() => input.setSelectionRange(end, end), 0);
+      };
+    }
+    const pause = document.getElementById('srv-log-pause');
+    if (pause) pause.onclick = () => {
+      state.serverLogPaused = !state.serverLogPaused;
+      pause.textContent = state.serverLogPaused ? '继续滚动' : '暂停滚动';
+      if (!state.serverLogPaused) paintServerConsole(true);
+    };
     const clear = document.getElementById('srv-log-clear');
     if (clear) clear.onclick = async () => {
       try {
         await call('clear_server_log', { id: s.id });
         state.serverLog = [];
-        paintServerConsole();
+        paintServerConsole(true);
       } catch (_) { /* call 已提示 */ }
     };
     return;
@@ -5666,6 +5900,10 @@ async function sendServerCommand(input) {
   if (!value) return;
   try {
     await call('send_server_command', { id: s.id, command: value });
+    state.serverCmdHistory = state.serverCmdHistory.filter((cmd) => cmd !== value);
+    state.serverCmdHistory.push(value);
+    if (state.serverCmdHistory.length > 100) state.serverCmdHistory.shift();
+    state.serverCmdIndex = -1;
     input.value = '';
   } catch (_) { /* call 已提示 */ }
 }

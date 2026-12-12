@@ -2,8 +2,11 @@
 
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::sync::Once;
 
 use crate::paths;
+
+static AI_KEY_DECRYPT_WARNING: Once = Once::new();
 
 /// 启动器配置。字段都给合理默认值，旧配置缺字段时自动补齐。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,9 +27,17 @@ pub struct AppConfig {
     pub custom_java_path: String,
     /// 优先使用 BMCLAPI 国内镜像下载游戏本体、依赖库与资源；失败自动回退官方源。
     pub prefer_bmclapi: bool,
-    /// AI 助手接口配置。
+    /// AI 助手接口地址。
     pub ai_endpoint: String,
+    /// AI 助手接口配置。`ai_key` 只在内存中使用，序列化时不会写出。
+    #[serde(default, skip_serializing)]
     pub ai_key: String,
+    /// AES-256-GCM 加密后的 API Key（`enc:v1:...`）。
+    #[serde(default)]
+    pub ai_key_enc: String,
+    /// 是否已经保存过 API Key；前端只读取这个布尔值。
+    #[serde(default)]
+    pub ai_key_set: bool,
     pub ai_model: String,
     /// 启用的内容来源：modrinth / curseforge。
     pub content_sources: Vec<String>,
@@ -58,6 +69,8 @@ impl Default for AppConfig {
             prefer_bmclapi: true,
             ai_endpoint: String::new(),
             ai_key: String::new(),
+            ai_key_enc: String::new(),
+            ai_key_set: false,
             ai_model: String::new(),
             content_sources: vec!["modrinth".into()],
             weather: "sunny".into(),
@@ -107,28 +120,75 @@ impl AppConfig {
 
 /// 读取配置；文件缺失或损坏时返回默认配置。
 pub fn load() -> AppConfig {
-    match fs::read_to_string(paths::config_file()) {
+    let mut cfg = match fs::read_to_string(paths::config_file()) {
         Ok(text) => serde_json::from_str::<AppConfig>(&text).unwrap_or_default(),
         Err(_) => AppConfig::default(),
+    };
+    // `ai_key` 只在内存中保留解密后的明文；磁盘上只有 `ai_key_enc`。
+    if cfg.ai_key.is_empty() && crate::secret::is_encrypted(&cfg.ai_key_enc) {
+        match crate::secret::decrypt(&cfg.ai_key_enc) {
+            Ok(key) => cfg.ai_key = key,
+            Err(err) => AI_KEY_DECRYPT_WARNING.call_once(|| {
+                eprintln!("读取已保存的 AI Key 失败：{err}");
+            }),
+        }
     }
+    // 解密失败时不要把“有密文”误报成“可用 Key”，否则页面会显示已保存但请求必然失败。
+    cfg.ai_key_set = !cfg.ai_key.is_empty();
+    cfg
 }
 
-/// 保存配置到磁盘。
+/// 保存配置到磁盘。API Key 会先加密，明文不会写进 JSON。
 pub fn save(cfg: &AppConfig) -> Result<(), String> {
-    let text = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
+    let mut out = cfg.clone();
+    if !out.ai_key.trim().is_empty() {
+        out.ai_key_enc = crate::secret::encrypt(out.ai_key.trim())?;
+    }
+    out.ai_key.clear();
+    out.ai_key_set = !out.ai_key_enc.is_empty();
+    let text = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
     fs::write(paths::config_file(), text).map_err(|e| e.to_string())?;
     crate::mirror::set_prefer_mirror(cfg.prefer_bmclapi);
     Ok(())
 }
 
+/// 把旧版本遗留的明文 `ai_key` 迁移成密文；启动时调用一次。
+pub fn migrate_legacy_key() -> Result<(), String> {
+    let cfg = load();
+    if !cfg.ai_key.is_empty() && cfg.ai_key_enc.is_empty() {
+        save(&cfg)?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn get_config() -> AppConfig {
-    load()
+    let mut cfg = load();
+    // 前端不需要密文，也不应该拿到明文；只通过 ai_key_set 判断是否已保存。
+    cfg.ai_key.clear();
+    cfg.ai_key_enc.clear();
+    cfg
 }
 
 #[tauri::command]
 pub fn save_config(config: AppConfig) -> Result<(), String> {
-    save(&config)
+    let mut cfg = config;
+    let old = load();
+    if cfg.ai_key.trim().is_empty() {
+        // 页面留空表示“保持原 Key”，不能把已有密钥清掉。
+        if !old.ai_key_enc.is_empty() {
+            if old.ai_key.is_empty() {
+                // 密文存在但本机解不开：这是从别的机器/用户目录复制来的，
+                // 继续保留只会让 AI 请求一直失败，保存其他设置时顺手清掉。
+                cfg.ai_key_enc.clear();
+            } else {
+                cfg.ai_key_enc = old.ai_key_enc;
+            }
+        } else if !old.ai_key.is_empty() {
+            cfg.ai_key = old.ai_key;
+        }
+    }
+    save(&cfg)
 }
 
 #[cfg(test)]
@@ -139,6 +199,17 @@ mod tests {
     fn extra_game_dirs_defaults_to_empty() {
         let cfg: AppConfig = serde_json::from_str(r#"{"download_threads":4}"#).unwrap();
         assert!(cfg.extra_game_dirs.is_empty());
+    }
+
+    #[test]
+    fn ai_key_is_never_serialized_in_plaintext() {
+        let cfg = AppConfig {
+            ai_key: "sk-should-not-leak".into(),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(!json.contains("sk-should-not-leak"));
+        assert!(!json.contains("\"ai_key\""));
     }
 
     #[test]
