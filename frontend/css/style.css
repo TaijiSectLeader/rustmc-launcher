@@ -110,6 +110,7 @@ body::before {
   grid-template-columns: 280px 1fr;
   gap: 16px;
   height: 100%;
+  min-height: 0;
 }
 
 .account-col { display: flex; flex-direction: column; gap: 14px; overflow: auto; }
@@ -178,7 +179,19 @@ body::before {
 .detail-box .detail-title { font-weight: 600; margin-bottom: 4px; }
 .detail-box .dim { color: var(--text-dim); }
 
-.instance-list { display: flex; flex-direction: column; gap: 8px; }
+.instance-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 4px;
+}
+.instance-list::-webkit-scrollbar { width: 8px; }
+.instance-list::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.22); border-radius: 4px; }
+.instance-list::-webkit-scrollbar-track { background: transparent; }
 .instance-item {
   display: flex; align-items: center; gap: 10px;
   background: rgba(255,255,255,0.07);
@@ -194,8 +207,15 @@ body::before {
 .instance-item.selected .check { background: #3fb950; border-color: #3fb950; }
 
 /* 右侧画布 */
-.canvas-col { position: relative; border-radius: 12px; min-height: 300px; }
-.canvas-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.canvas-col {
+  position: relative;
+  border-radius: 12px;
+  display: flex;
+  flex-direction: column;
+  min-height: 300px;
+  overflow: hidden;
+}
+.canvas-head { flex: 0 0 auto; display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .instance-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .instance-tools input { width: 200px; max-width: 46vw; }
 .instance-tools select { width: auto; min-width: 108px; }

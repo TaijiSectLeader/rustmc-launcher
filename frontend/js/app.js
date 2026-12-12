@@ -868,7 +868,6 @@ function render() {
 }
 
 /* ---------------- 启动页 ---------------- */
-let instanceClickTimer = null;
 
 function loadLastPlayed() {
   try {
@@ -931,27 +930,64 @@ function instanceRowsHtml(list) {
       </div>`).join('');
 }
 
+function instanceActionbarHtml(selected) {
+  if (!selected) {
+    return '<div class="instance-actionbar muted" id="instance-actionbar">选择一个实例后可直接启动。</div>';
+  }
+  return `
+    <div class="instance-actionbar" id="instance-actionbar">
+      <div class="instance-current">
+        <div class="instance-name">${esc(selected.name)}</div>
+        <div class="muted">MC ${esc(selected.mc_version)} · ${esc(selected.loader)}${selected.loader_version ? ' ' + esc(selected.loader_version) : ''}</div>
+      </div>
+      <div class="instance-actions">
+        <button class="btn btn-launch-main" id="btn-launch-main">▶ 启动游戏</button>
+        <button class="btn secondary" id="btn-content-mgr-main">管理内容</button>
+        <button class="btn secondary" id="btn-instance-set-main">实例设置</button>
+      </div>
+    </div>`;
+}
+
+function bindMainInstanceActions(view) {
+  const mainContent = $('#btn-content-mgr-main');
+  if (mainContent) mainContent.onclick = () => {
+    if (!state.selectedInstance) { toast('请先选择实例'); return; }
+    openContentManager(state.selectedInstance);
+  };
+  const mainSettings = $('#btn-instance-set-main');
+  if (mainSettings) mainSettings.onclick = () => openInstanceSettings();
+  const mainLaunch = $('#btn-launch-main');
+  if (mainLaunch) mainLaunch.onclick = launchSelected;
+}
+
+// 只更新选中态，不重建整个启动页。
+// 这样滚动到列表下方再点实例时，列表不会跳回顶部，也不会闪一下。
+function paintInstanceSelection(view) {
+  const selected = state.localVersions.find((v) => v.id === state.selectedInstance) || null;
+  view.querySelectorAll('.instance-item[data-id]').forEach((el) => {
+    el.classList.toggle('selected', el.dataset.id === state.selectedInstance);
+  });
+  const bar = document.getElementById('instance-actionbar');
+  if (bar) bar.outerHTML = instanceActionbarHtml(selected);
+  bindMainInstanceActions(view);
+  const detail = document.getElementById('instance-detail-body');
+  if (detail) detail.innerHTML = instanceDetailHtml();
+}
+
 function selectInstance(id, view) {
+  const changed = state.selectedInstance !== id;
   state.selectedInstance = id;
   // 切换实例时收起上一个实例的启动结果，避免把“未找到 Java”之类的
   // 旧错误留在新实例下面，让用户误以为新实例也启动失败。
-  state.launchProgress = { active: false, pct: 0, text: '' };
-  renderPlay(view);
+  if (changed) state.launchProgress = { active: false, pct: 0, text: '' };
+  paintInstanceSelection(view);
 }
 
 function bindInstanceRows(root, view) {
   root.querySelectorAll('.instance-item[data-id]').forEach((el) => {
-    el.addEventListener('click', () => {
-      if (instanceClickTimer) clearTimeout(instanceClickTimer);
-      // 延迟一点再重绘，给双击留出时间；否则第一次点击就把节点换掉，
-      // WebKit 不会再派发 dblclick。
-      instanceClickTimer = setTimeout(() => {
-        instanceClickTimer = null;
-        selectInstance(el.dataset.id, view);
-      }, 300);
-    });
+    // 单击立即选中，不再延迟 300ms；双击仍能在同一个节点上触发。
+    el.addEventListener('click', () => selectInstance(el.dataset.id, view));
     el.addEventListener('dblclick', () => {
-      if (instanceClickTimer) { clearTimeout(instanceClickTimer); instanceClickTimer = null; }
       selectInstance(el.dataset.id, view);
       launchSelected();
     });
@@ -1033,18 +1069,7 @@ function renderPlay(view) {
           </div>
         </div>
 
-        ${selected ? `
-        <div class="instance-actionbar" id="instance-actionbar">
-          <div class="instance-current">
-            <div class="instance-name">${esc(selected.name)}</div>
-            <div class="muted">MC ${esc(selected.mc_version)} · ${esc(selected.loader)}${selected.loader_version ? ' ' + esc(selected.loader_version) : ''}</div>
-          </div>
-          <div class="instance-actions">
-            <button class="btn btn-launch-main" id="btn-launch-main">▶ 启动游戏</button>
-            <button class="btn secondary" id="btn-content-mgr-main">管理内容</button>
-            <button class="btn secondary" id="btn-instance-set-main">实例设置</button>
-          </div>
-        </div>` : '<div class="instance-actionbar muted" id="instance-actionbar">选择一个实例后可直接启动。</div>'}
+        ${instanceActionbarHtml(selected)}
 
         <div class="launch-progress ${state.launchProgress.active ? '' : 'hidden'}" id="launch-progress">
           <div class="task-head"><span>启动进度</span><span id="launch-progress-pct">${esc(state.launchProgress.pct)}%</span></div>
@@ -1070,13 +1095,7 @@ function renderPlay(view) {
       if (state.selectedInstance && !visible.some((v) => v.id === state.selectedInstance)) {
         state.selectedInstance = null;
         state.launchProgress = { active: false, pct: 0, text: '' };
-        const bar = $('#instance-actionbar');
-        if (bar) {
-          bar.className = 'instance-actionbar muted';
-          bar.textContent = '选择一个实例后可直接启动。';
-        }
-        const detail = $('#instance-detail-body');
-        if (detail) detail.innerHTML = '<div class="dim">未选择实例</div>';
+        paintInstanceSelection(view);
       }
       renderInstanceList(view);
     };
@@ -1119,15 +1138,7 @@ function renderPlay(view) {
     if (!state.selectedInstance) { toast('请先选择实例'); return; }
     openContentManager(state.selectedInstance, 'log');
   };
-  const mainContent = $('#btn-content-mgr-main');
-  if (mainContent) mainContent.onclick = () => {
-    if (!state.selectedInstance) { toast('请先选择实例'); return; }
-    openContentManager(state.selectedInstance);
-  };
-  const mainSettings = $('#btn-instance-set-main');
-  if (mainSettings) mainSettings.onclick = () => openInstanceSettings();
-  const mainLaunch = $('#btn-launch-main');
-  if (mainLaunch) mainLaunch.onclick = launchSelected;
+  bindMainInstanceActions(view);
 }
 
 function instanceDetailHtml() {
