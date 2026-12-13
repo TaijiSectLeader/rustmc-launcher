@@ -7361,7 +7361,7 @@ function setAppMode(mode) {
 }
 
 function updateModeVersion() {
-  const v = String(state.launcherVersion || '0.10.3').replace(/^v/i, '');
+  const v = String(state.launcherVersion || '0.10.4').replace(/^v/i, '');
   const title = document.querySelector('.status-bar .app-title');
   if (title) title.textContent = `MC Weather Launcher v${v}`;
   const el = document.getElementById('mode-version');
