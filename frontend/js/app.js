@@ -40,6 +40,7 @@ const state = {
   dockOpen: true,
   launchProgress: { active: false, pct: 0, text: '' },
   launcherVersion: '',
+  isPro: false,
   updateChecking: false,
   aiLog: [],
   // 启动防抖：避免连续点击拉起多个游戏实例
@@ -7084,7 +7085,304 @@ async function openServerSettings(s) {
   };
 }
 
+/* ---------------- Pro：启动器 / 工作室双模式 ---------------- */
+const studioState = {
+  seq: 0,
+  workers: [
+    { id: 'w1', name: '前端工作机', kind: 'ai', platform: 'Doubao · 本地演示', host: '127.0.0.1', state: '在线' },
+    { id: 'w2', name: '文档工作机', kind: 'ai', platform: 'Doubao · 本地演示', host: '127.0.0.1', state: '在线' },
+    { id: 'w3', name: '局域网真人', kind: 'human', platform: '同一局域网 · 示例', host: '192.168.1.23', state: '空闲' },
+  ],
+  reviewers: [
+    { id: 'r1', name: '审核机 01', kind: 'reviewer', platform: '本地规则 + AI 演示', host: '127.0.0.1', state: '在线' },
+  ],
+  logs: [
+    {
+      id: 'sample-1', time: '21:42', text: '启动页布局检查', status: '已完成', statusClass: 'done', filter: 'done',
+      sub: '前端工作机 · 检查 1024 / 1240 宽度下的实例列表与左侧栏',
+    },
+    {
+      id: 'sample-2', time: '21:36', text: '下载页版本筛选回归', status: '审核中', statusClass: 'review', filter: 'review',
+      sub: '文档工作机 · 等待审核机确认版本筛选结果，未提交代码',
+    },
+    {
+      id: 'sample-3', time: '21:30', text: '工作机 w2 加入工作室', status: '系统', statusClass: '', filter: 'all',
+      sub: '来源：本机演示 · 加入前已声明能力：文档、回归检查',
+    },
+  ],
+};
+
+function studioStamp() {
+  const d = new Date();
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+function studioKindLabel(kind) {
+  return kind === 'human' ? '真人' : kind === 'reviewer' ? '审核' : 'AI';
+}
+
+function studioWorkerCard(w, removable = true) {
+  const avatarClass = w.kind === 'human' ? 'human' : w.kind === 'reviewer' ? 'reviewer' : '';
+  const kind = studioKindLabel(w.kind);
+  return `<div class="worker-card" data-studio-worker="${esc(w.id)}">
+    <div class="worker-avatar ${avatarClass}">${kind}</div>
+    <div class="worker-body">
+      <div class="worker-name">${esc(w.name)} <span class="studio-pill" style="padding:1px 5px;font-size:9px">${kind}</span></div>
+      <div class="worker-meta">${esc(w.platform || '')}<br>${esc(w.host || '')}</div>
+      <div class="worker-state ${w.state === '忙碌' ? 'busy' : ''}">${esc(w.state || '在线')}</div>
+    </div>
+    ${removable ? `<button class="worker-remove" type="button" title="移除演示节点" data-remove-worker="${esc(w.id)}">×</button>` : ''}
+  </div>`;
+}
+
+function renderStudio() {
+  const shell = document.getElementById('studio-shell');
+  if (!shell) return;
+  const filter = state.studioFilter || 'all';
+  const tab = state.studioTab || 'workers';
+  const logs = studioState.logs.filter((l) => filter === 'all' || l.filter === filter);
+  const workers = studioState.workers;
+  const reviewers = studioState.reviewers;
+  const targets = [
+    '<option value="auto">自动分配</option>',
+    ...reviewers.map((r) => `<option value="${esc(r.id)}">${esc(r.name)}（审核）</option>`),
+    ...workers.map((w) => `<option value="${esc(w.id)}">${esc(w.name)}（工作机）</option>`),
+  ].join('');
+
+  shell.innerHTML = `
+    <aside class="studio-panel studio-left">
+      <div class="studio-panel-head">
+        <div>
+          <div class="studio-title">工作室</div>
+          <div class="studio-kicker">LOCAL WORKSPACE · 本地演示</div>
+        </div>
+        <span class="studio-pill">PRO</span>
+      </div>
+      <div class="studio-tabs">
+        <button class="studio-tab ${tab === 'workers' ? 'active' : ''}" type="button" data-studio-tab="workers">工作机 <b>${workers.length}</b></button>
+        <button class="studio-tab ${tab === 'reviewers' ? 'active' : ''}" type="button" data-studio-tab="reviewers">审核机 <b>${reviewers.length}</b></button>
+      </div>
+      ${tab === 'workers' ? `<div class="studio-section">
+        ${workers.map((w) => studioWorkerCard(w)).join('')}
+        <button class="studio-add" type="button" id="studio-add-worker">＋ 添加演示工作机</button>
+      </div>` : `<div class="studio-section">
+        ${reviewers.map((r) => studioWorkerCard(r, false)).join('')}
+        <button class="studio-add" type="button" id="studio-add-reviewer">＋ 添加演示审核机</button>
+      </div>`}
+      <div class="studio-hint">
+        这是本地交互原型：节点和任务只写入当前页面，不会连接真实 AI、局域网或执行代码。
+        正式版再加入配对、沙箱和审核提交。
+      </div>
+    </aside>
+
+    <section class="studio-panel studio-main">
+      <div class="studio-panel-head">
+        <div>
+          <div class="studio-title">操作记录</div>
+          <div class="studio-kicker">主机视角 · 审核通过后才允许提交</div>
+        </div>
+        <span class="studio-pill ok">本地演示</span>
+      </div>
+      <div class="studio-toolbar">
+        <button class="studio-filter ${filter === 'all' ? 'active' : ''}" type="button" data-studio-filter="all">全部</button>
+        <button class="studio-filter ${filter === 'wait' ? 'active' : ''}" type="button" data-studio-filter="wait">待审核</button>
+        <button class="studio-filter ${filter === 'review' ? 'active' : ''}" type="button" data-studio-filter="review">审核中</button>
+        <button class="studio-filter ${filter === 'done' ? 'active' : ''}" type="button" data-studio-filter="done">已完成</button>
+        <span class="spacer"></span>
+        <button class="studio-clear" type="button" id="studio-clear-log">清空演示记录</button>
+      </div>
+      <div class="studio-log" id="studio-log">
+        ${logs.length ? logs.map((l) => `<div class="studio-log-item">
+          <div class="studio-log-time">${esc(l.time)}</div>
+          <div>
+            <div class="studio-log-text">${esc(l.text)}</div>
+            ${l.sub ? `<div class="studio-log-sub">${esc(l.sub)}</div>` : ''}
+          </div>
+          <span class="studio-log-status ${esc(l.statusClass || '')}">${esc(l.status)}</span>
+        </div>`).join('') : '<div class="studio-empty">当前筛选下没有记录。<br>在下方发送一个演示任务试试。</div>'}
+      </div>
+    </section>
+
+    <aside class="studio-panel studio-right">
+      <div class="studio-panel-head">
+        <div>
+          <div class="studio-title">当前拓扑</div>
+          <div class="studio-kicker">主机 / 审核机 / 工作机</div>
+        </div>
+        <span class="studio-pill ok">● 在线</span>
+      </div>
+      <div class="studio-node host">
+        <div class="studio-node-name">当前操作电脑 <span class="studio-pill">主机</span></div>
+        <div class="studio-node-meta">本机 · 127.0.0.1 · 负责发送与最终确认</div>
+      </div>
+      <div class="studio-node-line">↓</div>
+      ${reviewers.length ? `<div class="studio-node reviewer">
+        <div class="studio-node-name">${esc(reviewers[0].name)} <span class="studio-pill">审核</span></div>
+        <div class="studio-node-meta">${esc(reviewers[0].platform || '')}<br>${esc(reviewers[0].host || '')}</div>
+      </div>` : ''}
+      <div class="studio-node-line">↓</div>
+      <div class="studio-worker-grid">
+        ${workers.map((w) => `<div class="studio-worker-mini"><b>${esc(w.name)}</b>${esc(w.state || '在线')} · ${esc(w.host || '')}</div>`).join('') || '<div class="studio-empty">还没有工作机</div>'}
+      </div>
+      <div class="studio-hint">
+        红色为主机，蓝色为审核机，青色为工作机。正式版会在连线上显示心跳、任务 ID 和审核结论。
+      </div>
+    </aside>
+
+    <section class="studio-panel studio-dispatch">
+      <div class="studio-dispatch-head">
+        <div>
+          <div class="studio-title">主机发送台</div>
+          <div class="studio-kicker">把需求发给审核机或工作机；提交前需要审核</div>
+        </div>
+        <span class="studio-pill">DEMO</span>
+      </div>
+      <div class="studio-dispatch-row">
+        <textarea id="studio-input" placeholder="描述一个任务，例如：检查启动页在 1024 宽度下左侧栏和实例列表是否重叠，只输出问题和修改建议。"></textarea>
+        <div class="studio-dispatch-side">
+          <select class="studio-select" id="studio-target">${targets}</select>
+          <label class="studio-check"><input type="checkbox" id="studio-need-review" checked> 提交前需要审核</label>
+          <button class="studio-send" type="button" id="studio-send">发送任务</button>
+        </div>
+      </div>
+    </section>`;
+
+  const addWorker = (kind) => {
+    const n = kind === 'reviewer' ? studioState.reviewers.length + 1 : studioState.workers.length + 1;
+    const item = {
+      id: `${kind === 'reviewer' ? 'r' : 'w'}-${Date.now()}`,
+      name: `${kind === 'reviewer' ? '审核机' : '工作机'} ${String(n).padStart(2, '0')}`,
+      kind,
+      platform: kind === 'reviewer' ? '本地规则 + AI 演示' : 'Doubao · 本地演示',
+      host: '127.0.0.1',
+      state: '在线',
+    };
+    if (kind === 'reviewer') studioState.reviewers.push(item);
+    else studioState.workers.push(item);
+    state.studioTab = kind === 'reviewer' ? 'reviewers' : 'workers';
+    studioState.logs.unshift({
+      id: `log-${Date.now()}`, time: studioStamp(), text: `${item.name} 加入工作室`,
+      status: '系统', statusClass: '', filter: 'all', sub: '本地演示节点 · 未建立真实连接',
+    });
+    renderStudio();
+    toast(`${item.name} 已加入（演示）`, 3000);
+  };
+
+  const addWorkerBtn = shell.querySelector('#studio-add-worker');
+  if (addWorkerBtn) addWorkerBtn.onclick = () => addWorker('worker');
+  const addReviewerBtn = shell.querySelector('#studio-add-reviewer');
+  if (addReviewerBtn) addReviewerBtn.onclick = () => addWorker('reviewer');
+  shell.querySelectorAll('[data-studio-tab]').forEach((btn) => {
+    btn.onclick = () => {
+      state.studioTab = btn.dataset.studioTab;
+      renderStudio();
+    };
+  });
+  shell.querySelectorAll('[data-studio-filter]').forEach((btn) => {
+    btn.onclick = () => {
+      state.studioFilter = btn.dataset.studioFilter;
+      renderStudio();
+    };
+  });
+  shell.querySelector('#studio-clear-log').onclick = () => {
+    studioState.logs = [];
+    renderStudio();
+    toast('演示记录已清空', 2500);
+  };
+  shell.querySelectorAll('[data-remove-worker]').forEach((btn) => {
+    btn.onclick = () => {
+      const id = btn.dataset.removeWorker;
+      studioState.workers = studioState.workers.filter((w) => w.id !== id);
+      studioState.reviewers = studioState.reviewers.filter((r) => r.id !== id);
+      renderStudio();
+    };
+  });
+  const send = () => {
+    const input = shell.querySelector('#studio-input');
+    const text = (input.value || '').trim();
+    if (!text) {
+      toast('先写一个任务再发送', 3000);
+      input.focus();
+      return;
+    }
+    const targetEl = shell.querySelector('#studio-target');
+    const targetText = targetEl.options[targetEl.selectedIndex].textContent;
+    const needReview = shell.querySelector('#studio-need-review').checked;
+    const entry = {
+      id: `log-${Date.now()}`,
+      time: studioStamp(),
+      text,
+      status: needReview ? '待审核' : '已发送',
+      statusClass: needReview ? 'wait' : '',
+      filter: needReview ? 'wait' : 'review',
+      sub: `目标：${targetText} · 发起：当前主机 · 本地演示，未真正执行`,
+    };
+    studioState.logs.unshift(entry);
+    input.value = '';
+    renderStudio();
+    toast('演示任务已发送（不会真的执行）', 3500);
+    if (needReview) {
+      setTimeout(() => {
+        entry.status = '审核中';
+        entry.statusClass = 'review';
+        entry.filter = 'review';
+        entry.sub = `目标：${targetText} · 审核机正在检查 · 本地演示`;
+        if (state.appMode === 'studio') renderStudio();
+      }, 1200);
+      setTimeout(() => {
+        entry.status = '演示完成';
+        entry.statusClass = 'done';
+        entry.filter = 'done';
+        entry.sub = `目标：${targetText} · 审核通过后的演示结果 · 未提交代码`;
+        if (state.appMode === 'studio') renderStudio();
+      }, 3200);
+    }
+  };
+  shell.querySelector('#studio-send').onclick = send;
+  shell.querySelector('#studio-input').addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault();
+      send();
+    }
+  });
+}
+
+function setAppMode(mode) {
+  state.appMode = mode;
+  document.body.dataset.mode = mode;
+  document.querySelectorAll('.mode-btn').forEach((b) => {
+    b.classList.toggle('active', b.dataset.mode === mode);
+  });
+  const launcher = document.getElementById('launcher-shell');
+  const studio = document.getElementById('studio-shell');
+  if (launcher) launcher.classList.toggle('hidden', mode !== 'launcher');
+  if (studio) studio.classList.toggle('hidden', mode !== 'studio');
+  if (mode === 'studio') renderStudio();
+}
+
+function updateModeVersion() {
+  const v = String(state.launcherVersion || '0.10.1').replace(/^v/i, '');
+  const title = document.querySelector('.status-bar .app-title');
+  if (title) title.textContent = `MC Weather Launcher v${v}`;
+  const el = document.getElementById('mode-version');
+  if (!el) return;
+  el.textContent = `MC Weather Launcher v${v}`;
+}
+
 /* ---------------- 初始化 ---------------- */
+// 普通版与 Pro 版共用同一套前端资源，但 Pro 的外壳只能在 Pro 二进制里出现。
+// 用可执行文件名判断，避免普通版发布包意外带出“工作室”入口。
+function applyBuildShell(isPro) {
+  state.isPro = Boolean(isPro);
+  document.body.classList.toggle('pro-build', state.isPro);
+  document.getElementById('mode-bar')?.classList.toggle('hidden', !state.isPro);
+  document.getElementById('side-nav')?.classList.toggle('hidden', !state.isPro);
+  document.getElementById('nav-bar')?.classList.toggle('hidden', state.isPro);
+  if (!state.isPro) {
+    document.getElementById('studio-shell')?.classList.add('hidden');
+  }
+}
+
 // 把未捕获的前端异常直接显示出来，避免按钮点了没反应却没有任何提示。
 window.addEventListener('error', (event) => {
   const msg = event && (event.message || (event.error && event.error.message));
@@ -7097,9 +7395,15 @@ window.addEventListener('unhandledrejection', (event) => {
 });
 
 async function init() {
+  const isPro = await call('is_pro_build').catch(() => false);
+  applyBuildShell(isPro);
   document.querySelectorAll('.nav-btn').forEach((b) => {
     b.addEventListener('click', () => switchView(b.dataset.view));
   });
+  document.querySelectorAll('.mode-btn').forEach((b) => {
+    b.addEventListener('click', () => setAppMode(b.dataset.mode));
+  });
+  setAppMode('launcher');
 
   // 后端依赖下载进度：驱动当前任务的进度条。
   const tauriEvent = (window.__TAURI__ && window.__TAURI__.event) || null;
@@ -7209,6 +7513,7 @@ async function init() {
     state.accounts = await call('list_accounts');
     state.localVersions = await call('list_local_versions');
   } catch (_) { /* 占位容错 */ }
+  updateModeVersion();
   applyBackground();
   setupNativeFileDrop();
   // 每分钟重新检测天气与时段，满足“背景每分钟刷新”的要求。

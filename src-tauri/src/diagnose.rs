@@ -46,10 +46,7 @@ pub fn read_log_tail(run_dir: &Path) -> String {
     let Ok(entries) = fs::read_dir(&crash_dir) else {
         return String::new();
     };
-    let mut files: Vec<_> = entries
-        .flatten()
-        .filter(|e| e.path().is_file())
-        .collect();
+    let mut files: Vec<_> = entries.flatten().filter(|e| e.path().is_file()).collect();
     files.sort_by_key(|e| e.metadata().and_then(|m| m.modified()).ok());
     files
         .last()
@@ -82,11 +79,7 @@ fn evidence(lines: &[&str], needles: &[&str]) -> Vec<String> {
     out
 }
 
-fn rule(
-    log: &str,
-    code: Option<i32>,
-    required_java: Option<u32>,
-) -> Option<Diagnosis> {
+fn rule(log: &str, code: Option<i32>, required_java: Option<u32>) -> Option<Diagnosis> {
     let lower = log.to_lowercase();
     let lines: Vec<&str> = log.lines().collect();
 
@@ -107,7 +100,11 @@ fn rule(
         );
         d.evidence = evidence(
             &lines,
-            &["unsupportedclassversionerror", "class file version", "java runtime"],
+            &[
+                "unsupportedclassversionerror",
+                "class file version",
+                "java runtime",
+            ],
         );
         return Some(d);
     }
@@ -145,10 +142,7 @@ fn rule(
                 "检查前置是否被禁用，或版本是否与当前游戏版本/加载器匹配。",
             ],
         );
-        d.evidence = evidence(
-            &lines,
-            &["missing", "requires", "dependency", "mod id"],
-        );
+        d.evidence = evidence(&lines, &["missing", "requires", "dependency", "mod id"]);
         return Some(d);
     }
 
@@ -196,7 +190,11 @@ fn rule(
         );
         d.evidence = evidence(
             &lines,
-            &["could not find or load main class", "noclassdeffound", "classnotfound"],
+            &[
+                "could not find or load main class",
+                "noclassdeffound",
+                "classnotfound",
+            ],
         );
         return Some(d);
     }
@@ -214,7 +212,9 @@ fn rule(
         return Some(d);
     }
 
-    if lower.contains("glfw") || lower.contains("opengl") || lower.contains("failed to create window")
+    if lower.contains("glfw")
+        || lower.contains("opengl")
+        || lower.contains("failed to create window")
     {
         let mut d = Diagnosis::new(
             "graphics",
@@ -243,7 +243,12 @@ fn rule(
         );
         d.evidence = evidence(
             &lines,
-            &["invalidcredential", "authenticationexception", "failed to login", "invalid session"],
+            &[
+                "invalidcredential",
+                "authenticationexception",
+                "failed to login",
+                "invalid session",
+            ],
         );
         return Some(d);
     }
@@ -304,8 +309,8 @@ pub fn diagnose(log: &str, code: Option<i32>, required_java: Option<u32>) -> Dia
 /// 命令：手动分析某个实例最近的日志（内容管理的「诊断」入口）。
 #[tauri::command]
 pub fn diagnose_instance(version_id: String) -> Result<Diagnosis, String> {
-    let meta = crate::versions::load_instance(&version_id)
-        .ok_or_else(|| "实例不存在".to_string())?;
+    let meta =
+        crate::versions::load_instance(&version_id).ok_or_else(|| "实例不存在".to_string())?;
     let log = read_log_tail(&meta.run_dir());
     if log.trim().is_empty() {
         return Err("该实例还没有日志，先启动一次游戏再诊断".into());

@@ -175,11 +175,7 @@ pub async fn install_local_modpack(
     path: String,
     task_id: Option<String>,
 ) -> Result<LocalVersion, String> {
-    crate::cancel::with_task(
-        task_id,
-        install_local_modpack_inner(&path, Some(&app)),
-    )
-    .await
+    crate::cancel::with_task(task_id, install_local_modpack_inner(&path, Some(&app))).await
 }
 
 pub async fn install_local_modpack_inner(
@@ -320,13 +316,8 @@ async fn install_pack_plan(
         if plan.loader.eq_ignore_ascii_case("forge")
             && let Some(optifine) = &plan.optifine_version
         {
-            crate::loaders::install_optifine_mod(
-                &plan.mc_version,
-                optifine,
-                &instance_id,
-                app,
-            )
-            .await?;
+            crate::loaders::install_optifine_mod(&plan.mc_version, optifine, &instance_id, app)
+                .await?;
         }
 
         // 6. 把实例显示名改成整合包名，并写一份整合包元信息，便于以后识别。
@@ -334,8 +325,8 @@ async fn install_pack_plan(
             .ok_or_else(|| "整合包实例登记失败：找不到 instance.json".to_string())?;
         meta.local.name = plan.name.clone();
         meta.local.version_type = "release".into();
-        let optifine_only = plan.loader.eq_ignore_ascii_case("vanilla")
-            && plan.optifine_version.is_some();
+        let optifine_only =
+            plan.loader.eq_ignore_ascii_case("vanilla") && plan.optifine_version.is_some();
         meta.local.loader = if optifine_only {
             "OptiFine".to_string()
         } else {
@@ -2002,9 +1993,6 @@ mod tests {
             normalize_optifine_version("1.20.1-HD_U_I5_pre4", "1.20.1"),
             "HD_U_I5_pre4"
         );
-        assert_eq!(
-            normalize_optifine_version("HD_U_I5", "1.20.1"),
-            "HD_U_I5"
-        );
+        assert_eq!(normalize_optifine_version("HD_U_I5", "1.20.1"), "HD_U_I5");
     }
 }

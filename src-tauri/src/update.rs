@@ -122,10 +122,14 @@ fn old_update_candidates(dest: &Path) -> Vec<PathBuf> {
                 continue;
             }
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if name.ends_with(".blockmap") || name.ends_with(".diffpart") || name.ends_with(".part") {
+            if name.ends_with(".blockmap") || name.ends_with(".diffpart") || name.ends_with(".part")
+            {
                 continue;
             }
-            if fs::metadata(&path).map(|m| m.len() >= DEFAULT_BLOCK_SIZE).unwrap_or(false) {
+            if fs::metadata(&path)
+                .map(|m| m.len() >= DEFAULT_BLOCK_SIZE)
+                .unwrap_or(false)
+            {
                 extra.push(path);
             }
         }
@@ -290,18 +294,35 @@ async fn try_differential_download(
 
     let part = dest.with_extension(format!(
         "{}diffpart",
-        dest.extension().and_then(|e| e.to_str()).map(|e| format!("{e}.")).unwrap_or_default()
+        dest.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!("{e}."))
+            .unwrap_or_default()
     ));
     let _ = fs::remove_file(&part);
     let result: Result<(), String> = async {
-        let mut target = tokio::fs::File::create(&part).await.map_err(|e| e.to_string())?;
+        let mut target = tokio::fs::File::create(&part)
+            .await
+            .map_err(|e| e.to_string())?;
         target.set_len(map.size).await.map_err(|e| e.to_string())?;
-        let mut old = tokio::fs::File::open(&old_path).await.map_err(|e| e.to_string())?;
+        let mut old = tokio::fs::File::open(&old_path)
+            .await
+            .map_err(|e| e.to_string())?;
         for (i, source_block) in plan.iter().enumerate() {
-            let Some(source_block) = source_block else { continue };
+            let Some(source_block) = source_block else {
+                continue;
+            };
             let offset = i as u64 * block_size;
             let length = (map.size - offset).min(block_size);
-            copy_local_block(&mut old, &mut target, block_size, *source_block, i as u64, length).await?;
+            copy_local_block(
+                &mut old,
+                &mut target,
+                block_size,
+                *source_block,
+                i as u64,
+                length,
+            )
+            .await?;
         }
         drop(old);
 
@@ -329,7 +350,10 @@ async fn try_differential_download(
             if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
                 return Err("下载源不支持 Range".into());
             }
-            target.seek(std::io::SeekFrom::Start(start)).await.map_err(|e| e.to_string())?;
+            target
+                .seek(std::io::SeekFrom::Start(start))
+                .await
+                .map_err(|e| e.to_string())?;
             let mut stream = resp.bytes_stream();
             let mut written = 0u64;
             while let Some(chunk) = stream.next().await {
@@ -341,7 +365,10 @@ async fn try_differential_download(
                     "update-progress",
                     UpdateProgress {
                         stage: "download".into(),
-                        message: format!("差量更新：已下载变化部分 {:.1} MB", downloaded as f64 / 1048576.0),
+                        message: format!(
+                            "差量更新：已下载变化部分 {:.1} MB",
+                            downloaded as f64 / 1048576.0
+                        ),
                         bytes: (map.size - (end - start + 1)) + downloaded,
                         total: map.size,
                     },
@@ -689,6 +716,24 @@ fn pick_asset(assets: &[GhAsset]) -> Option<(GhAsset, String)> {
 #[tauri::command]
 pub fn launcher_version() -> String {
     current_version()
+}
+
+/// 当前运行的二进制是否是 Pro 版。
+///
+/// 普通版和 Pro 版共用前端资源；普通版的发布包里不能出现“启动器 / 工作室”
+/// 外壳，因此由后端按可执行文件名给出权威判断，前端只负责隐藏对应区域。
+#[tauri::command]
+pub fn is_pro_build() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(stem) = exe.file_stem().map(|s| s.to_string_lossy().to_lowercase()) else {
+        return false;
+    };
+    matches!(
+        stem.as_str(),
+        "mc-weather-launcher-pro" | "mc weather launcher pro"
+    )
 }
 
 /// 启动时 / 设置页手动检查更新。网络失败返回 Err，前端静默忽略启动检查。
@@ -1043,8 +1088,12 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn ignores_blockmap_assets_when_picking_installer() {
-        assert!(is_aux_asset("MC.Weather.Launcher_0.10.0_amd64.AppImage.blockmap"));
-        assert!(is_aux_asset("MC.Weather.Launcher_0.10.0_x64-setup.exe.sha256"));
+        assert!(is_aux_asset(
+            "MC.Weather.Launcher_0.10.0_amd64.AppImage.blockmap"
+        ));
+        assert!(is_aux_asset(
+            "MC.Weather.Launcher_0.10.0_x64-setup.exe.sha256"
+        ));
         assert!(!is_aux_asset("MC.Weather.Launcher_0.10.0_amd64.AppImage"));
         let assets = vec![
             GhAsset {

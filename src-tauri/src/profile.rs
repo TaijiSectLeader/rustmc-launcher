@@ -39,10 +39,7 @@ fn microsoft_account(account_id: &str) -> Result<Account, String> {
 }
 
 /// 读取微软档案并同步本地缓存的皮肤 / 披风信息。
-async fn fetch_profile(
-    client: &reqwest::Client,
-    token: &str,
-) -> Result<AccountProfile, String> {
+async fn fetch_profile(client: &reqwest::Client, token: &str) -> Result<AccountProfile, String> {
     let resp = client
         .get(PROFILE_URL)
         .bearer_auth(token)
@@ -105,14 +102,10 @@ fn parse_profile(value: &serde_json::Value) -> AccountProfile {
                             .and_then(|v| v.as_str())
                             .unwrap_or("披风")
                             .to_string(),
-                        url: c
-                            .get("url")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .replace(
-                                "http://textures.minecraft.net",
-                                "https://textures.minecraft.net",
-                            ),
+                        url: c.get("url").and_then(|v| v.as_str()).unwrap_or("").replace(
+                            "http://textures.minecraft.net",
+                            "https://textures.minecraft.net",
+                        ),
                     })
                 })
                 .collect::<Vec<_>>()
@@ -122,9 +115,9 @@ fn parse_profile(value: &serde_json::Value) -> AccountProfile {
         .get("capes")
         .and_then(|v| v.as_array())
         .and_then(|items| {
-            items.iter().find(|item| {
-                item.get("state").and_then(|v| v.as_str()) == Some("ACTIVE")
-            })
+            items
+                .iter()
+                .find(|item| item.get("state").and_then(|v| v.as_str()) == Some("ACTIVE"))
         })
         .and_then(|item| item.get("id"))
         .and_then(|v| v.as_str())
@@ -224,7 +217,9 @@ fn normalize_variant(variant: &str) -> Result<&'static str, String> {
     match variant.trim().to_ascii_lowercase().as_str() {
         "slim" => Ok("slim"),
         "classic" | "" => Ok("classic"),
-        other => Err(format!("不支持的皮肤模型：{other}（只能是 classic 或 slim）")),
+        other => Err(format!(
+            "不支持的皮肤模型：{other}（只能是 classic 或 slim）"
+        )),
     }
 }
 
@@ -417,7 +412,11 @@ mod tests {
         });
         let profile = parse_profile(&value);
         assert_eq!(profile.skin_variant, "slim");
-        assert!(profile.skin_url.starts_with("https://textures.minecraft.net/skin/new"));
+        assert!(
+            profile
+                .skin_url
+                .starts_with("https://textures.minecraft.net/skin/new")
+        );
         assert_eq!(profile.cape_id, "cape-2");
         assert_eq!(profile.capes.len(), 2);
         assert_eq!(profile.capes[1].alias, "Vanilla");

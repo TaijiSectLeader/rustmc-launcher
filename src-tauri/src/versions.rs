@@ -7,7 +7,6 @@ use std::path::PathBuf;
 use crate::model::{LocalVersion, VersionEntry};
 use crate::paths;
 
-
 /// 本地实例元数据（落盘到实例目录的 `instance.json`）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct InstanceMeta {
@@ -193,7 +192,7 @@ struct ManifestItem {
 /// 拉取 Mojang 在线版本清单。
 #[tauri::command]
 pub async fn get_manifest() -> Result<Vec<VersionEntry>, String> {
-    let client = reqwest::Client::new();
+    let client = crate::download::http_client()?;
     let manifest = fetch_manifest_with_mirror(&client).await?;
 
     Ok(manifest
@@ -271,9 +270,7 @@ struct DownloadArtifact {
 }
 
 /// 拉版本清单：优先 BMCLAPI，失败或内容不完整时回退官方。
-async fn fetch_manifest_with_mirror(
-    client: &reqwest::Client,
-) -> Result<ManifestResponse, String> {
+async fn fetch_manifest_with_mirror(client: &reqwest::Client) -> Result<ManifestResponse, String> {
     let mut last_err = String::new();
     for url in crate::mirror::manifest_urls() {
         match client.get(&url).send().await {
@@ -372,7 +369,7 @@ pub async fn ensure_vanilla_base(
         "正在准备原版元数据",
         &format!("Minecraft {mc_version}"),
     );
-    let client = reqwest::Client::new();
+    let client = crate::download::http_client()?;
     let manifest = fetch_manifest_with_mirror(&client).await?;
     let item = manifest
         .versions
@@ -380,8 +377,7 @@ pub async fn ensure_vanilla_base(
         .find(|v| v.id == mc_version)
         .ok_or_else(|| format!("清单中未找到 Minecraft {mc_version}"))?;
 
-    let (body_text, vjson) =
-        fetch_version_json_with_mirror(&client, mc_version, &item.url).await?;
+    let (body_text, vjson) = fetch_version_json_with_mirror(&client, mc_version, &item.url).await?;
     let client_jar = vjson
         .downloads
         .get("client")
@@ -447,7 +443,7 @@ pub async fn download_version_inner(
     version_id: &str,
     app: Option<&tauri::AppHandle>,
 ) -> Result<LocalVersion, String> {
-    let client = reqwest::Client::new();
+    let client = crate::download::http_client()?;
     let version_id = version_id.to_string();
 
     // 0. 本地已完整安装（jar + 版本 JSON + 依赖完成标记）时直接返回，避免重复下载。
@@ -664,7 +660,8 @@ mod tests {
     /// Prism / MultiMC 的实例根目录本来就是独立目录，即使误写 isolated
     /// 也不能再套一层 `versions/<id>`。
     #[test]
-    fn prism_instance_stays_at_instance_root() {        let meta = InstanceMeta {
+    fn prism_instance_stays_at_instance_root() {
+        let meta = InstanceMeta {
             local: LocalVersion {
                 id: "fabric-1.20.1".into(),
                 name: "Prism".into(),
@@ -675,7 +672,8 @@ mod tests {
                 ..Default::default()
             },
             game_root: "/tmp/prism/instances/fabric/minecraft".into(),
-            external_version_dir: "/tmp/prism/instances/fabric/minecraft/versions/fabric-1.20.1".into(),
+            external_version_dir: "/tmp/prism/instances/fabric/minecraft/versions/fabric-1.20.1"
+                .into(),
             isolated: Some(true),
             ..Default::default()
         };

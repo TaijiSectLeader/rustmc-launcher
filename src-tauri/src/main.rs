@@ -61,6 +61,7 @@ pub fn run() {
             config::save_config,
             // 启动器自更新
             update::launcher_version,
+            update::is_pro_build,
             update::check_launcher_update,
             update::download_launcher_update,
             update::install_launcher_update,

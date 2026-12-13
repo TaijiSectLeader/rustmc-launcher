@@ -257,7 +257,12 @@ pub(crate) fn content_target(id: &str) -> Result<(PathBuf, String, String, Strin
         other => other,
     }
     .to_string();
-    Ok((server_dir(&server.id)?, server.mc_version, loader, server.name))
+    Ok((
+        server_dir(&server.id)?,
+        server.mc_version,
+        loader,
+        server.name,
+    ))
 }
 
 fn save_server(server: &ServerInstance) -> Result<(), String> {
@@ -465,15 +470,19 @@ pub async fn create_server(
         }
         "paper" => {
             emit_progress(&app, "正在查询 Paper 构建", mc_version, 8);
-            download_paper_server(mc_version, &jar_path, &app).await.map(|v| {
-                loader_version = v;
-            })
+            download_paper_server(mc_version, &jar_path, &app)
+                .await
+                .map(|v| {
+                    loader_version = v;
+                })
         }
         "fabric" => {
             emit_progress(&app, "正在查询 Fabric 服务端", mc_version, 8);
-            download_fabric_server(mc_version, &loader_version, &jar_path, &app).await.map(|v| {
-                loader_version = v;
-            })
+            download_fabric_server(mc_version, &loader_version, &jar_path, &app)
+                .await
+                .map(|v| {
+                    loader_version = v;
+                })
         }
         "forge" => {
             emit_progress(&app, "正在安装 Forge 服务端", mc_version, 8);
@@ -534,10 +543,7 @@ pub async fn create_server(
         auto_restart: true,
     };
     write_eula(&dir, server.eula)?;
-    write_properties(
-        &dir,
-        &default_properties(&server),
-    )?;
+    write_properties(&dir, &default_properties(&server))?;
     save_server(&server)?;
     emit_progress(&app, "服务器创建完成", &server.name, 100);
     view_for(&manager, server)
@@ -592,8 +598,7 @@ fn eula_accepted(dir: &Path) -> bool {
         .map(|text| {
             text.lines().any(|line| {
                 let line = line.trim();
-                line.eq_ignore_ascii_case("eula=true")
-                    || line.eq_ignore_ascii_case("eula = true")
+                line.eq_ignore_ascii_case("eula=true") || line.eq_ignore_ascii_case("eula = true")
             })
         })
         .unwrap_or(false)
@@ -632,7 +637,9 @@ async fn get_json(client: &reqwest::Client, url: &str) -> Result<serde_json::Val
         .map_err(|e| format!("请求失败 {url}：{e}"))?
         .error_for_status()
         .map_err(|e| format!("请求失败 {url}：{e}"))?;
-    resp.json().await.map_err(|e| format!("响应解析失败 {url}：{e}"))
+    resp.json()
+        .await
+        .map_err(|e| format!("响应解析失败 {url}：{e}"))
 }
 
 async fn first_json(urls: &[String]) -> Result<serde_json::Value, String> {
@@ -656,7 +663,11 @@ async fn download_vanilla_server(
     let item = manifest
         .get("versions")
         .and_then(|v| v.as_array())
-        .and_then(|versions| versions.iter().find(|v| v.get("id").and_then(|i| i.as_str()) == Some(mc_version)))
+        .and_then(|versions| {
+            versions
+                .iter()
+                .find(|v| v.get("id").and_then(|i| i.as_str()) == Some(mc_version))
+        })
         .ok_or_else(|| format!("版本清单中未找到 Minecraft {mc_version}"))?;
     let official = item
         .get("url")
@@ -730,16 +741,9 @@ async fn download_paper_server(
         .ok_or_else(|| "Paper 构建缺少下载地址".to_string())?;
     emit_progress(app, "正在下载 Paper 服务端", &format!("build {number}"), 20);
     let client = http_client();
-    download::fetch_to_file(
-        &client,
-        url,
-        dest,
-        "",
-        0,
-        config::load().file_threads(),
-    )
-    .await
-    .map_err(|e| format!("下载 Paper 服务端失败：{e}"))?;
+    download::fetch_to_file(&client, url, dest, "", 0, config::load().file_threads())
+        .await
+        .map_err(|e| format!("下载 Paper 服务端失败：{e}"))?;
     Ok(number.to_string())
 }
 
@@ -768,7 +772,8 @@ async fn download_fabric_server(
     } else {
         requested_loader.trim().to_string()
     };
-    let installers = first_json(&["https://meta.fabricmc.net/v2/versions/installer".to_string()]).await?;
+    let installers =
+        first_json(&["https://meta.fabricmc.net/v2/versions/installer".to_string()]).await?;
     let installer = installers
         .as_array()
         .and_then(|items| {
@@ -783,18 +788,16 @@ async fn download_fabric_server(
     let url = format!(
         "https://meta.fabricmc.net/v2/versions/loader/{mc_version}/{loader}/{installer}/server/jar"
     );
-    emit_progress(app, "正在下载 Fabric 服务端", &format!("loader {loader}"), 20);
+    emit_progress(
+        app,
+        "正在下载 Fabric 服务端",
+        &format!("loader {loader}"),
+        20,
+    );
     let client = http_client();
-    download::fetch_to_file(
-        &client,
-        &url,
-        dest,
-        "",
-        0,
-        config::load().file_threads(),
-    )
-    .await
-    .map_err(|e| format!("下载 Fabric 服务端失败：{e}"))?;
+    download::fetch_to_file(&client, &url, dest, "", 0, config::load().file_threads())
+        .await
+        .map_err(|e| format!("下载 Fabric 服务端失败：{e}"))?;
     Ok(loader)
 }
 
@@ -811,7 +814,12 @@ async fn install_forge_server(
     } else {
         requested.trim().to_string()
     };
-    emit_progress(app, "正在下载 Forge 安装器", &format!("{mc_version}-{version}"), 12);
+    emit_progress(
+        app,
+        "正在下载 Forge 安装器",
+        &format!("{mc_version}-{version}"),
+        12,
+    );
     let installer = dir.join(".forge-installer.jar");
     let url = format!(
         "https://bmclapi2.bangbang93.com/forge/download?mcversion={mc_version}&version={version}&category=installer&format=jar"
@@ -820,22 +828,36 @@ async fn install_forge_server(
     fetch_bytes_to_file(&client, &url, &installer).await?;
     emit_progress(app, "正在准备 Forge 依赖", "BMCL 镜像", 16);
     seed_installer_libraries(&installer, dir, app).await;
-    emit_progress(app, "正在安装 Forge 服务端", "安装器运行中，可能需要几分钟", 22);
+    emit_progress(
+        app,
+        "正在安装 Forge 服务端",
+        "安装器运行中，可能需要几分钟",
+        22,
+    );
     let java = pick_java_for(mc_version, "").await?;
     run_installer(&java, &installer, dir, &["--installServer", "."]).await?;
     let _ = fs::remove_file(&installer);
     find_loader_args(dir, "forge").map_err(|e| format!("Forge 安装后缺少启动参数：{e}"))?;
-    emit_progress(app, "Forge 服务端安装完成", &format!("{mc_version}-{version}"), 45);
+    emit_progress(
+        app,
+        "Forge 服务端安装完成",
+        &format!("{mc_version}-{version}"),
+        45,
+    );
     Ok(version)
 }
 
 async fn resolve_forge_version(mc_version: &str) -> Result<String, String> {
     let promos = first_json(&[
-        "https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json".to_string(),
+        "https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json"
+            .to_string(),
     ])
     .await;
     if let Ok(value) = promos {
-        for key in [format!("{mc_version}-recommended"), format!("{mc_version}-latest")] {
+        for key in [
+            format!("{mc_version}-recommended"),
+            format!("{mc_version}-latest"),
+        ] {
             if let Some(version) = value
                 .get("promos")
                 .and_then(|p| p.get(&key))
@@ -880,7 +902,12 @@ async fn install_neoforge_server(
     fetch_bytes_to_file(&client, &url, &installer).await?;
     emit_progress(app, "正在准备 NeoForge 依赖", "BMCL 镜像", 16);
     seed_installer_libraries(&installer, dir, app).await;
-    emit_progress(app, "正在安装 NeoForge 服务端", "安装器运行中，可能需要几分钟", 22);
+    emit_progress(
+        app,
+        "正在安装 NeoForge 服务端",
+        "安装器运行中，可能需要几分钟",
+        22,
+    );
     let java = pick_java_for(mc_version, "").await?;
     run_installer(&java, &installer, dir, &["--installServer", "."]).await?;
     let _ = fs::remove_file(&installer);
@@ -947,21 +974,32 @@ async fn install_quilt_server(
     } else {
         requested.trim().to_string()
     };
-    let installers = first_json(&["https://meta.quiltmc.org/v3/versions/installer".to_string()]).await?;
+    let installers =
+        first_json(&["https://meta.quiltmc.org/v3/versions/installer".to_string()]).await?;
     let installer_version = installers
         .as_array()
         .and_then(|items| items.first())
         .and_then(|v| v.get("version"))
         .and_then(|v| v.as_str())
         .ok_or_else(|| "Quilt 安装器列表为空".to_string())?;
-    emit_progress(app, "正在下载 Quilt 安装器", &format!("loader {loader}"), 12);
+    emit_progress(
+        app,
+        "正在下载 Quilt 安装器",
+        &format!("loader {loader}"),
+        12,
+    );
     let installer = dir.join(".quilt-installer.jar");
     let url = format!(
         "https://maven.quiltmc.org/repository/release/org/quiltmc/quilt-installer/{installer_version}/quilt-installer-{installer_version}.jar"
     );
     let client = http_client();
     fetch_bytes_to_file(&client, &url, &installer).await?;
-    emit_progress(app, "正在安装 Quilt 服务端", "安装器运行中，可能需要几分钟", 20);
+    emit_progress(
+        app,
+        "正在安装 Quilt 服务端",
+        "安装器运行中，可能需要几分钟",
+        20,
+    );
     let java = pick_java_for(mc_version, "").await?;
     let install_dir = format!("--install-dir={}", dir.to_string_lossy());
     run_installer(
@@ -999,7 +1037,10 @@ async fn fetch_bytes_to_file(
         .map_err(|e| format!("下载失败 {url}：{e}"))?
         .error_for_status()
         .map_err(|e| format!("下载失败 {url}：{e}"))?;
-    let bytes = resp.bytes().await.map_err(|e| format!("下载失败 {url}：{e}"))?;
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("下载失败 {url}：{e}"))?;
     if bytes.len() < 1024 || &bytes[..2] != b"PK" {
         return Err(format!("下载到的不是有效 jar 安装器：{url}"));
     }
@@ -1033,10 +1074,7 @@ async fn run_installer(
         .map_err(|e| format!("启动加载器安装器失败：{e}"))?;
     if !output.status.success() {
         let tail = tail_text(&output.stdout, &output.stderr, 16);
-        return Err(format!(
-            "加载器安装器退出失败（{}）：{tail}",
-            output.status
-        ));
+        return Err(format!("加载器安装器退出失败（{}）：{tail}", output.status));
     }
     Ok(())
 }
@@ -1151,7 +1189,12 @@ async fn seed_installer_libraries(installer: &Path, dir: &Path, app: &tauri::App
         let _ = fs::write(&dest, &bytes);
         if i % 12 == 0 {
             let pct = 16 + ((i as u32 * 8) / total as u32);
-            emit_progress(app, "正在准备加载器依赖", &format!("{}/{}", i + 1, total), pct as u8);
+            emit_progress(
+                app,
+                "正在准备加载器依赖",
+                &format!("{}/{}", i + 1, total),
+                pct as u8,
+            );
         }
     }
 }
@@ -1170,7 +1213,10 @@ fn maven_path(coord: &str) -> Option<String> {
     } else {
         format!("{artifact}-{version}-{classifier}.jar")
     };
-    Some(format!("{}/{artifact}/{version}/{name}", group.replace('.', "/")))
+    Some(format!(
+        "{}/{artifact}/{version}/{name}",
+        group.replace('.', "/")
+    ))
 }
 
 fn safe_relative(path: &str) -> Option<&Path> {
@@ -1407,10 +1453,7 @@ fn spawn_monitor(
                 stdin.take();
             }
             if let Ok(mut map) = manager.lock()
-                && map
-                    .get(&id)
-                    .map(|p| Arc::ptr_eq(p, &proc))
-                    .unwrap_or(false)
+                && map.get(&id).map(|p| Arc::ptr_eq(p, &proc)).unwrap_or(false)
             {
                 map.remove(&id);
             }
@@ -1532,14 +1575,8 @@ async fn start_server_inner(
     };
 
     let cfg = config::load();
-    let min = server
-        .min_memory_mb
-        .unwrap_or(cfg.min_memory_mb)
-        .max(512);
-    let max = server
-        .max_memory_mb
-        .unwrap_or(cfg.max_memory_mb)
-        .max(min);
+    let min = server.min_memory_mb.unwrap_or(cfg.min_memory_mb).max(512);
+    let max = server.max_memory_mb.unwrap_or(cfg.max_memory_mb).max(min);
     let java_path = pick_server_java(&server).await?;
 
     let log_path = dir.join("logs").join("latest.log");
@@ -1554,8 +1591,7 @@ async fn start_server_inner(
             .arg(format!("@{}", rel.to_string_lossy()))
             .arg("nogui");
     } else {
-        cmd.arg(format!("-Xms{min}M"))
-            .arg(format!("-Xmx{max}M"));
+        cmd.arg(format!("-Xms{min}M")).arg(format!("-Xmx{max}M"));
         for arg in server.jvm_args.split_whitespace() {
             cmd.arg(arg);
         }
@@ -1625,7 +1661,10 @@ async fn start_server_inner(
     spawn_monitor(manager.clone(), id.clone(), proc.clone(), app.clone());
 
     let status = status_for(Some(&proc));
-    let _ = app.emit("server-status", serde_json::json!({"id": id, "status": status}));
+    let _ = app.emit(
+        "server-status",
+        serde_json::json!({"id": id, "status": status}),
+    );
     Ok(status)
 }
 
@@ -1719,10 +1758,17 @@ pub fn get_server_log(id: String, limit: Option<usize>) -> Result<Vec<String>, S
     file.read_to_end(&mut bytes)
         .map_err(|e| format!("读取日志失败：{e}"))?;
     let mut text = String::from_utf8_lossy(&bytes).into_owned();
-    if start > 0 && let Some(pos) = text.find('\n') {
+    if start > 0
+        && let Some(pos) = text.find('\n')
+    {
         text = text[pos + 1..].to_string();
     }
-    let mut lines = text.lines().rev().take(limit).map(String::from).collect::<Vec<_>>();
+    let mut lines = text
+        .lines()
+        .rev()
+        .take(limit)
+        .map(String::from)
+        .collect::<Vec<_>>();
     lines.reverse();
     Ok(lines)
 }
@@ -1799,8 +1845,7 @@ fn zip_server_dir(
         } else if meta.is_file() {
             zip.start_file(rel, opts)
                 .map_err(|e| format!("写入备份失败：{e}"))?;
-            let mut file = fs::File::open(&path)
-                .map_err(|e| format!("读取备份文件失败：{e}"))?;
+            let mut file = fs::File::open(&path).map_err(|e| format!("读取备份文件失败：{e}"))?;
             std::io::copy(&mut file, zip).map_err(|e| format!("写入备份失败：{e}"))?;
         }
     }
@@ -1833,7 +1878,10 @@ fn create_server_backup_inner(id: &str) -> Result<ServerBackup, String> {
 pub fn list_server_backups(id: String) -> Result<Vec<ServerBackup>, String> {
     let dir = backup_dir(&id)?;
     let mut out = Vec::new();
-    for entry in fs::read_dir(dir).map_err(|e| format!("读取备份目录失败：{e}"))?.flatten() {
+    for entry in fs::read_dir(dir)
+        .map_err(|e| format!("读取备份目录失败：{e}"))?
+        .flatten()
+    {
         let name = entry.file_name().to_string_lossy().into_owned();
         if validate_backup_name(&name).is_err() {
             continue;
@@ -1923,8 +1971,7 @@ pub async fn restore_server_backup(
         if names.iter().any(|n| n == top || n.starts_with(&prefix)) {
             let target = dir.join(top);
             if target.exists() {
-                fs::remove_dir_all(&target)
-                    .map_err(|e| format!("清理旧目录 {top} 失败：{e}"))?;
+                fs::remove_dir_all(&target).map_err(|e| format!("清理旧目录 {top} 失败：{e}"))?;
             }
         }
     }
@@ -1949,10 +1996,9 @@ pub async fn restore_server_backup(
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
             }
-            let mut out = fs::File::create(&target)
-                .map_err(|e| format!("写入恢复文件失败：{e}"))?;
-            std::io::copy(&mut entry, &mut out)
-                .map_err(|e| format!("写入恢复文件失败：{e}"))?;
+            let mut out =
+                fs::File::create(&target).map_err(|e| format!("写入恢复文件失败：{e}"))?;
+            std::io::copy(&mut entry, &mut out).map_err(|e| format!("写入恢复文件失败：{e}"))?;
         }
     }
     view_for(&manager, load_server(&id)?)
@@ -1960,11 +2006,7 @@ pub async fn restore_server_backup(
 
 fn validate_player_name(name: &str) -> Result<(), String> {
     let count = name.chars().count();
-    if !(1..=16).contains(&count)
-        || !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
+    if !(1..=16).contains(&count) || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return Err("玩家名只能包含字母、数字和下划线，长度 1–16".into());
     }
     Ok(())
@@ -2001,10 +2043,7 @@ fn read_property_bool(dir: &Path, key: &str) -> bool {
     })
 }
 
-fn read_server_players_inner(
-    id: &str,
-    manager: &ServerManager,
-) -> Result<ServerPlayers, String> {
+fn read_server_players_inner(id: &str, manager: &ServerManager) -> Result<ServerPlayers, String> {
     let dir = server_dir(id)?;
     let online = managed(manager, id)?
         .map(|p| {
@@ -2256,7 +2295,14 @@ pub fn set_server_whitelist(
     if let Some(proc) = managed(&manager, &id)?
         && proc.alive.load(Ordering::SeqCst)
     {
-        write_server_command(&proc, if enabled { "whitelist on" } else { "whitelist off" })?;
+        write_server_command(
+            &proc,
+            if enabled {
+                "whitelist on"
+            } else {
+                "whitelist off"
+            },
+        )?;
     }
     read_server_players_inner(&id, &manager)
 }
@@ -2469,12 +2515,7 @@ fn server_files_dir(id: &str, folder: &str) -> Result<PathBuf, String> {
 }
 
 fn validate_file_name(name: &str) -> Result<(), String> {
-    if name.is_empty()
-        || name.contains('/')
-        || name.contains('\\')
-        || name == "."
-        || name == ".."
-    {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name == "." || name == ".." {
         return Err("文件名不合法".into());
     }
     if !name.ends_with(".jar") {
@@ -2816,5 +2857,4 @@ mod tests {
         assert!(!names.iter().any(|n| n.starts_with("backups/")));
         let _ = fs::remove_dir_all(&root);
     }
-
 }

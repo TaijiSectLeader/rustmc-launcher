@@ -1,0 +1,15 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "MC Weather Launcher Pro",
+  "mainBinaryName": "mc-weather-launcher-pro",
+  "bundle": {
+    "targets": ["deb", "appimage"],
+    "icon": [
+      "icons/pro/32x32.png",
+      "icons/pro/128x128.png",
+      "icons/pro/128x128@2x.png",
+      "icons/pro/icon.icns",
+      "icons/pro/icon.ico"
+    ]
+  }
+}

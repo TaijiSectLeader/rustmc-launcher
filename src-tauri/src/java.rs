@@ -693,7 +693,12 @@ async fn download_jre_emit(major: u32, app: Option<&tauri::AppHandle>) -> Result
     if crate::config::load().prefer_bmclapi
         && let Some(mirror) = adoptium_mirror_url(&client, major).await
     {
-        emit_java(app, "正在使用国内 Java 镜像", 10, &format!("清华 TUNA · Java {major}"));
+        emit_java(
+            app,
+            "正在使用国内 Java 镜像",
+            10,
+            &format!("清华 TUNA · Java {major}"),
+        );
         candidates.push(mirror);
     }
     candidates.push(official);

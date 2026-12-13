@@ -7,7 +7,7 @@
 //! 4. 解压原生库到实例 `natives/` 目录；
 //! 5. 组装 classpath 与游戏 / JVM 参数。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -275,6 +275,7 @@ async fn run_job(client: &reqwest::Client, job: Job, file_threads: usize) -> Res
     let mut last_err = String::new();
     for raw in &job.urls {
         for url in crate::mirror::resource_urls(raw) {
+            let from_mirror = url.starts_with(crate::mirror::BMCLAPI);
             match crate::download::fetch_to_file(
                 client,
                 &url,
@@ -286,7 +287,14 @@ async fn run_job(client: &reqwest::Client, job: Job, file_threads: usize) -> Res
             .await
             {
                 Ok(()) => return Ok(()),
-                Err(e) => last_err = e,
+                Err(e) => {
+                    if from_mirror {
+                        // 镜像 429 / 连接被重置 / 超时后不要每个文件都再等三次；
+                        // 接下来两分钟优先官方源，避免整个安装被镜像拖死。
+                        crate::mirror::mark_mirror_failure();
+                    }
+                    last_err = e;
+                }
             }
         }
     }
@@ -318,9 +326,24 @@ async fn run_jobs(
     // 256 个并发连接会在 macOS / 部分路由器上直接触发 connect 失败，
     // 表现为“error sending request for url”，启动卡在资源下载。
     // 16 个并发文件足以跑满带宽，同时明显更稳；单文件最多 8 片。
-    const MAX_PARALLEL_FILES: usize = 16;
-    let task_threads = crate::download::clamp_threads(task_threads).min(MAX_PARALLEL_FILES);
+    const MAX_PARALLEL_FILES: usize = 64;
+    let configured_threads = crate::download::clamp_threads(task_threads).min(MAX_PARALLEL_FILES);
     let file_threads = crate::download::clamp_threads(file_threads).min(8);
+    // 资源文件有几千个、每个只有几十 KB 到几百 KB。默认配置只有 4 路时，
+    // 安装时间几乎全耗在等 HTTP 往返上；这里对“大量小文件”自动提高并发，
+    // 大文件或少量文件仍尊重用户设置，避免把带宽和连接数打满。
+    let average_size = if total > 0 {
+        total_bytes / total as u64
+    } else {
+        0
+    };
+    let task_threads = if average_size <= 2 * 1024 * 1024 && total >= 200 {
+        configured_threads.max(32)
+    } else if average_size <= 2 * 1024 * 1024 && total >= 50 {
+        configured_threads.max(16)
+    } else {
+        configured_threads
+    };
     // 把目标文件名带进结果，任务列表才能显示“正在下载哪一个文件”。
     // 资源对象优先用逻辑名（sounds/...），库文件用文件名。
     let jobs: Vec<(Job, String)> = jobs
@@ -379,6 +402,81 @@ async fn run_jobs(
         }
     }
     Ok(())
+}
+
+/// 把一组加载器 profile 的 libraries 预取到指定根目录。
+///
+/// 主要给 Forge / NeoForge 安装器使用：官方 installer 自己下载 libraries 时
+/// 是串行的，也不走启动器的 BMCLAPI 镜像；先把 installer 声明的所有库按本
+/// 启动器的并发 / 镜像链路下载好，installer 发现文件已存在就会跳过下载，
+/// 只负责跑处理器。这样既保留官方 installer 的补丁链，又接近 HMCL 的安装速度。
+pub(crate) async fn prefetch_libraries(
+    lib_root: &Path,
+    libs: &[Library],
+    app: Option<&tauri::AppHandle>,
+    stage: &str,
+) -> Result<usize, String> {
+    let client = crate::download::http_client()?;
+    let cfg = crate::config::load();
+    let mut jobs = Vec::new();
+    let mut seen = HashSet::new();
+
+    for lib in libs {
+        if !rule_allows(&lib.rules) {
+            continue;
+        }
+        let artifact = lib.downloads.as_ref().and_then(|d| d.artifact.as_ref());
+        let rel = artifact
+            .map(|a| a.path.clone())
+            .filter(|p| !p.is_empty())
+            .or_else(|| maven_path(&lib.name));
+        let Some(rel) = rel else {
+            continue;
+        };
+        let dest = lib_root.join(&rel);
+        if !seen.insert(dest.clone()) {
+            continue;
+        }
+        let base = lib
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.trim_end_matches('/').to_string());
+        let (urls, sha1, size) = if let Some(artifact) = artifact {
+            let urls = if !artifact.url.is_empty() {
+                vec![artifact.url.clone()]
+            } else if let Some(base) = &base {
+                vec![format!("{base}/{rel}")]
+            } else {
+                continue;
+            };
+            (urls, artifact.sha1.clone(), artifact.size)
+        } else if let Some(base) = &base {
+            (vec![format!("{base}/{rel}")], String::new(), 0)
+        } else {
+            continue;
+        };
+        jobs.push(Job {
+            urls,
+            dest,
+            sha1,
+            size,
+            label: rel.rsplit('/').next().map(|s| s.to_string()),
+        });
+    }
+
+    let count = jobs.len();
+    run_jobs(
+        &client,
+        jobs,
+        stage,
+        app,
+        cfg.task_threads(),
+        cfg.file_threads(),
+    )
+    .await?;
+    Ok(count)
 }
 
 /* ---------------- 供给主流程 ---------------- */
@@ -709,10 +807,7 @@ pub async fn provision_with_session(
         load_detail_for(&meta).ok_or_else(|| "实例缺少版本元数据，请重新下载该版本".to_string())?;
     detail = resolve_inheritance_at(detail, &meta.base_root())?;
 
-    let client = reqwest::Client::builder()
-        .user_agent("MCWeatherLauncher/0.1")
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = crate::download::http_client()?;
 
     let lib_root = meta.libraries_root();
     let assets_root = meta.assets_root();
@@ -855,7 +950,12 @@ pub async fn provision_with_session(
                     .join(&object.hash[..2])
                     .join(&object.hash);
                 jobs.push(Job {
-                    urls: vec![format!("{}/{}/{}", RESOURCES_BASE, &object.hash[..2], object.hash)],
+                    urls: vec![format!(
+                        "{}/{}/{}",
+                        RESOURCES_BASE,
+                        &object.hash[..2],
+                        object.hash
+                    )],
                     dest,
                     sha1: object.hash.clone(),
                     size: object.size,

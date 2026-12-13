@@ -413,9 +413,8 @@ pub async fn search_content(
     };
     let mc_version = mc_version.unwrap_or_default();
     let sort = sort.unwrap_or_default();
-    let cache_key = format!(
-        "{kind}\u{1f}{query}\u{1f}{loader}\u{1f}{source}\u{1f}{mc_version}\u{1f}{sort}"
-    );
+    let cache_key =
+        format!("{kind}\u{1f}{query}\u{1f}{loader}\u{1f}{source}\u{1f}{mc_version}\u{1f}{sort}");
     let (token, mut cancel_rx) = match begin_search_request(request_key.as_deref()) {
         Some((token, rx)) => (Some(token), Some(rx)),
         None => (None, None),
@@ -2755,15 +2754,9 @@ async fn download_content_target(
         file.size,
     );
     if kind == "mod" && include_dependencies {
-        let (installed, warnings) = auto_install_dependencies(
-            &client,
-            &target,
-            &project_id,
-            &version_id,
-            &source,
-            app,
-        )
-        .await;
+        let (installed, warnings) =
+            auto_install_dependencies(&client, &target, &project_id, &version_id, &source, app)
+                .await;
         emit_dependency_result(app, &installed, &warnings);
         if let Err(err) = crate::cancel::check() {
             if !already_installed {

@@ -10,6 +10,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use futures::StreamExt;
 use sha1::{Digest, Sha1};
@@ -26,6 +27,21 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// 把线程数收敛到合法区间。
 pub fn clamp_threads(threads: usize) -> usize {
     threads.clamp(1, MAX_THREADS)
+}
+
+/// 统一的下载 HTTP 客户端。
+///
+/// 必须设置连接超时和单次读取超时：镜像或 CDN 偶发挂起时，默认客户端
+/// 会让一个分片任务占住并发槽位很久，表现为“安装卡住、几十分钟不动”。
+/// 这里不设置总超时，避免大文件在慢速网络上被整体误杀。
+pub fn http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .user_agent(concat!("MCWeatherLauncher/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(20))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .build()
+        .map_err(|e| format!("创建下载客户端失败：{e}"))
 }
 
 /// 计算某个文件应切成几片。
@@ -326,16 +342,28 @@ pub async fn fetch_to_file(
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
 
-    let meta = probe(client, url).await.unwrap_or(RemoteMeta {
-        size: 0,
-        ranges: false,
-    });
+    // 资源文件数量通常有几千个，而且大小、SHA-1、目标大小在资源索引里
+    // 已经全部知道。此时再为每个文件发一次 `Range: bytes=0-0` 探测，
+    // 等于把请求数翻倍，几千个小文件会因此多花好几分钟。
+    // 只有大小未知，或确实需要判断大文件是否支持分片时才探测。
+    let need_probe = expected_size == 0 || (threads > 1 && expected_size >= SEG_MIN_SIZE);
+    let meta = if need_probe {
+        probe(client, url).await.unwrap_or(RemoteMeta {
+            size: 0,
+            ranges: false,
+        })
+    } else {
+        RemoteMeta {
+            size: expected_size,
+            ranges: false,
+        }
+    };
     let size = if expected_size > 0 {
         expected_size
     } else {
         meta.size
     };
-    let segs = if meta.ranges {
+    let segs = if need_probe && meta.ranges {
         segments_for(size, threads)
     } else {
         1
@@ -444,7 +472,16 @@ pub async fn fetch_to_file_any(
                 let _ = fs::remove_file(entry.path());
             }
         }
-        match fetch_to_file(client, url, &temp_dest, expected_sha1, expected_size, threads).await {
+        match fetch_to_file(
+            client,
+            url,
+            &temp_dest,
+            expected_sha1,
+            expected_size,
+            threads,
+        )
+        .await
+        {
             Ok(()) => {
                 if dest.exists() {
                     let _ = fs::remove_file(dest);
@@ -576,7 +613,10 @@ mod tests {
         })
         .await
         .unwrap_err();
-        assert!(crate::cancel::is_cancel_error(&err), "应返回取消错误：{err}");
+        assert!(
+            crate::cancel::is_cancel_error(&err),
+            "应返回取消错误：{err}"
+        );
         assert!(!dest.exists());
     }
 }

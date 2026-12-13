@@ -11,7 +11,7 @@
   <header class="status-bar">
     <div class="status-left">
       <span class="app-icon"></span>
-      <span class="app-title">MC Weather Launcher v0.10.0</span>
+      <span class="app-title">MC Weather Launcher v0.10.1</span>
     </div>
     <div class="status-dots">
       <span class="dot dot-yellow" title="最小化"></span>
@@ -20,7 +20,7 @@
     </div>
   </header>
 
-  <!-- 青色功能横条 -->
+  <!-- 普通版：顶部青色功能横条（Pro 构建会自动隐藏） -->
   <nav class="cyan-bar" id="nav-bar">
     <button class="nav-btn active" data-view="play">启动</button>
     <button class="nav-btn" data-view="download">下载</button>
@@ -32,8 +32,41 @@
     <button class="nav-btn" data-view="tasks">后台任务列表</button>
   </nav>
 
-  <!-- 主视图区 -->
-  <main id="view" class="view"></main>
+  <!-- Pro 外壳：启动器 / 工作室（普通版默认隐藏） -->
+  <header class="mode-bar hidden" id="mode-bar">
+    <button class="mode-btn active" data-mode="launcher" type="button">启动器</button>
+    <div class="mode-status">
+      <span class="mode-version" id="mode-version">MC Weather Launcher v0.10.1</span>
+      <span class="mode-sub">Pro 预览</span>
+    </div>
+    <button class="mode-btn" data-mode="studio" type="button">工作室 <span class="pro-tag">PRO</span></button>
+  </header>
+
+  <div class="app-body" id="launcher-shell">
+    <!-- 启动器功能列表（原顶部标签迁到左侧） -->
+    <aside class="side-nav hidden" id="side-nav">
+      <div class="side-nav-title">功能列表</div>
+      <button class="nav-btn active" data-view="play" type="button">启动</button>
+      <button class="nav-btn" data-view="download" type="button">下载</button>
+      <button class="nav-btn" data-view="lan" type="button">联机</button>
+      <button class="nav-btn" data-view="server" type="button">服务器</button>
+      <div class="side-nav-gap"></div>
+      <button class="nav-btn" data-view="settings" type="button">设置</button>
+      <button class="nav-btn" data-view="java" type="button">Java 下载</button>
+      <button class="nav-btn" data-view="ai" type="button">启动器 AI 设置</button>
+      <button class="nav-btn" data-view="tasks" type="button">后台任务列表</button>
+      <div class="side-nav-footer">
+        <span class="side-nav-dot"></span>
+        <span>Pro 工作区</span>
+      </div>
+    </aside>
+
+    <!-- 主视图区 -->
+    <main id="view" class="view"></main>
+  </div>
+
+  <!-- 工作室模式：本地可交互原型，不接真实工作机 -->
+  <section id="studio-shell" class="studio-shell hidden"></section>
 
   <!-- 全局提示 -->
   <div id="toast" class="toast hidden"></div>

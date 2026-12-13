@@ -742,7 +742,8 @@ async fn install_optifine_into_staging(
     });
     fs::write(
         dir.join("version.json"),
-        serde_json::to_vec_pretty(&profile).map_err(|e| format!("生成 OptiFine 版本 JSON 失败：{e}"))?,
+        serde_json::to_vec_pretty(&profile)
+            .map_err(|e| format!("生成 OptiFine 版本 JSON 失败：{e}"))?,
     )
     .map_err(|e| format!("写入 OptiFine 版本 JSON 失败：{e}"))?;
 
@@ -774,11 +775,7 @@ async fn install_optifine_into_staging(
 }
 
 /// 生成本地库在版本 JSON 中的条目；没有 URL，供给时按磁盘文件直接进 classpath。
-fn optifine_local_library(
-    name: &str,
-    rel: &str,
-    path: &Path,
-) -> Result<serde_json::Value, String> {
+fn optifine_local_library(name: &str, rel: &str, path: &Path) -> Result<serde_json::Value, String> {
     let sha1 = crate::download::file_sha1(path)
         .ok_or_else(|| format!("计算 OptiFine 库校验失败：{}", path.display()))?;
     let size = fs::metadata(path)
@@ -830,40 +827,39 @@ fn extract_optifine_launchwrapper(
     } else {
         Some(format!("launchwrapper-of-{wrapper_version}.jar"))
     };
-    let (entry_name, name, rel) = if let Some(name) =
-        preferred.filter(|n| names.iter().any(|x| x == n))
-    {
-        let version = name
-            .trim_start_matches("launchwrapper-of-")
-            .trim_end_matches(".jar")
-            .to_string();
-        (
-            name.clone(),
-            format!("optifine:launchwrapper-of:{version}"),
-            format!("optifine/launchwrapper-of/{version}/launchwrapper-of-{version}.jar"),
-        )
-    } else if let Some(name) = names
-        .iter()
-        .find(|n| n.starts_with("launchwrapper-of-") && n.ends_with(".jar"))
-    {
-        let version = name
-            .trim_start_matches("launchwrapper-of-")
-            .trim_end_matches(".jar")
-            .to_string();
-        (
-            name.clone(),
-            format!("optifine:launchwrapper-of:{version}"),
-            format!("optifine/launchwrapper-of/{version}/launchwrapper-of-{version}.jar"),
-        )
-    } else if names.iter().any(|n| n == "launchwrapper-2.0.jar") {
-        (
-            "launchwrapper-2.0.jar".to_string(),
-            "optifine:launchwrapper:2.0".to_string(),
-            "optifine/launchwrapper/2.0/launchwrapper-2.0.jar".to_string(),
-        )
-    } else {
-        return Ok(None);
-    };
+    let (entry_name, name, rel) =
+        if let Some(name) = preferred.filter(|n| names.iter().any(|x| x == n)) {
+            let version = name
+                .trim_start_matches("launchwrapper-of-")
+                .trim_end_matches(".jar")
+                .to_string();
+            (
+                name.clone(),
+                format!("optifine:launchwrapper-of:{version}"),
+                format!("optifine/launchwrapper-of/{version}/launchwrapper-of-{version}.jar"),
+            )
+        } else if let Some(name) = names
+            .iter()
+            .find(|n| n.starts_with("launchwrapper-of-") && n.ends_with(".jar"))
+        {
+            let version = name
+                .trim_start_matches("launchwrapper-of-")
+                .trim_end_matches(".jar")
+                .to_string();
+            (
+                name.clone(),
+                format!("optifine:launchwrapper-of:{version}"),
+                format!("optifine/launchwrapper-of/{version}/launchwrapper-of-{version}.jar"),
+            )
+        } else if names.iter().any(|n| n == "launchwrapper-2.0.jar") {
+            (
+                "launchwrapper-2.0.jar".to_string(),
+                "optifine:launchwrapper:2.0".to_string(),
+                "optifine/launchwrapper/2.0/launchwrapper-2.0.jar".to_string(),
+            )
+        } else {
+            return Ok(None);
+        };
 
     let dest = lib_root.join(&rel);
     if let Some(parent) = dest.parent() {
@@ -877,11 +873,120 @@ fn extract_optifine_launchwrapper(
     Ok(Some((name, rel, dest)))
 }
 
+/// 从 Forge / NeoForge installer 的 zip 中读取 JSON 条目。
+fn read_installer_json(
+    archive: &mut zip::ZipArchive<fs::File>,
+    name: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    use std::io::Read;
+    let mut entry = match archive.by_name(name) {
+        Ok(entry) => entry,
+        Err(zip::result::ZipError::FileNotFound) => return Ok(None),
+        Err(e) => return Err(format!("读取安装器 {name} 失败：{e}")),
+    };
+    let mut text = String::new();
+    entry
+        .read_to_string(&mut text)
+        .map_err(|e| format!("读取安装器 {name} 失败：{e}"))?;
+    serde_json::from_str(&text)
+        .map(Some)
+        .map_err(|e| format!("解析安装器 {name} 失败：{e}"))
+}
+
+/// 把 installer 内置的 `maven/` 库直接解压到安装临时目录。
+///
+/// Forge installer 自带 Forge universal / fmlcore 等文件；HMCL 也会先复制
+/// 这些内置库，避免再走网络。这里保持同样行为。
+fn extract_embedded_maven(
+    archive: &mut zip::ZipArchive<fs::File>,
+    lib_root: &Path,
+) -> Result<usize, String> {
+    let names: Vec<String> = (0..archive.len())
+        .filter_map(|i| {
+            archive
+                .by_index(i)
+                .ok()
+                .and_then(|f| f.name().ok().map(|name| name.to_string()))
+        })
+        .collect();
+    let mut count = 0;
+    for name in names {
+        let Some(rel) = name.strip_prefix("maven/") else {
+            continue;
+        };
+        if rel.is_empty() || rel.ends_with('/') {
+            continue;
+        }
+        let mut rel_path = PathBuf::new();
+        let mut unsafe_path = false;
+        for part in rel.split('/') {
+            if part.is_empty() || part == "." || part == ".." {
+                unsafe_path = true;
+                break;
+            }
+            rel_path.push(part);
+        }
+        if unsafe_path {
+            continue;
+        }
+        let dest = lib_root.join(rel_path);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建内置库目录失败：{e}"))?;
+        }
+        let mut entry = match archive.by_name(&name) {
+            Ok(entry) => entry,
+            Err(_) => continue,
+        };
+        let mut out =
+            fs::File::create(&dest).map_err(|e| format!("解压内置库 {name} 失败：{e}"))?;
+        std::io::copy(&mut entry, &mut out).map_err(|e| format!("解压内置库 {name} 失败：{e}"))?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// 读取 installer 声明的全部 libraries，并解压内置 maven 库。
+///
+/// 只处理 processor 格式（`spec`）的现代安装器；旧版 Forge 安装器没有
+/// `install_profile.libraries`，仍交给 installer 自己处理。
+fn forge_installer_libraries(
+    installer: &Path,
+    lib_root: &Path,
+) -> Result<(Vec<crate::provision::Library>, usize), String> {
+    let file = fs::File::open(installer).map_err(|e| format!("打开安装器失败：{e}"))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("解析加载器安装器失败：{e}"))?;
+    let Some(profile) = read_installer_json(&mut archive, "install_profile.json")? else {
+        return Ok((Vec::new(), 0));
+    };
+    if profile.get("spec").is_none() {
+        return Ok((Vec::new(), 0));
+    }
+    let embedded = extract_embedded_maven(&mut archive, lib_root)?;
+    let version_name = profile
+        .get("json")
+        .and_then(|v| v.as_str())
+        .unwrap_or("version.json")
+        .trim_start_matches('/');
+    let version = read_installer_json(&mut archive, version_name)?;
+
+    let mut libs = Vec::new();
+    for source in [Some(&profile), version.as_ref()] {
+        if let Some(value) = source.and_then(|v| v.get("libraries")) {
+            let parsed: Vec<crate::provision::Library> =
+                serde_json::from_value(value.clone()).unwrap_or_default();
+            libs.extend(parsed);
+        }
+    }
+    Ok((libs, embedded))
+}
+
 /// Forge / NeoForge 的安装器链路。
 ///
-/// 方案与 HMCL 类似：下载官方 installer，在隔离的临时 `.minecraft` 根目录里
-/// 跑 `--installClient`，再把生成的版本 profile 与 libraries 合并回本启动器。
-/// 这样不需要自己实现 Forge 的二进制补丁 / 处理器链，也能保证 profile 正确。
+/// HMCL 的做法是自己解析 installer，先用启动器下载器并发拉齐 libraries，
+/// 再顺序执行 installer 的 processors。这里保留官方 installer 负责处理器链，
+/// 但在启动 installer 前按同样的思路预取全部 libraries，避免 installer
+/// 自己串行下载 Maven 库；内置的 maven 文件也会先解压，省掉重复下载。
 async fn install_forge_family(
     loader: &str,
     mc_version: &str,
@@ -903,7 +1008,9 @@ async fn install_forge_family(
         &staging,
     )
     .await;
-    let _ = fs::remove_dir_all(&staging);
+    if std::env::var_os("MCW_KEEP_STAGING").is_none() {
+        let _ = fs::remove_dir_all(&staging);
+    }
     result
 }
 
@@ -916,6 +1023,8 @@ async fn install_forge_into_staging(
     app: Option<&tauri::AppHandle>,
     staging: &Path,
 ) -> Result<LocalVersion, String> {
+    let debug_install = std::env::var_os("MCW_DEBUG_INSTALL").is_some();
+    let started = Instant::now();
     let required = crate::java::required_major(mc_version).unwrap_or(17);
     emit_loader(app, "正在准备 Java", &format!("Java {required}"));
     let java = ensure_java(required).await?;
@@ -951,6 +1060,12 @@ async fn install_forge_into_staging(
         br#"{"profiles":{},"settings":{},"version":3}"#,
     )
     .map_err(|e| format!("写入 launcher_profiles.json 失败：{e}"))?;
+    if debug_install {
+        eprintln!(
+            "[forge-install] 准备原版完成 {:.2}s",
+            started.elapsed().as_secs_f64()
+        );
+    }
 
     // 下载官方 installer。
     let installer_url = forge_installer_url(loader, mc_version, loader_version);
@@ -960,10 +1075,13 @@ async fn install_forge_into_staging(
         "正在下载加载器安装器",
         installer_url.rsplit('/').next().unwrap_or("installer.jar"),
     );
-    let client = crate::content::content_client()?;
-    crate::download::fetch_to_file(
+    let client = crate::download::http_client()?;
+    // 安装器本身也走镜像：BMCLAPI 的 /maven/ 同时镜像了 Forge 与 NeoForge
+    // 的 Maven，国内网络下比直连 maven.minecraftforge.net 稳定。
+    let installer_urls = crate::mirror::resource_urls(&installer_url);
+    crate::download::fetch_to_file_any(
         &client,
-        &installer_url,
+        &installer_urls,
         &installer_path,
         "",
         0,
@@ -971,6 +1089,40 @@ async fn install_forge_into_staging(
     )
     .await
     .map_err(|e| format!("{loader} 安装器下载失败：{e}"))?;
+    if debug_install {
+        eprintln!(
+            "[forge-install] 安装器下载完成 {:.2}s",
+            started.elapsed().as_secs_f64()
+        );
+    }
+
+    // 先把 installer 需要的 libraries 全部并发下载好，再运行 installer。
+    // installer 发现 staging/libraries 里已有通过校验的文件，就不会再逐个
+    // 串行下载；这正是 HMCL 安装 Forge 明显更快的关键。
+    let lib_root = staging.join("libraries");
+    fs::create_dir_all(&lib_root).map_err(|e| format!("创建安装器依赖目录失败：{e}"))?;
+    let (installer_libs, embedded) = forge_installer_libraries(&installer_path, &lib_root)?;
+    if !installer_libs.is_empty() {
+        emit_loader(
+            app,
+            "正在并行下载加载器依赖",
+            &format!("{} 个库（内置 {embedded} 个）", installer_libs.len()),
+        );
+        let count = crate::provision::prefetch_libraries(
+            &lib_root,
+            &installer_libs,
+            app,
+            "正在下载加载器依赖库",
+        )
+        .await?;
+        emit_loader(app, "加载器依赖已就绪", &format!("已检查 {count} 个库"));
+        if debug_install {
+            eprintln!(
+                "[forge-install] 依赖预取完成 {:.2}s（{count} 个）",
+                started.elapsed().as_secs_f64()
+            );
+        }
+    }
 
     // 运行 `--installClient`，输出写入日志，超时 15 分钟。
     emit_loader(
@@ -1013,6 +1165,12 @@ async fn install_forge_into_staging(
     if !status.success() {
         let tail = read_tail(&log_path, 1800);
         return Err(format!("{loader} 安装器执行失败：\n{tail}"));
+    }
+    if debug_install {
+        eprintln!(
+            "[forge-install] 官方安装器执行完成 {:.2}s",
+            started.elapsed().as_secs_f64()
+        );
     }
 
     // 找到安装器生成的版本目录（跳过原版目录）。
@@ -1092,6 +1250,12 @@ async fn install_forge_into_staging(
     // HMCL 的安装向导会在安装阶段把 libraries / assets 一起下载完，
     // 而不是拖到第一次启动。这里保持同样的行为：安装成功即可直接启动。
     finish_loader_provision(&meta.local.id, app).await?;
+    if debug_install {
+        eprintln!(
+            "[forge-install] 依赖供给完成 {:.2}s",
+            started.elapsed().as_secs_f64()
+        );
+    }
     emit_loader(app, "加载器安装完成", &display_name);
 
     Ok(meta.local)
@@ -1449,7 +1613,9 @@ mod tests {
             let prov = crate::provision::provision(&id, "Steve", &uuid, None)
                 .await
                 .expect("Forge + OptiFine 依赖供给失败");
-            let java = crate::java::download_jre_inner(17).await.expect("JRE 17 下载失败");
+            let java = crate::java::download_jre_inner(17)
+                .await
+                .expect("JRE 17 下载失败");
             let dir = versions::instance_dir(&id);
             let mut cmd = crate::launch::build_command(&java, &prov, 1024, 2048, "", None);
             cmd.current_dir(&dir)
@@ -1527,7 +1693,10 @@ mod tests {
 
 #[cfg(test)]
 mod launch_tests {
+    use super::install_loader_inner;
+    use crate::versions;
     use std::process::Stdio;
+    use std::time::Instant;
 
     /// 端到端启动 Fabric 实例，确认加载器真正接管了启动流程。
     #[test]
@@ -1640,6 +1809,34 @@ mod launch_tests {
                 "日志里没有 OptiFine，tweaker 未接管"
             );
             assert!(running, "OptiFine 实例启动后立即退出");
+        });
+    }
+
+    /// 端到端安装 Forge 并记录耗时，用于对比安装器串行下载与预取并发下载。
+    ///
+    /// 复用本机已有的 1.20.1 原版与资源，只测加载器安装链路；默认忽略。
+    #[test]
+    #[ignore = "需要联网安装 Forge，耗时较长"]
+    fn e2e_install_forge_speed() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let start = Instant::now();
+            let local = install_loader_inner("forge", "1.20.1", "47.4.29", None)
+                .await
+                .expect("Forge 安装失败");
+            println!(
+                "FORGE_INSTALL_ELAPSED={:.2}s id={}",
+                start.elapsed().as_secs_f64(),
+                local.id
+            );
+            let meta = versions::load_instance(&local.id).expect("Forge 实例未登记");
+            assert!(!meta.main_class.is_empty(), "Forge mainClass 为空");
+            assert!(
+                versions::instance_dir(&local.id)
+                    .join(".provisioned")
+                    .is_file(),
+                "Forge 依赖供给未完成"
+            );
         });
     }
 }

@@ -738,7 +738,8 @@ type="required"
     }
 
     #[test]
-    fn nested_jar_ids_are_collected() {        let nested = {
+    fn nested_jar_ids_are_collected() {
+        let nested = {
             let mut buf = Cursor::new(Vec::new());
             {
                 let mut zip = zip::ZipWriter::new(&mut buf);
@@ -795,11 +796,8 @@ displayName="Flywheel"
         {
             let file = std::fs::File::create(&jar).unwrap();
             let mut zip = zip::ZipWriter::new(file);
-            zip.start_file(
-                "fabric.mod.json",
-                zip::write::SimpleFileOptions::default(),
-            )
-            .unwrap();
+            zip.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())
+                .unwrap();
             zip.write_all(br#"{"id":"demo","name":"Demo","depends":{"minecraft":"*"}}"#)
                 .unwrap();
             zip.finish().unwrap();
