@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1388,6 +1388,110 @@ fn player_event(line: &str) -> Option<(bool, String)> {
     None
 }
 
+/// 判断一行日志是否表示服务端已经完成启动。
+///
+/// 不同加载器和模组会改写日志格式：原版/Fabric/Paper 常见
+/// `Done (12.345s)! For help, type "help"`，部分服务端只打印
+/// `Done!`，还有的把 `For help, type "help"` 单独输出。这里按
+/// 内容而不是固定前缀判断，避免模组改了日志格式后一直显示“启动中”。
+fn is_ready_line(line: &str) -> bool {
+    let text = line.trim();
+    text.contains("Done (")
+        || text.contains("Done!")
+        || text.contains("For help, type \"help\"")
+        || text.contains("RCON running on")
+}
+
+/// 服务端是否已经在监听端口。作为日志就绪判断的兜底：
+/// 某些模组会把控制台日志重定向/降级，但端口监听仍然正常。
+fn server_port_open(port: u16) -> bool {
+    let v4 = SocketAddr::from(([127, 0, 0, 1], port));
+    if TcpStream::connect_timeout(&v4, Duration::from_millis(250)).is_ok() {
+        return true;
+    }
+    let v6 = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port));
+    TcpStream::connect_timeout(&v6, Duration::from_millis(250)).is_ok()
+}
+
+/// 标记服务端就绪并立即推送一次状态；多个探测源同时命中时只生效一次。
+fn mark_ready(proc: &Arc<ServerProcess>, app: &tauri::AppHandle, id: &str, via: &str) {
+    if !proc.alive.load(Ordering::SeqCst) || proc.ready.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let status = status_for(Some(proc));
+    let _ = app.emit(
+        "server-status",
+        serde_json::json!({"id": id, "status": status, "readyVia": via}),
+    );
+}
+
+/// 端口探测兜底：连续 2 秒能连上服务端端口才认为就绪，避免端口刚打开
+/// 就崩溃或短暂占用造成误判。
+fn spawn_ready_probe(
+    proc: Arc<ServerProcess>,
+    app: tauri::AppHandle,
+    id: String,
+    port: u16,
+) {
+    std::thread::spawn(move || {
+        let mut open_since: Option<std::time::Instant> = None;
+        loop {
+            if !proc.alive.load(Ordering::SeqCst) || proc.ready.load(Ordering::SeqCst) {
+                break;
+            }
+            if server_port_open(port) {
+                let since = *open_since.get_or_insert_with(std::time::Instant::now);
+                if since.elapsed() >= Duration::from_secs(2) {
+                    mark_ready(&proc, &app, &id, "port");
+                    break;
+                }
+            } else {
+                open_since = None;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    });
+}
+
+/// 直接跟随 `logs/latest.log` 的增量内容。stdout 被模组重定向到文件时，
+/// 仍能通过日志文件里的 Done 行把状态切到“已就绪”。
+fn spawn_log_watcher(
+    path: PathBuf,
+    start: u64,
+    proc: Arc<ServerProcess>,
+    app: tauri::AppHandle,
+    id: String,
+) {
+    std::thread::spawn(move || {
+        let mut offset = start;
+        loop {
+            if !proc.alive.load(Ordering::SeqCst) || proc.ready.load(Ordering::SeqCst) {
+                break;
+            }
+            if let Ok(meta) = fs::metadata(&path) {
+                if meta.len() < offset {
+                    offset = 0;
+                }
+                if meta.len() > offset {
+                    if let Ok(mut file) = fs::File::open(&path)
+                        && file.seek(SeekFrom::Start(offset)).is_ok()
+                    {
+                        let mut text = String::new();
+                        if file.read_to_string(&mut text).is_ok()
+                            && text.lines().any(is_ready_line)
+                        {
+                            mark_ready(&proc, &app, &id, "log-file");
+                            break;
+                        }
+                    }
+                    offset = meta.len();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    });
+}
+
 fn spawn_reader<R: Read + Send + 'static>(
     reader: R,
     stream: &'static str,
@@ -1400,7 +1504,7 @@ fn spawn_reader<R: Read + Send + 'static>(
     std::thread::spawn(move || {
         for line in BufReader::new(reader).lines() {
             let Ok(line) = line else { break };
-            if line.contains("Done (") {
+            if is_ready_line(&line) {
                 ready.store(true, Ordering::SeqCst);
             }
             if let Some((joined, name)) = player_event(&line)
@@ -1581,6 +1685,7 @@ async fn start_server_inner(
 
     let log_path = dir.join("logs").join("latest.log");
     let log_file = append_log_header(&log_path, &server)?;
+    let log_start = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
     let log = Arc::new(Mutex::new(log_file));
 
     let mut cmd = Command::new(&java_path);
@@ -1659,6 +1764,14 @@ async fn start_server_inner(
         players,
     );
     spawn_monitor(manager.clone(), id.clone(), proc.clone(), app.clone());
+    spawn_ready_probe(proc.clone(), app.clone(), id.clone(), port);
+    spawn_log_watcher(
+        log_path.clone(),
+        log_start,
+        proc.clone(),
+        app.clone(),
+        id.clone(),
+    );
 
     let status = status_for(Some(&proc));
     let _ = app.emit(
@@ -2698,6 +2811,36 @@ mod tests {
             Some((false, "Steve".to_string()))
         );
         assert_eq!(player_event("Done (1.234s)! For help, type \"help\""), None);
+    }
+
+    #[test]
+    fn ready_lines_cover_loader_and_modded_formats() {
+        assert!(is_ready_line(
+            "[16:23:15] [Server thread/INFO] [minecraft/DedicatedServer]: Done (16.678s)! For help, type \"help\""
+        ));
+        assert!(is_ready_line(
+            "[16:25:06] [Server thread/INFO]: Done (24.982s)! For help, type \"help\""
+        ));
+        assert!(is_ready_line(
+            "[12:00:00] [Server thread/INFO]: Done! For help, type \"help\""
+        ));
+        assert!(is_ready_line(
+            "[12:00:00] [Server thread/INFO]: RCON running on 0.0.0.0:25575"
+        ));
+        assert!(!is_ready_line(
+            "[16:25:05] [Worker-Main-1/INFO]: Preparing spawn area: 51%"
+        ));
+        assert!(!is_ready_line(
+            "[12:00:00] [Server thread/ERROR]: Done loading 0 mods, but startup failed"
+        ));
+    }
+
+    #[test]
+    fn port_probe_detects_listening_socket() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(server_port_open(port));
+        drop(listener);
     }
 
     #[test]

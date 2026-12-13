@@ -7361,7 +7361,7 @@ function setAppMode(mode) {
 }
 
 function updateModeVersion() {
-  const v = String(state.launcherVersion || '0.10.2').replace(/^v/i, '');
+  const v = String(state.launcherVersion || '0.10.3').replace(/^v/i, '');
   const title = document.querySelector('.status-bar .app-title');
   if (title) title.textContent = `MC Weather Launcher v${v}`;
   const el = document.getElementById('mode-version');
@@ -7481,11 +7481,17 @@ async function init() {
     }).catch(() => {});
     tauriEvent.listen('server-status', (e) => {
       const p = (e && e.payload) || {};
-      if (!p.id || p.id !== state.serverSelected) return;
+      if (!p.id) return;
       const status = p.status || {};
-      state.serverStatus = status;
       const item = serverById(p.id);
       if (item) item.status = status;
+      // 非当前选中的服务器也要更新左侧列表状态，否则后台自动重启/就绪后
+      // 列表会一直停在“启动中…”，看起来像服务器没有启动。
+      if (p.id !== state.serverSelected) {
+        updateServerStatusUi();
+        return;
+      }
+      state.serverStatus = status;
       if (status.ready) state.serverWasReady = true;
       if (!status.running) state.serverWasReady = false;
       updateServerStatusUi();
