@@ -878,6 +878,7 @@ function render() {
     case 'lan': renderLan(view); break;
     case 'server': renderServer(view); break;
     case 'settings': renderSettings(view); break;
+    case 'optimize': renderOptimize(view); break;
     case 'java': renderJava(view); break;
     case 'ai': renderAi(view); break;
     case 'tasks': renderTasks(view); break;
@@ -5245,6 +5246,495 @@ function renderSettings(view) {
   };
 }
 
+/* ---------------- 游戏优化页 ---------------- */
+// 三个一键档位：同时决定 JVM 预设与游戏内渲染预设。
+const OPT_PRESET_CARDS = [
+  {
+    key: 'balanced', jvm: 'balanced', game: 'balanced',
+    label: '均衡（推荐）', desc: '视距 10 · 粒子减少 · 保留阴影与平滑光照',
+    jvmNote: 'G1 · 50ms 停顿目标',
+  },
+  {
+    key: 'performance', jvm: 'performance', game: 'performance',
+    label: '性能优先', desc: '视距 6 · 粒子最少 · 流畅画质 · 关阴影',
+    jvmNote: 'G1 · 30ms 停顿 + 禁用显式 GC',
+  },
+  {
+    key: 'extreme', jvm: 'extreme', game: 'performance',
+    label: '极致帧数', desc: '最省资源的画面 + 最激进的 JVM 调优',
+    jvmNote: 'Java 21+ 用分代 ZGC',
+  },
+];
+
+const OPT_PARTICLES = [['all', '全部'], ['decreased', '减少'], ['minimal', '最少']];
+const OPT_GRAPHICS = [['fancy', '精致'], ['fast', '流畅'], ['fabulous', '极佳（吃显卡）']];
+const OPT_CLOUDS = [['fancy', '精细'], ['fast', '快速'], ['off', '关闭']];
+const OPT_FPS = [30, 60, 90, 120, 144, 165, 240, 260];
+const OPT_PRESET_NAMES = {
+  performance: '性能优先', balanced: '均衡', quality: '画质优先', custom: '自定义',
+};
+const OPT_GROUP_LABELS = {
+  render: '渲染', logic: '逻辑 / CPU', memory: '内存', network: '网络',
+  misc: '综合', advanced: '进阶',
+};
+const OPT_STATUS_LABELS = {
+  installed: '已安装', available: '可安装', incompatible: '当前版本不适用', unavailable: '查询失败',
+};
+
+function optGroupTag(group) {
+  return `<span class="opt-chip">${esc(OPT_GROUP_LABELS[group] || group)}</span>`;
+}
+
+// 每隔多少毫秒把滑块的数字同步到右侧文字。
+function optBindRange(id, fmt) {
+  const input = document.getElementById(id);
+  const label = document.getElementById(id + '-val');
+  if (!input || !label) return;
+  const sync = () => { label.textContent = fmt(input.value); };
+  input.oninput = sync;
+  sync();
+}
+
+// 应用/微调后只把最新状态同步回控件，避免整页重绘又去查一遍 Modrinth。
+function optSyncControls(st) {
+  if (!st) return;
+  const ranges = { 'opt-rd': st.renderDistance, 'opt-sim': st.simulationDistance, 'opt-biome': st.biomeBlend, 'opt-edist': st.entityDistance };
+  Object.entries(ranges).forEach(([id, v]) => {
+    const el = document.getElementById(id);
+    if (!el || v === null || v === undefined) return;
+    el.value = v;
+    el.dispatchEvent(new Event('input'));
+  });
+  const selects = {
+    'opt-fps': st.maxFps, 'opt-particles': st.particles,
+    'opt-graphics': st.graphics, 'opt-clouds': st.clouds,
+  };
+  Object.entries(selects).forEach(([id, v]) => {
+    const el = document.getElementById(id);
+    if (!el || v === null || v === undefined) return;
+    if ([...el.options].some((o) => o.value === String(v))) el.value = String(v);
+  });
+  const checks = { 'opt-shadows': st.entityShadows, 'opt-ao': st.smoothLighting, 'opt-vsync': st.vsync };
+  Object.entries(checks).forEach(([id, v]) => {
+    const el = document.getElementById(id);
+    if (el && v !== null && v !== undefined) el.checked = !!v;
+  });
+}
+
+function optSetActivePreset(key) {
+  document.querySelectorAll('[data-opt-preset]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.optPreset === key);
+  });
+}
+
+async function renderOptimize(view) {
+  const instances = state.localVersions || [];
+  const id = state.selectedInstance;
+
+  if (!id || !instances.some((v) => v.id === id)) {
+    view.innerHTML = `
+      <div class="card form-grid">
+        <h3>游戏优化</h3>
+        <div class="dim">还没有可优化的实例。先到「启动」页下载或添加一个游戏版本，再回来调整。</div>
+      </div>`;
+    return;
+  }
+
+  view.innerHTML = `<div class="card"><div class="loading-text">正在读取硬件信息与性能模组版本…</div></div>`;
+  let ov;
+  try {
+    ov = await call('get_optimize_overview', { instanceId: id });
+  } catch (_) {
+    return;
+  }
+  // 页面异步加载完成前用户可能已切到别的页，避免把内容写回错误的视图。
+  if (state.view !== 'optimize') return;
+  state.optimizeOverview = ov;
+
+  const hw = ov.hardware || {};
+  const g = ov.game || {};
+  const memGb = ((Number(hw.totalMemoryMb) || 0) / 1024).toFixed(0);
+  const instanceOptions = instances.map((v) => `
+      <option value="${esc(v.id)}" ${v.id === id ? 'selected' : ''}>${esc(v.name)} · ${esc(v.loader || 'Vanilla')} ${esc(v.mcVersion || '')}</option>
+    `).join('');
+
+  const activePreset = (ov.preset === 'performance' && ov.gamePreset === 'performance')
+    ? 'performance'
+    : (ov.preset === 'extreme') ? 'extreme'
+      : (ov.preset === 'balanced') ? 'balanced' : '';
+
+  const rd = g.renderDistance ?? 10;
+  const sim = g.simulationDistance ?? 8;
+  const fps = g.maxFps ?? 120;
+  const biome = g.biomeBlend ?? 2;
+  const edist = g.entityDistance ?? 1;
+
+  const fpsOptions = OPT_FPS.includes(fps) ? OPT_FPS : [...OPT_FPS, fps].sort((a, b) => a - b);
+  const modsAvailable = (ov.mods || []).filter((m) => m.status === 'available');
+  const installedCount = (ov.mods || []).filter((m) => m.status === 'installed').length;
+
+  const presetCards = OPT_PRESET_CARDS.map((card) => `
+      <button class="opt-preset ${activePreset === card.key ? 'active' : ''}" data-opt-preset="${card.key}" type="button">
+        <b>${esc(card.label)}</b>
+        <span>${esc(card.desc)}</span>
+        <span class="opt-preset-jvm">${esc(card.jvmNote)}</span>
+      </button>`).join('');
+
+  const modRows = (ov.mods || []).length
+    ? (ov.mods || []).map((m) => `
+      <div class="opt-mod">
+        <input type="checkbox" class="opt-mod-check" data-mod="${esc(m.slug)}"
+          ${m.status === 'available' ? (m.advanced ? '' : 'checked') : 'disabled'}
+          title="${m.status === 'available' ? '勾选后点「安装缺失项」' : esc(OPT_STATUS_LABELS[m.status] || m.status)}" />
+        <div class="opt-mod-main">
+          <div class="opt-mod-title">
+            ${esc(m.name)}
+            <span class="opt-status ${esc(m.status)}">${esc(OPT_STATUS_LABELS[m.status] || m.status)}</span>
+            ${optGroupTag(m.group)}
+            ${m.advanced ? '<span class="opt-chip opt-chip-warn">进阶</span>' : ''}
+          </div>
+          <div class="opt-mod-sub">${esc(m.summary)}</div>
+          <div class="opt-mod-sub">
+            ${m.status === 'installed' ? `文件：${esc(m.installedFile || '已在 mods 目录')}`
+              : m.status === 'available' ? `版本：${esc(m.versionName)}${m.size ? ` · ${(m.size / 1024 / 1024).toFixed(1)}MB` : ''} · 支持 ${esc(m.loaders)}`
+                : esc(m.versionName || '')}
+          </div>
+        </div>
+        ${m.status === 'available'
+          ? `<button class="btn secondary btn-sm" data-opt-install="${esc(m.slug)}" type="button">安装</button>`
+          : ''}
+      </div>`).join('')
+    : '<div class="dim">当前加载器没有可用的性能模组清单。原版需要先装 Fabric，Forge 整合包可装铈 / 镭。</div>';
+
+  const advice = (ov.advice || []).length
+    ? ov.advice.map((tip, i) => `<div class="opt-advice"><span class="opt-advice-no">${i + 1}</span><span>${esc(tip)}</span></div>`).join('')
+    : '<div class="dim">当前配置看起来没有明显问题。</div>';
+
+  view.innerHTML = `
+    <div class="opt-layout">
+      <div class="opt-col">
+        <div class="card">
+          <h3>游戏优化</h3>
+          <div class="field">
+            <label>优化哪个实例</label>
+            <select id="opt-instance">${instanceOptions}</select>
+            <div class="dim">优化项按实例生效：画面设置写进该实例的 options.txt，JVM 参数对所有实例共用。</div>
+          </div>
+          <div class="opt-hw">
+            <span class="opt-hw-item">CPU ${esc(hw.cpuCores ?? '—')} 核</span>
+            <span class="opt-hw-item">内存 ${esc(memGb)}GB</span>
+            <span class="opt-hw-item">MC ${esc(ov.mcVersion || '—')}</span>
+            <span class="opt-hw-item">${esc(ov.loader || 'Vanilla')}</span>
+            <span class="opt-hw-item">Java ${ov.javaMajor ? esc(ov.javaMajor) : '未检测'}${hw.javaMajors && hw.javaMajors.length ? `（已装 ${hw.javaMajors.map((m) => esc(m)).join('/')}）` : ''}</span>
+            <span class="opt-hw-item">内存分配 ${esc(ov.minMemoryMb)}–${esc(ov.maxMemoryMb)}MB</span>
+          </div>
+          <div class="field" style="margin-top:12px;">
+            <label>一键优化</label>
+            <div class="opt-preset-row" id="opt-preset-row">${presetCards}</div>
+            <div class="dim">会同时写入 JVM 参数和该实例的画面设置；点一次即可，之后可在下面单独微调。</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>JVM 调优</h3>
+          <div class="row">
+            <div class="field" style="flex:1;">
+              <label>调优档位</label>
+              <select id="opt-jvm-preset">
+                <option value="off" ${ov.preset === 'off' ? 'selected' : ''}>关闭（完全用自定义参数）</option>
+                <option value="balanced" ${ov.preset === 'balanced' ? 'selected' : ''}>均衡</option>
+                <option value="performance" ${ov.preset === 'performance' ? 'selected' : ''}>性能优先</option>
+                <option value="extreme" ${ov.preset === 'extreme' ? 'selected' : ''}>极致低延迟</option>
+              </select>
+            </div>
+            <div class="field" style="flex:1;">
+              <label>垃圾回收器</label>
+              <select id="opt-jvm-gc">
+                <option value="auto" ${ov.gc === 'auto' ? 'selected' : ''}>自动（按档位与 Java 版本）</option>
+                <option value="g1" ${ov.gc === 'g1' ? 'selected' : ''}>G1（通用，Java 8+）</option>
+                <option value="zgc" ${ov.gc === 'zgc' ? 'selected' : ''}>ZGC（Java 15+，超低停顿）</option>
+                <option value="serial" ${ov.gc === 'serial' ? 'selected' : ''}>Serial（低配 / 小内存）</option>
+              </select>
+            </div>
+          </div>
+          <label class="check-row" style="margin-top:10px;">
+            <input type="checkbox" id="opt-pretouch" ${ov.preTouch ? 'checked' : ''} />
+            <span>预触碰堆内存（<code>-XX:+AlwaysPreTouch</code>）：启动慢几秒，运行期更少卡顿</span>
+          </label>
+          <div class="field" style="margin-top:12px;">
+            <label>本实例启动时会追加的参数</label>
+            <div class="opt-code" id="opt-jvm-preview">${esc((ov.jvmArgs || []).join(' ') || '（不追加参数）')}</div>
+            <div class="dim" id="opt-jvm-hint">Java ${ov.javaMajor || '?'} · 这些参数排在自定义 JVM 参数之前，同名参数以你填写的为准。</div>
+          </div>
+          <div class="row" style="margin-top:10px;">
+            <button class="btn" id="opt-jvm-save" style="width:auto;">保存 JVM 设置</button>
+            <span class="dim">修改后对下一次启动生效，不需要重启启动器。</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>游戏内画面设置</h3>
+          <div class="field">
+            <label>视距（区块）</label>
+            <div class="opt-slider-row">
+              <input type="range" id="opt-rd" min="2" max="32" step="1" value="${esc(rd)}" />
+              <span class="opt-val" id="opt-rd-val"></span>
+            </div>
+          </div>
+          <div class="field">
+            <label>模拟距离（1.18+，决定实体与方块刻的活跃范围）</label>
+            <div class="opt-slider-row">
+              <input type="range" id="opt-sim" min="3" max="32" step="1" value="${esc(sim)}" />
+              <span class="opt-val" id="opt-sim-val"></span>
+            </div>
+          </div>
+          <div class="row">
+            <div class="field" style="flex:1;">
+              <label>帧率上限</label>
+              <select id="opt-fps">${fpsOptions.map((v) => `<option value="${v}" ${v === fps ? 'selected' : ''}>${v >= 260 ? '无限制（260）' : v}</option>`).join('')}</select>
+            </div>
+            <div class="field" style="flex:1;">
+              <label>粒子效果</label>
+              <select id="opt-particles">${OPT_PARTICLES.map(([v, label]) => `<option value="${v}" ${(g.particles || 'all') === v ? 'selected' : ''}>${label}</option>`).join('')}</select>
+            </div>
+          </div>
+          <div class="row">
+            <div class="field" style="flex:1;">
+              <label>图形模式</label>
+              <select id="opt-graphics">${OPT_GRAPHICS.map(([v, label]) => `<option value="${v}" ${(g.graphics || 'fancy') === v ? 'selected' : ''}>${label}</option>`).join('')}</select>
+            </div>
+            <div class="field" style="flex:1;">
+              <label>云</label>
+              <select id="opt-clouds">${OPT_CLOUDS.map(([v, label]) => `<option value="${v}" ${(g.clouds || 'fancy') === v ? 'selected' : ''}>${label}</option>`).join('')}</select>
+            </div>
+          </div>
+          <div class="field">
+            <label>生物群系混合范围</label>
+            <div class="opt-slider-row">
+              <input type="range" id="opt-biome" min="0" max="7" step="1" value="${esc(biome)}" />
+              <span class="opt-val" id="opt-biome-val"></span>
+            </div>
+          </div>
+          <div class="field">
+            <label>实体渲染距离倍率</label>
+            <div class="opt-slider-row">
+              <input type="range" id="opt-edist" min="0.5" max="1.5" step="0.05" value="${esc(edist)}" />
+              <span class="opt-val" id="opt-edist-val"></span>
+            </div>
+          </div>
+          <label class="check-row">
+            <input type="checkbox" id="opt-shadows" ${g.entityShadows ? 'checked' : ''} />
+            <span>实体阴影</span>
+          </label>
+          <label class="check-row">
+            <input type="checkbox" id="opt-ao" ${g.smoothLighting ? 'checked' : ''} />
+            <span>平滑光照（关闭后夜景更生硬，但省性能）</span>
+          </label>
+          <label class="check-row">
+            <input type="checkbox" id="opt-vsync" ${g.vsync ? 'checked' : ''} />
+            <span>垂直同步</span>
+          </label>
+          <label class="check-row" style="margin-top:6px;">
+            <input type="checkbox" id="opt-game-auto" ${ov.gameAuto ? 'checked' : ''} />
+            <span>每次启动前自动把这组画面设置写回 options.txt（会覆盖游戏内手动改动）</span>
+          </label>
+          <div class="row" style="margin-top:12px;">
+            <button class="btn" id="opt-game-apply" style="width:auto;">应用画面设置</button>
+            <button class="btn secondary" id="opt-game-restore" style="width:auto;">恢复优化前的备份</button>
+          </div>
+          <div class="dim" id="opt-game-hint">
+            ${g.fileExists
+              ? `当前画面档位：${esc(OPT_PRESET_NAMES[g.preset] || '自定义')}。${g.backupExists ? '原文件已备份为 options.txt.mcw-bak。' : '首次应用会把原文件备份成 options.txt.mcw-bak。'}`
+              : '该实例还没启动过，没有 options.txt；现在应用会先生成一份，游戏首次启动后自动补全其余选项。'}
+          </div>
+        </div>
+      </div>
+
+      <div class="opt-col">
+        <div class="card">
+          <h3>性能模组</h3>
+          <div class="dim" style="margin-bottom:10px;">
+            已安装 ${esc(installedCount)} 项，可安装 ${esc(modsAvailable.length)} 项。依赖会由内容接口自动补齐。
+          </div>
+          <div class="row" style="margin-bottom:10px;">
+            <button class="btn" id="opt-mods-install" style="width:auto;" ${modsAvailable.length ? '' : 'disabled'}>
+              安装缺失项（${esc(modsAvailable.length)}）
+            </button>
+            <button class="btn secondary" id="opt-mods-refresh" style="width:auto;">重新检查</button>
+          </div>
+          <div class="entry-list" id="opt-mod-list">${modRows}</div>
+        </div>
+
+        <div class="card">
+          <h3>针对本机的建议</h3>
+          <div class="opt-advice-list">${advice}</div>
+        </div>
+      </div>
+    </div>`;
+
+  /* ---- 交互 ---- */
+  optBindRange('opt-rd', (v) => `${v} 区块`);
+  optBindRange('opt-sim', (v) => `${v} 区块`);
+  optBindRange('opt-biome', (v) => (Number(v) === 0 ? '关闭' : `${v}×${v}`));
+  optBindRange('opt-edist', (v) => `${Number(v).toFixed(2)}×`);
+
+  document.getElementById('opt-instance').onchange = (e) => {
+    state.selectedInstance = e.target.value;
+    render();
+  };
+
+  const refreshJvmPreview = async () => {
+    const preset = document.getElementById('opt-jvm-preset').value;
+    const gc = document.getElementById('opt-jvm-gc').value;
+    const preTouch = document.getElementById('opt-pretouch').checked;
+    try {
+      const args = await call('preview_optimize_args', {
+        preset, gc, preTouch, javaMajor: Number(ov.javaMajor) || 17,
+      });
+      const box = document.getElementById('opt-jvm-preview');
+      if (box) box.textContent = args.length ? args.join(' ') : '（不追加参数）';
+    } catch (_) { /* 预览失败不影响保存 */ }
+  };
+  ['opt-jvm-preset', 'opt-jvm-gc', 'opt-pretouch'].forEach((key) => {
+    const el = document.getElementById(key);
+    if (el) el.onchange = refreshJvmPreview;
+  });
+
+  // 保存/应用之后只同步控件，避免整页重绘再去查一次 Modrinth。
+  const syncTuning = async (presetKey) => {
+    try {
+      const st = await call('get_game_tuning', { versionId: id });
+      optSyncControls(st);
+      optSetActivePreset(presetKey || (st.preset === 'custom' ? '' : st.preset));
+      await refreshJvmPreview();
+    } catch (_) { /* 同步失败不影响已保存的结果 */ }
+  };
+
+  document.getElementById('opt-jvm-save').onclick = async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    const next = {
+      ...state.config,
+      optimize_preset: document.getElementById('opt-jvm-preset').value,
+      optimize_gc: document.getElementById('opt-jvm-gc').value,
+      optimize_pre_touch: document.getElementById('opt-pretouch').checked,
+    };
+    try {
+      await call('save_config', { config: next });
+      state.config = await call('get_config');
+      toast('JVM 优化设置已保存，下次启动生效');
+      await refreshJvmPreview();
+    } catch (_) {
+      btn.disabled = false;
+    }
+  };
+
+  const saveGameAuto = async (checked) => {
+    const next = { ...state.config, optimize_game_auto: checked };
+    try {
+      await call('save_config', { config: next });
+      state.config = await call('get_config');
+      toast(checked ? '已开启：每次启动前自动应用画面设置' : '已关闭自动应用');
+    } catch (_) { /* 已提示 */ }
+  };
+  document.getElementById('opt-game-auto').onchange = (e) => saveGameAuto(e.target.checked);
+
+  document.getElementById('opt-game-apply').onclick = async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    const tuning = {
+      renderDistance: Number(document.getElementById('opt-rd').value),
+      simulationDistance: Number(document.getElementById('opt-sim').value),
+      maxFps: Number(document.getElementById('opt-fps').value),
+      particles: document.getElementById('opt-particles').value,
+      graphics: document.getElementById('opt-graphics').value,
+      clouds: document.getElementById('opt-clouds').value,
+      entityShadows: document.getElementById('opt-shadows').checked,
+      smoothLighting: document.getElementById('opt-ao').checked,
+      biomeBlend: Number(document.getElementById('opt-biome').value),
+      entityDistance: Number(document.getElementById('opt-edist').value),
+      vsync: document.getElementById('opt-vsync').checked,
+    };
+    try {
+      const report = await call('apply_game_tuning', { versionId: id, tuning });
+      const skipped = (report.skipped || []).length;
+      toast(skipped
+        ? `画面设置已写入（${skipped} 项该版本不支持，已跳过）`
+        : '画面设置已写入，下次进入游戏生效', 5000);
+      await syncTuning('');
+    } catch (_) {
+      btn.disabled = false;
+    }
+  };
+
+  document.getElementById('opt-game-restore').onclick = async () => {
+    try {
+      const ok = await call('restore_game_tuning', { versionId: id });
+      toast(ok ? '已恢复优化前的 options.txt' : '没有找到备份文件（还没做过画面优化）', 5000);
+      if (ok) await syncTuning('');
+    } catch (_) { /* 已提示 */ }
+  };
+
+  document.getElementById('opt-mods-refresh').onclick = () => render();
+
+  const installMods = async (slugs) => {
+    if (!slugs.length) { toast('没有可安装的性能模组'); return; }
+    if (state.taskChannels.content) { toast('已有内容正在下载，等它完成后再装'); return; }
+    const taskId = startTask('安装性能模组', 'content', `正在安装 ${slugs.length} 个性能模组…`, true);
+    try {
+      const results = await call('install_perf_mods', { instanceId: id, slugs, taskId });
+      const done = (results || []).filter((r) => r.ok).length;
+      const failed = (results || []).filter((r) => !r.ok);
+      finishTask('content', 100, `已安装 ${done}/${(results || []).length} 个性能模组`, failed.length ? 'failed' : 'done');
+      if (failed.length) {
+        toast(`有 ${failed.length} 项失败：${failed.slice(0, 3).map((f) => `${f.name}（${f.message}）`).join('；')}`, 9000);
+      } else {
+        toast(`已安装 ${done} 个性能模组，重启游戏后生效`, 6000);
+      }
+      render();
+    } catch (err) {
+      const msg = typeof err === 'string' ? err : (err && err.message) || '安装失败';
+      finishTask('content', 0, msg, 'failed');
+      toast(msg, 8000);
+    }
+  };
+
+  document.getElementById('opt-mods-install').onclick = () => {
+    const checked = [...document.querySelectorAll('.opt-mod-check:checked')]
+      .map((el) => el.dataset.mod)
+      .filter(Boolean);
+    installMods(checked.length ? checked : modsAvailable.map((m) => m.slug));
+  };
+
+  document.querySelectorAll('[data-opt-install]').forEach((btn) => {
+    btn.onclick = () => installMods([btn.dataset.optInstall]);
+  });
+
+  document.querySelectorAll('[data-opt-preset]').forEach((btn) => {
+    btn.onclick = async () => {
+      const card = OPT_PRESET_CARDS.find((c) => c.key === btn.dataset.optPreset);
+      if (!card) return;
+      btn.disabled = true;
+      try {
+        await call('save_config', {
+          config: { ...state.config, optimize_preset: card.jvm, optimize_game_preset: card.game },
+        });
+        state.config = await call('get_config');
+        const report = await call('apply_game_tuning_preset', { versionId: id, preset: card.game });
+        const skipped = (report.skipped || []).length;
+        toast(`已应用「${card.label}」${skipped ? `（${skipped} 项画面设置该版本不支持，已跳过）` : ''}，下次启动生效`, 6000);
+        const jvmPreset = document.getElementById('opt-jvm-preset');
+        const jvmGc = document.getElementById('opt-jvm-gc');
+        if (jvmPreset) jvmPreset.value = card.jvm;
+        if (jvmGc && state.config) jvmGc.value = state.config.optimize_gc;
+        await syncTuning(card.key);
+      } catch (_) {
+        btn.disabled = false;
+      }
+    };
+  });
+}
+
 /* ---------------- Java 页 ---------------- */
 async function renderJava(view) {
   view.innerHTML = `
@@ -7361,7 +7851,7 @@ function setAppMode(mode) {
 }
 
 function updateModeVersion() {
-  const v = String(state.launcherVersion || '0.10.4').replace(/^v/i, '');
+  const v = String(state.launcherVersion || '0.10.5').replace(/^v/i, '');
   const title = document.querySelector('.status-bar .app-title');
   if (title) title.textContent = `MC Weather Launcher v${v}`;
   const el = document.getElementById('mode-version');
@@ -7454,6 +7944,7 @@ async function init() {
     // 加载器阶段先走到 50；后续 provision 的依赖/资源阶段从 55 接到 95。
     tauriEvent.listen('loader-progress', (e) => applyProgress('loader', (e && e.payload) || {}, 50)).catch(() => {});
     tauriEvent.listen('content-progress', (e) => applyProgress('content', (e && e.payload) || {}, 92)).catch(() => {});
+    tauriEvent.listen('optimize-progress', (e) => { const p = (e && e.payload) || {}; if (p.percent != null) p.progress = p.percent; applyProgress('content', p, 95); }).catch(() => {});
     tauriEvent.listen('content-dependencies', (e) => {
       const p = (e && e.payload) || {};
       const installed = (p.installed || []).filter(Boolean);

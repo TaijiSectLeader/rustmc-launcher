@@ -1312,7 +1312,7 @@ mod tests {
                 .expect("依赖供给失败");
 
             let dir = crate::versions::instance_dir(version);
-            let mut cmd = crate::launch::build_command(&java, &prov, 1024, 2048, "", None);
+            let mut cmd = crate::launch::build_command(&java, &prov, 1024, 2048, &[], "", None);
             cmd.current_dir(&dir)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())

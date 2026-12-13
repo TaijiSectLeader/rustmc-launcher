@@ -585,6 +585,19 @@ fn analyze(mods: &[ModMeta], loader: &str) -> Vec<ModIssue> {
     issues
 }
 
+/// 实例已安装模组：返回每个 jar 的文件名与它能提供的全部 mod id。
+///
+/// 供「游戏优化」页判断性能优化模组是否已经装好（包含 jar-in-jar）。
+pub fn instance_mod_entries(version_id: &str) -> Vec<(String, Vec<String>)> {
+    let Some(meta) = crate::versions::load_instance(version_id) else {
+        return Vec::new();
+    };
+    scan_mods_dir(&meta.run_dir().join("mods"))
+        .into_iter()
+        .map(|m| (m.file, m.provided_ids))
+        .collect()
+}
+
 /// 扫描实例的 mods 目录并做启动前预检。
 #[tauri::command]
 pub fn preflight_instance(version_id: String) -> Result<PreflightReport, String> {

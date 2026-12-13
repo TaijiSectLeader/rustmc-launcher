@@ -203,7 +203,459 @@ pub fn ensure_prelaunch(version_id: &str) -> Result<(), String> {
         .map(|t| split_lines(&t))
         .unwrap_or_default();
     apply(&mut lines, &opts.lang, opts.skip_onboarding, false);
-    write_lines(&path, &lines)
+    write_lines(&path, &lines)?;
+
+    // 用户在「游戏优化」页打开了“启动时自动应用”，就按选定预设重写渲染设置。
+    let cfg = crate::config::load();
+    if cfg.optimize_game_auto && cfg.optimize_game_preset != "off" {
+        let tuning = preset_values(&cfg.optimize_game_preset);
+        apply_tuning(version_id, &tuning)?;
+    }
+    Ok(())
+}
+
+/* ---------------- 游戏内渲染优化（options.txt 托管） ---------------- */
+
+/// 前端提交的渲染优化设置；None 表示这一项不改。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GameTuningInput {
+    pub render_distance: Option<u32>,
+    pub simulation_distance: Option<u32>,
+    pub max_fps: Option<u32>,
+    /// all / decreased / minimal
+    pub particles: Option<String>,
+    pub entity_shadows: Option<bool>,
+    pub smooth_lighting: Option<bool>,
+    /// fancy / fast / fabulous
+    pub graphics: Option<String>,
+    /// off / fast / fancy
+    pub clouds: Option<String>,
+    pub biome_blend: Option<u32>,
+    /// 实体渲染距离倍率（0.5–1.5）
+    pub entity_distance: Option<f32>,
+    pub vsync: Option<bool>,
+}
+
+/// 当前实例的渲染设置快照。
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GameTuningState {
+    /// options.txt 是否已存在（没启动过游戏就没有）。
+    pub file_exists: bool,
+    /// 是否已经有优化前的备份 options.txt.mcw-bak。
+    pub backup_exists: bool,
+    /// 命中哪个预设：performance / balanced / quality / custom。
+    pub preset: String,
+    pub render_distance: Option<u32>,
+    pub simulation_distance: Option<u32>,
+    pub max_fps: Option<u32>,
+    pub particles: Option<String>,
+    pub entity_shadows: Option<bool>,
+    pub smooth_lighting: Option<bool>,
+    pub graphics: Option<String>,
+    pub clouds: Option<String>,
+    pub biome_blend: Option<u32>,
+    pub entity_distance: Option<f32>,
+    pub vsync: Option<bool>,
+}
+
+/// 写入结果：改了哪些键、跳过了哪些键、备份文件位置。
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GameTuningReport {
+    pub applied: Vec<String>,
+    pub skipped: Vec<String>,
+    pub backup: String,
+    pub state: GameTuningState,
+}
+
+/// 解析 `1.20.1` 这类版本号；解析不了时返回 None。
+fn mc_parts(mc: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = mc.split('.');
+    let a = parts.next()?.trim().parse().ok()?;
+    let b = parts.next().unwrap_or("0").trim().parse().ok()?;
+    let c = parts
+        .next()
+        .unwrap_or("0")
+        .trim()
+        .trim_end_matches(|ch: char| !ch.is_ascii_digit())
+        .parse()
+        .unwrap_or(0);
+    Some((a, b, c))
+}
+
+/// 该版本的游戏是否认识这个键。解析不了版本号时按“认识”处理。
+fn tuning_supported(mc: &str, key: &str) -> bool {
+    let Some((a, b, c)) = mc_parts(mc) else {
+        return true;
+    };
+    if a != 1 {
+        return true;
+    }
+    let at_least = |min_b: u32, min_c: u32| b > min_b || (b == min_b && c >= min_c);
+    match key {
+        "entityShadows" => at_least(9, 0),
+        "ao" | "enableVsync" => at_least(8, 0),
+        "graphicsMode" | "entityDistanceScaling" => at_least(16, 0),
+        "fancyGraphics" => !at_least(16, 0),
+        "biomeBlendRadius" => at_least(15, 0),
+        "simulationDistance" => at_least(18, 0),
+        // renderDistance / maxFps / particles / renderClouds 各版本都有。
+        _ => true,
+    }
+}
+
+fn particles_value(name: &str) -> &'static str {
+    match name {
+        "minimal" => "2",
+        "decreased" => "1",
+        _ => "0",
+    }
+}
+
+fn graphics_name(value: &str) -> &'static str {
+    match value {
+        "0" | "fancy" => "fancy",
+        "1" | "fast" => "fast",
+        "2" | "fabulous" => "fabulous",
+        _ => "fancy",
+    }
+}
+
+/// 预设在 options.txt 里的目标值。
+pub fn preset_values(preset: &str) -> GameTuningInput {
+    match preset {
+        "performance" => GameTuningInput {
+            render_distance: Some(6),
+            simulation_distance: Some(5),
+            max_fps: Some(260),
+            particles: Some("minimal".into()),
+            entity_shadows: Some(false),
+            smooth_lighting: Some(false),
+            graphics: Some("fast".into()),
+            clouds: Some("off".into()),
+            biome_blend: Some(0),
+            entity_distance: Some(0.5),
+            vsync: Some(false),
+        },
+        "quality" => GameTuningInput {
+            render_distance: Some(16),
+            simulation_distance: Some(12),
+            max_fps: Some(260),
+            particles: Some("all".into()),
+            entity_shadows: Some(true),
+            smooth_lighting: Some(true),
+            graphics: Some("fancy".into()),
+            clouds: Some("fancy".into()),
+            biome_blend: Some(4),
+            entity_distance: Some(1.0),
+            vsync: Some(false),
+        },
+        // balanced 以及未知值都按均衡处理。
+        _ => GameTuningInput {
+            render_distance: Some(10),
+            simulation_distance: Some(8),
+            max_fps: Some(120),
+            particles: Some("decreased".into()),
+            entity_shadows: Some(true),
+            smooth_lighting: Some(true),
+            graphics: Some("fancy".into()),
+            clouds: Some("fast".into()),
+            biome_blend: Some(2),
+            entity_distance: Some(1.0),
+            vsync: Some(true),
+        },
+    }
+}
+
+fn tuning_display(preset: &str) -> String {
+    match preset {
+        "performance" => "performance".into(),
+        "quality" => "quality".into(),
+        "balanced" => "balanced".into(),
+        _ => "custom".into(),
+    }
+}
+
+/// 读取实例当前的渲染设置。
+pub fn read_tuning(version_id: &str) -> GameTuningState {
+    let path = options_path(version_id);
+    let Ok(text) = fs::read_to_string(&path) else {
+        return GameTuningState {
+            file_exists: false,
+            backup_exists: false,
+            preset: "custom".into(),
+            ..Default::default()
+        };
+    };
+    let lines = split_lines(&text);
+    let num = |key: &str| get_value(&lines, key).and_then(|v| v.parse::<u32>().ok());
+    let boolean =
+        |key: &str| get_value(&lines, key).map(|v| v.eq_ignore_ascii_case("true"));
+    let graphics = if get_value(&lines, "graphicsMode").is_some() {
+        get_value(&lines, "graphicsMode").map(|v| graphics_name(v).to_string())
+    } else {
+        get_value(&lines, "fancyGraphics").map(|v| {
+            if v.eq_ignore_ascii_case("true") {
+                "fancy".to_string()
+            } else {
+                "fast".to_string()
+            }
+        })
+    };
+    let clouds = get_value(&lines, "renderClouds").map(|v| {
+        if v.eq_ignore_ascii_case("false") {
+            "off".to_string()
+        } else if v.eq_ignore_ascii_case("fast") {
+            "fast".to_string()
+        } else {
+            "fancy".to_string()
+        }
+    });
+    let particles = get_value(&lines, "particles").map(|v| {
+        match v {
+            "2" => "minimal",
+            "1" => "decreased",
+            _ => "all",
+        }
+        .to_string()
+    });
+    let state = GameTuningState {
+        file_exists: true,
+        backup_exists: false,
+        preset: "custom".into(),
+        render_distance: num("renderDistance"),
+        simulation_distance: num("simulationDistance"),
+        max_fps: num("maxFps"),
+        particles,
+        entity_shadows: boolean("entityShadows"),
+        smooth_lighting: boolean("ao"),
+        graphics,
+        clouds,
+        biome_blend: num("biomeBlendRadius"),
+        entity_distance: get_value(&lines, "entityDistanceScaling")
+            .and_then(|v| v.parse::<f32>().ok()),
+        vsync: boolean("enableVsync"),
+    };
+    GameTuningState {
+        backup_exists: options_path(version_id)
+            .with_file_name("options.txt.mcw-bak")
+            .exists(),
+        preset: detect_preset(&state),
+        ..state
+    }
+}
+
+/// 实例还没启动过（没有 options.txt）时，用选定的一键档位填充展示值，
+/// 让页面显示的内容与「一键优化 / 应用画面设置」实际会写入的一致。
+pub fn seed_from_preset(state: &mut GameTuningState, preset: &str) {
+    if preset.is_empty() || preset == "off" {
+        state.preset = "custom".into();
+        return;
+    }
+    let want = preset_values(preset);
+    state.render_distance = want.render_distance;
+    state.simulation_distance = want.simulation_distance;
+    state.max_fps = want.max_fps;
+    state.particles = want.particles;
+    state.entity_shadows = want.entity_shadows;
+    state.smooth_lighting = want.smooth_lighting;
+    state.graphics = want.graphics;
+    state.clouds = want.clouds;
+    state.biome_blend = want.biome_blend;
+    state.entity_distance = want.entity_distance;
+    state.vsync = want.vsync;
+    state.preset = preset.to_string();
+}
+
+/// 反向判断当前值属于哪个预设（用于页面高亮）。
+fn detect_preset(state: &GameTuningState) -> String {
+    let same_num = |a: Option<u32>, b: Option<u32>| match (a, b) {
+        (Some(a), Some(b)) => a == b,
+        // 该版本没有这个键时不算不匹配。
+        _ => true,
+    };
+    let same_str = |a: &Option<String>, b: &Option<String>| match (a, b) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    };
+    let same_bool = |a: Option<bool>, b: Option<bool>| match (a, b) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    };
+    for preset in ["performance", "balanced", "quality"] {
+        let want = preset_values(preset);
+        if !same_num(state.render_distance, want.render_distance)
+            || !same_num(state.simulation_distance, want.simulation_distance)
+            || !same_num(state.max_fps, want.max_fps)
+            || !same_num(state.biome_blend, want.biome_blend)
+            || !same_str(&state.particles, &want.particles)
+            || !same_str(&state.graphics, &want.graphics)
+            || !same_str(&state.clouds, &want.clouds)
+            || !same_bool(state.entity_shadows, want.entity_shadows)
+            || !same_bool(state.smooth_lighting, want.smooth_lighting)
+            || !same_bool(state.vsync, want.vsync)
+        {
+            continue;
+        }
+        return tuning_display(preset);
+    }
+    "custom".into()
+}
+
+/// 把渲染设置写进 options.txt。
+///
+/// 只写该版本认识的键（或文件里已经存在的键），其余原样保留；
+/// 首次写入前会把原始文件备份成 `options.txt.mcw-bak`。
+pub fn apply_tuning(
+    version_id: &str,
+    input: &GameTuningInput,
+) -> Result<GameTuningReport, String> {
+    let meta = versions::load_instance(version_id)
+        .ok_or_else(|| format!("找不到实例：{version_id}"))?;
+    let mc = meta.local.mc_version.clone();
+    let path = options_path(version_id);
+    let existed = path.exists();
+    let mut lines = fs::read_to_string(&path)
+        .map(|t| split_lines(&t))
+        .unwrap_or_default();
+
+    let mut applied = Vec::new();
+    let mut skipped = Vec::new();
+
+    // 单个键：文件里已有或该版本支持才写。
+    let put = |lines: &mut Vec<String>, key: &str, value: String, applied: &mut Vec<String>, skipped: &mut Vec<String>| {
+        if get_value(lines, key).is_some() || tuning_supported(&mc, key) {
+            set_value(lines, key, &value);
+            applied.push(format!("{key}={value}"));
+        } else {
+            skipped.push(key.to_string());
+        }
+    };
+
+    if let Some(v) = input.render_distance {
+        put(&mut lines, "renderDistance", v.clamp(2, 32).to_string(), &mut applied, &mut skipped);
+    }
+    if let Some(v) = input.simulation_distance {
+        put(&mut lines, "simulationDistance", v.clamp(3, 32).to_string(), &mut applied, &mut skipped);
+    }
+    if let Some(v) = input.max_fps {
+        put(&mut lines, "maxFps", v.clamp(10, 260).to_string(), &mut applied, &mut skipped);
+    }
+    if let Some(v) = &input.particles {
+        put(&mut lines, "particles", particles_value(v).to_string(), &mut applied, &mut skipped);
+    }
+    if let Some(v) = input.entity_shadows {
+        put(&mut lines, "entityShadows", v.to_string(), &mut applied, &mut skipped);
+    }
+    if let Some(v) = input.smooth_lighting {
+        put(&mut lines, "ao", v.to_string(), &mut applied, &mut skipped);
+    }
+    if let Some(v) = &input.graphics {
+        if get_value(&lines, "graphicsMode").is_some()
+            || tuning_supported(&mc, "graphicsMode")
+        {
+            let code = match v.as_str() {
+                "fast" => "1",
+                "fabulous" => "2",
+                _ => "0",
+            };
+            put(&mut lines, "graphicsMode", code.to_string(), &mut applied, &mut skipped);
+        } else {
+            let fancy = !matches!(v.as_str(), "fast");
+            put(&mut lines, "fancyGraphics", fancy.to_string(), &mut applied, &mut skipped);
+        }
+    }
+    if let Some(v) = &input.clouds {
+        // 1.16 以前没有 “fast” 云，退化成开/关。
+        let fast_ok = tuning_supported(&mc, "graphicsMode");
+        let value = match v.as_str() {
+            "off" => "false",
+            "fast" if fast_ok => "fast",
+            _ => "true",
+        };
+        put(&mut lines, "renderClouds", value.to_string(), &mut applied, &mut skipped);
+    }
+    if let Some(v) = input.biome_blend {
+        put(&mut lines, "biomeBlendRadius", v.clamp(0, 7).to_string(), &mut applied, &mut skipped);
+    }
+    if let Some(v) = input.entity_distance {
+        let value = (v.clamp(0.5, 1.5) * 100.0).round() / 100.0;
+        put(&mut lines, "entityDistanceScaling", format!("{value}"), &mut applied, &mut skipped);
+    }
+    if let Some(v) = input.vsync {
+        put(&mut lines, "enableVsync", v.to_string(), &mut applied, &mut skipped);
+    }
+
+    // 首次改动前留一份原文件，出问题时能一键对照还原。
+    let mut backup = String::new();
+    if existed {
+        let bak = path.with_file_name("options.txt.mcw-bak");
+        if !bak.exists() {
+            fs::copy(&path, &bak).map_err(|e| format!("备份 options.txt 失败：{e}"))?;
+            backup = bak.display().to_string();
+        } else {
+            backup = bak.display().to_string();
+        }
+    }
+
+    write_lines(&path, &lines)?;
+    Ok(GameTuningReport {
+        applied,
+        skipped,
+        backup,
+        state: read_tuning(version_id),
+    })
+}
+
+/// 命令：读取实例当前的渲染优化状态。
+#[tauri::command]
+pub fn get_game_tuning(version_id: String) -> Result<GameTuningState, String> {
+    if versions::load_instance(&version_id).is_none() {
+        return Err("实例不存在".into());
+    }
+    Ok(read_tuning(&version_id))
+}
+
+/// 命令：写入渲染优化设置。
+#[tauri::command]
+pub fn apply_game_tuning(
+    version_id: String,
+    tuning: GameTuningInput,
+) -> Result<GameTuningReport, String> {
+    if versions::load_instance(&version_id).is_none() {
+        return Err("实例不存在".into());
+    }
+    apply_tuning(&version_id, &tuning)
+}
+
+/// 命令：按预设套用渲染优化。
+#[tauri::command]
+pub fn apply_game_tuning_preset(
+    version_id: String,
+    preset: String,
+) -> Result<GameTuningReport, String> {
+    if versions::load_instance(&version_id).is_none() {
+        return Err("实例不存在".into());
+    }
+    let tuning = preset_values(&preset);
+    apply_tuning(&version_id, &tuning)
+}
+
+/// 命令：恢复备份的 options.txt（撤销优化）。
+#[tauri::command]
+pub fn restore_game_tuning(version_id: String) -> Result<bool, String> {
+    if versions::load_instance(&version_id).is_none() {
+        return Err("实例不存在".into());
+    }
+    let path = options_path(&version_id);
+    let bak = path.with_file_name("options.txt.mcw-bak");
+    if !bak.exists() {
+        return Ok(false);
+    }
+    fs::copy(&bak, &path).map_err(|e| format!("还原 options.txt 失败：{e}"))?;
+    Ok(true)
 }
 
 /// 命令：读取实例选项。
@@ -287,5 +739,25 @@ mod tests {
         let mut lines = split_lines("onboardAccessibility:false\n");
         apply(&mut lines, "zh_cn", false, true);
         assert_eq!(get_value(&lines, "onboardAccessibility"), Some("true"));
+    }
+
+    /// 没有 options.txt 的实例按档位填充展示值，且不会被误判成别的预设。
+    #[test]
+    fn seed_matches_preset() {
+        let mut st = GameTuningState { preset: "custom".into(), ..Default::default() };
+        seed_from_preset(&mut st, "performance");
+        assert_eq!(st.render_distance, Some(6));
+        assert_eq!(st.particles.as_deref(), Some("minimal"));
+        assert_eq!(st.clouds.as_deref(), Some("off"));
+        assert_eq!(detect_preset(&st), "performance");
+    }
+
+    /// off 不填任何值，保持未设置状态。
+    #[test]
+    fn seed_off_is_empty() {
+        let mut st = GameTuningState { preset: "custom".into(), ..Default::default() };
+        seed_from_preset(&mut st, "off");
+        assert_eq!(st.render_distance, None);
+        assert_eq!(st.preset, "custom");
     }
 }

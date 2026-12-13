@@ -61,6 +61,27 @@ fn fallback_total_mb() -> Option<u64> {
     None
 }
 
+/// 探测到的逻辑 CPU 核心数。探测失败时按 4 核处理。
+pub fn cpu_cores() -> u32 {
+    static CACHE: OnceLock<u32> = OnceLock::new();
+    *CACHE.get_or_init(|| {
+        let mut sys = sysinfo::System::new();
+        sys.refresh_cpu_all();
+        let n = sys.cpus().len();
+        if n > 0 {
+            n as u32
+        } else {
+            fallback_cpu_cores().unwrap_or(4)
+        }
+    })
+}
+
+fn fallback_cpu_cores() -> Option<u32> {
+    std::thread::available_parallelism()
+        .ok()
+        .map(|n| n.get() as u32)
+}
+
 /// 根据物理内存给出推荐区间 `(最小, 最大)`，单位 MB。
 pub fn recommend(total_mb: u64) -> (u32, u32) {
     match total_mb {

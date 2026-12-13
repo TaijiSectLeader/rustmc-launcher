@@ -3,3 +3,6 @@
 node_modules/
 .DS_Store
 *.part
+
+# 每次出包后的时间戳全量备份（体积大，不进仓库）
+rustmc-launcher-v2_*.zip

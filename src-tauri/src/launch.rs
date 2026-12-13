@@ -163,6 +163,15 @@ pub async fn launch_version(
         cfg.jvm_args.clone()
     };
 
+    // 启动器托管的优化参数放在用户自定义参数之前：同名参数后者覆盖前者，
+    // 用户仍能在设置页里用自定义 JVM 参数压过这里的默认值。
+    let optimize_args = crate::optimize::jvm_args(
+        &cfg.optimize_preset,
+        &cfg.optimize_gc,
+        cfg.optimize_pre_touch,
+        java.major,
+    );
+
     // 原地登记的外部实例：游戏目录属于别的启动器，不去改它的 options.txt。
     let meta = versions::load_instance(&version_id)
         .ok_or_else(|| "实例不存在，请先下载该版本".to_string())?;
@@ -183,7 +192,15 @@ pub async fn launch_version(
         ))
     };
 
-    let mut cmd = build_command(&java.path, &prov, min, max, &jvm_args, agent_arg.as_deref());
+    let mut cmd = build_command(
+        &java.path,
+        &prov,
+        min,
+        max,
+        &optimize_args,
+        &jvm_args,
+        agent_arg.as_deref(),
+    );
     cmd.current_dir(meta.run_dir());
 
     // Windows 下不额外弹出控制台窗口。
@@ -232,12 +249,16 @@ pub fn build_command(
     prov: &provision::Provisioned,
     min_memory_mb: u32,
     max_memory_mb: u32,
+    optimize_args: &[String],
     extra_jvm_args: &str,
     agent_arg: Option<&str>,
 ) -> Command {
     let mut cmd = Command::new(java_path);
     cmd.arg(format!("-Xms{min_memory_mb}M"))
         .arg(format!("-Xmx{max_memory_mb}M"));
+    for arg in optimize_args {
+        cmd.arg(arg);
+    }
     for arg in extra_jvm_args.split_whitespace() {
         cmd.arg(arg);
     }
@@ -280,6 +301,7 @@ mod tests {
             &prov,
             1024,
             2048,
+            &[],
             "",
             Some("-javaagent:/tmp/authlib-injector.jar=https://example.com/api/yggdrasil"),
         );
@@ -301,7 +323,7 @@ mod tests {
     #[test]
     fn no_agent_arg_for_offline() {
         let prov = dummy_prov();
-        let cmd = build_command("java", &prov, 1024, 2048, "", None);
+        let cmd = build_command("java", &prov, 1024, 2048, &[], "", None);
         let args: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().to_string())

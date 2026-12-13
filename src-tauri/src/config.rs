@@ -53,6 +53,29 @@ pub struct AppConfig {
     pub extra_game_dirs: Vec<String>,
     /// 模组 / 光影 / 整合包等“下载到本地”的保存目录；留空用系统下载目录。
     pub content_download_dir: String,
+    /// 游戏优化：JVM 优化预设（off / balanced / performance / extreme）。
+    #[serde(default = "default_optimize_preset")]
+    pub optimize_preset: String,
+    /// 游戏优化：GC 策略（auto / g1 / zgc / serial）。
+    #[serde(default = "default_optimize_gc")]
+    pub optimize_gc: String,
+    /// 游戏优化：预触碰堆内存（-XX:+AlwaysPreTouch），启动慢一点但运行期少卡顿。
+    #[serde(default)]
+    pub optimize_pre_touch: bool,
+    /// 游戏优化：启动前自动把下列渲染设置写进 options.txt。
+    #[serde(default)]
+    pub optimize_game_auto: bool,
+    /// 游戏优化：游戏内渲染预设（off / performance / balanced / quality）。
+    #[serde(default = "default_optimize_preset")]
+    pub optimize_game_preset: String,
+}
+
+fn default_optimize_preset() -> String {
+    "balanced".into()
+}
+
+fn default_optimize_gc() -> String {
+    "auto".into()
 }
 
 impl Default for AppConfig {
@@ -79,6 +102,11 @@ impl Default for AppConfig {
             microsoft_client_id: String::new(),
             extra_game_dirs: Vec::new(),
             content_download_dir: String::new(),
+            optimize_preset: default_optimize_preset(),
+            optimize_gc: default_optimize_gc(),
+            optimize_pre_touch: false,
+            optimize_game_auto: false,
+            optimize_game_preset: default_optimize_preset(),
         }
     }
 }

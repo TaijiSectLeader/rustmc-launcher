@@ -33,6 +33,7 @@ mod mirror;
 mod modcheck;
 mod model;
 mod modpack;
+mod optimize;
 mod options;
 mod paths;
 mod profile;
@@ -99,6 +100,14 @@ pub fn run() {
             // 实例选项（语言 / 跳过开场提示）
             options::get_instance_options,
             options::save_instance_options,
+            // 游戏优化（渲染设置 / JVM 调优 / 性能模组）
+            options::get_game_tuning,
+            options::apply_game_tuning,
+            options::apply_game_tuning_preset,
+            options::restore_game_tuning,
+            optimize::preview_optimize_args,
+            optimize::get_optimize_overview,
+            optimize::install_perf_mods,
             diagnose::diagnose_instance,
             modcheck::preflight_instance,
             // Java
