@@ -555,12 +555,20 @@ fn extract_tar_gz_file(path: &Path, dest: &Path) -> Result<(), String> {
 
 /// 清华 TUNA 的 Adoptium 镜像目录。国内网络下比 api.adoptium.net 稳定得多；
 /// 目录页面只列当前最新 JRE，取第一个压缩包即可。
-async fn adoptium_mirror_url(client: &reqwest::Client, major: u32) -> Option<String> {
-    let base = format!(
+///
+/// TUNA 的目录顺序是 `jre/<arch>/<os>/`，不是 Adoptium API 的
+/// `jre/<os>/<arch>/`。这里必须按镜像站的实际层级拼接，否则会 404，
+/// 然后回退到会重定向 GitHub 的官方 API，国内表现为几十 KB/s。
+fn adoptium_mirror_base(major: u32) -> String {
+    format!(
         "https://mirrors.tuna.tsinghua.edu.cn/Adoptium/{major}/jre/{}/{}/",
-        adoptium_os(),
-        adoptium_arch()
-    );
+        adoptium_arch(),
+        adoptium_os()
+    )
+}
+
+async fn adoptium_mirror_url(client: &reqwest::Client, major: u32) -> Option<String> {
+    let base = adoptium_mirror_base(major);
     let resp = client
         .get(&base)
         .timeout(Duration::from_secs(15))
@@ -684,15 +692,12 @@ async fn download_jre_emit(major: u32, app: Option<&tauri::AppHandle>) -> Result
         adoptium_os(),
         adoptium_arch()
     );
-    let client = reqwest::Client::builder()
-        .user_agent("MCWeatherLauncher/0.1")
-        .build()
-        .map_err(|e| e.to_string())?;
-    // 国内镜像优先；镜像不可用时自动回退官方 Adoptium。
+    let client = crate::download::http_client()?;
+    // 国内镜像优先；TUNA 是 Adoptium 官方镜像，不依赖 BMCLAPI 开关。
+    // 用户关闭“优先 BMCLAPI”通常只是想避开 MC 资源镜像，不应因此让 Java 走
+    // api.adoptium.net → GitHub 的慢链路。
     let mut candidates = Vec::new();
-    if crate::config::load().prefer_bmclapi
-        && let Some(mirror) = adoptium_mirror_url(&client, major).await
-    {
+    if let Some(mirror) = adoptium_mirror_url(&client, major).await {
         emit_java(
             app,
             "正在使用国内 Java 镜像",
@@ -828,6 +833,47 @@ mod tests {
         assert_eq!(required_major("1.21.1"), Some(21));
         assert_eq!(required_major("26.3"), None);
         assert_eq!(required_major("abc"), None);
+    }
+
+    #[test]
+    fn adoptium_mirror_uses_arch_then_os() {
+        // 镜像站是 /Adoptium/<major>/jre/<arch>/<os>/；Adoptium API 才是
+        // /binary/latest/<major>/ga/<os>/<arch>/。两者顺序不能混用。
+        let base = adoptium_mirror_base(21);
+        assert!(
+            base.contains(&format!("/21/jre/{}/{}/", adoptium_arch(), adoptium_os())),
+            "unexpected mirror path: {base}"
+        );
+    }
+
+    #[test]
+    #[ignore = "需要联网"]
+    fn e2e_tuna_mirror_resolves_jre() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let client = crate::download::http_client().unwrap();
+            let url = adoptium_mirror_url(&client, 21)
+                .await
+                .expect("TUNA 应能解析出 Java 21 JRE 包");
+            println!("TUNA_JRE_URL={url}");
+            assert!(url.contains("/21/jre/"));
+            assert!(url.ends_with(if cfg!(target_os = "windows") {
+                ".zip"
+            } else {
+                ".tar.gz"
+            }));
+        });
+    }
+
+    #[test]
+    #[ignore = "需要联网，并会下载约 50MB JRE；用 XDG_CONFIG_HOME 指向临时目录"]
+    fn e2e_download_jre_from_tuna_mirror() {
+        let started = std::time::Instant::now();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let java = rt.block_on(download_jre_inner(21)).expect("JRE 下载失败");
+        println!("JRE_JAVA={java}");
+        println!("JRE_ELAPSED={:.2}s", started.elapsed().as_secs_f64());
+        assert!(Path::new(&java).exists(), "下载后找不到 java 可执行文件");
     }
 
     #[test]
