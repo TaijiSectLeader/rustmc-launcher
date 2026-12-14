@@ -11,15 +11,6 @@ on:
       tag:
         description: "要补构建的版本标签（例如 v0.10.7）"
         required: true
-      arch:
-        description: "构建的架构"
-        required: true
-        default: both
-        type: choice
-        options:
-          - both
-          - apple-silicon
-          - intel
       runner_label:
         description: "macOS runner 标签（容量紧张时可换 macos-15-intel 再试）"
         required: true
@@ -31,10 +22,6 @@ permissions:
 jobs:
   macos:
     name: 补构建 macOS ${{ matrix.name }}
-    if: >-
-      inputs.arch == 'both' ||
-      (inputs.arch == 'apple-silicon' && matrix.name == 'Apple Silicon') ||
-      (inputs.arch == 'intel' && matrix.name == 'Intel')
     strategy:
       fail-fast: false
       matrix:
