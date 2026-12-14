@@ -313,13 +313,66 @@ async fn fetch_version_json_with_mirror(
     Err(last_err)
 }
 
+/// 校验用户填写的实例名。
+///
+/// 规则与 HMCL 一致但更严格：只允许英文字母、数字、空格、`-`、`_`，
+/// 首尾必须是字母或数字（不能是空格或符号），长度 1–64。
+pub fn validate_instance_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err("实例名不能为空".into());
+    }
+    if name.chars().count() > 64 {
+        return Err("实例名最多 64 个字符".into());
+    }
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == ' ' || ch == '-' || ch == '_' {
+            continue;
+        }
+        if ch.is_ascii() {
+            return Err(format!(
+                "实例名不能包含「{ch}」，只能用英文字母、数字、空格、- 和 _"
+            ));
+        }
+        return Err("实例名必须是英文，不能用中文或其他语言".into());
+    }
+    let first = name.chars().next().unwrap_or(' ');
+    let last = name.chars().last().unwrap_or(' ');
+    if !first.is_ascii_alphanumeric() {
+        return Err("实例名开头必须是英文字母或数字，不能是空格、- 或 _".into());
+    }
+    if !last.is_ascii_alphanumeric() {
+        return Err("实例名结尾必须是英文字母或数字，不能是空格、- 或 _".into());
+    }
+    Ok(name.to_string())
+}
+
+/// 实例目录里是否已经有一个实例（用于拦截重名）。
+pub fn instance_exists(instance_id: &str) -> bool {
+    instance_dir(instance_id).join("instance.json").exists()
+}
+
+/// 解析用户填写的实例名：校验通过后检查重名，返回最终 ID。
+pub fn claim_instance_name(raw: &str) -> Result<String, String> {
+    let name = validate_instance_name(raw)?;
+    if instance_exists(&name) {
+        return Err(format!("实例「{name}」已经存在，换一个名字"));
+    }
+    Ok(name)
+}
+
 /// 下载指定版本：拉版本 JSON → 下载客户端 jar → 下载依赖库与资源 → 登记本地实例。
 #[tauri::command]
 pub async fn download_version(
     app: tauri::AppHandle,
     version_id: String,
+    instance_name: Option<String>,
 ) -> Result<LocalVersion, String> {
-    download_version_inner(&version_id, Some(&app)).await
+    let name = match instance_name {
+        Some(raw) => Some(claim_instance_name(&raw)?),
+        None => None,
+    };
+    download_version_named(&version_id, name.as_deref(), Some(&app)).await
 }
 
 /// 只准备加载器安装所需的最小原版文件：版本 JSON + 客户端 jar。
@@ -438,13 +491,27 @@ fn emit_loader(app: Option<&tauri::AppHandle>, stage: &str, detail: &str) {
     }
 }
 
-/// 下载实现本体（脱离 AppHandle，便于测试与复用）。
+/// 下载实现本体（脱离 AppHandle，仅测试使用）。
+#[allow(dead_code)]
 pub async fn download_version_inner(
     version_id: &str,
     app: Option<&tauri::AppHandle>,
 ) -> Result<LocalVersion, String> {
+    download_version_named(version_id, None, app).await
+}
+
+/// 与原版下载相同的实现，但允许把实例安装到自定义名称的目录里。
+pub async fn download_version_named(
+    version_id: &str,
+    instance_name: Option<&str>,
+    app: Option<&tauri::AppHandle>,
+) -> Result<LocalVersion, String> {
     let client = crate::download::http_client()?;
-    let version_id = version_id.to_string();
+    let mc_version = version_id.to_string();
+    // 目录 ID 用用户填写的名字；没有自定义时沿用 MC 版本号。
+    let version_id = instance_name
+        .map(|n| n.trim().to_string())
+        .unwrap_or_else(|| mc_version.clone());
 
     // 0. 本地已完整安装（jar + 版本 JSON + 依赖完成标记）时直接返回，避免重复下载。
     //    只有 jar 存在但依赖没下完时继续走供给流程，支持断点续传。
@@ -463,12 +530,12 @@ pub async fn download_version_inner(
     let item = manifest
         .versions
         .into_iter()
-        .find(|v| v.id == version_id)
+        .find(|v| v.id == mc_version)
         .ok_or_else(|| "清单中未找到该版本".to_string())?;
 
     // 2. 拉版本 JSON。
     let (body_text, vjson) =
-        fetch_version_json_with_mirror(&client, &version_id, &item.url).await?;
+        fetch_version_json_with_mirror(&client, &mc_version, &item.url).await?;
 
     let client_jar = vjson
         .downloads
@@ -495,7 +562,7 @@ pub async fn download_version_inner(
     let threads = crate::config::load().file_threads();
     crate::download::fetch_to_file_any(
         &client,
-        &crate::mirror::client_jar_urls(&version_id, &client_jar.url),
+        &crate::mirror::client_jar_urls(&mc_version, &client_jar.url),
         &dir.join(&jar_name),
         &client_jar.sha1,
         client_jar.size,
@@ -509,9 +576,13 @@ pub async fn download_version_inner(
     let meta = InstanceMeta {
         local: LocalVersion {
             id: version_id.clone(),
-            name: version_id.clone(),
+            name: if version_id == mc_version {
+                mc_version.clone()
+            } else {
+                version_id.clone()
+            },
             version_type: item.item_type,
-            mc_version: version_id.clone(),
+            mc_version: mc_version.clone(),
             loader: "Vanilla".into(),
             loader_version: String::new(),
             java: String::new(),

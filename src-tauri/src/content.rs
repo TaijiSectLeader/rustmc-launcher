@@ -53,17 +53,30 @@ pub struct ContentBatchResult {
 }
 
 /// 安装计划里的一项文件（主文件或前置）。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ContentPlanItem {
     pub project_id: String,
     pub version_id: String,
+    /// 项目标题，用于前端像 HMCL 一样显示“前置叫什么”。
+    pub name: String,
+    pub icon_url: String,
+    /// 版本在平台上的名字，例如 “Fabric API 0.92.2+1.20.1”。
+    pub version_name: String,
     pub file_name: String,
     pub size: u64,
     /// 目标文件已经存在且 SHA-1 校验通过，安装时会直接跳过。
     pub installed: bool,
+    /// 同一项目已安装的版本 ID（可能和计划里的不同）。
+    pub installed_version_id: String,
+    /// 同一项目已安装的文件名。
+    pub installed_file: String,
+    /// 父模组是否锁定了这个前置的版本（锁定后仍可手动换版本）。
+    pub pinned: bool,
     /// required / main / optional / incompatible。
     pub role: String,
+    /// 依赖层级：主文件 0，直接前置 1，前置的前置 2…
+    pub depth: u32,
 }
 
 /// 安装前预览：不下载文件，只解析主文件、递归前置和明显冲突。
@@ -78,6 +91,263 @@ pub struct ContentInstallPlan {
     pub blocked: bool,
     pub total_size: u64,
     pub target_dir: String,
+    /// 目标实例 / 服务器的加载器信息，前端据此列出前置的可选版本。
+    pub mc_version: String,
+    pub loader: String,
+    pub kind: String,
+}
+
+/// 用户在安装对话框里手动勾选 / 指定版本的前置。
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DepSelection {
+    pub project_id: String,
+    /// 空表示按实例版本自动挑选。
+    #[serde(default)]
+    pub version_id: String,
+}
+
+fn dep_override_map(list: Option<&[DepSelection]>) -> HashMap<String, String> {
+    list.unwrap_or(&[])
+        .iter()
+        .filter(|d| !d.project_id.trim().is_empty())
+        .map(|d| {
+            (
+                d.project_id.trim().to_string(),
+                d.version_id.trim().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// 一个已解析的前置：平台版本 + 下载文件。
+struct ResolvedDep {
+    version_id: String,
+    version_name: String,
+    file: ResolvedFile,
+}
+
+/// 解析前置的目标版本与文件：优先用户指定版本，其次父模组锁定版本，最后按实例挑兼容版本。
+async fn resolve_dep_candidate(
+    client: &reqwest::Client,
+    project_id: &str,
+    preferred_version: &str,
+    source: &str,
+    mc_version: &str,
+    loader: &str,
+) -> Result<ResolvedDep, String> {
+    if source.eq_ignore_ascii_case("curseforge") || source.eq_ignore_ascii_case("cf") {
+        let mut queries: Vec<(&str, String)> =
+            vec![("pageSize", "50".to_string())];
+        if !mc_version.is_empty() {
+            queries.push(("gameVersion", mc_version.to_string()));
+        }
+        if let Some(kind) = cf_loader_type(loader) {
+            queries.push(("modLoaderType", kind.to_string()));
+        }
+        let body: CfFilesResponse = client
+            .get(format!("{CF_BASE}/mods/{project_id}/files"))
+            .query(&queries)
+            .send()
+            .await
+            .map_err(|e| format!("CurseForge 版本请求失败：{e}"))?
+            .error_for_status()
+            .map_err(|e| format!("CurseForge 版本请求失败：{e}"))?
+            .json()
+            .await
+            .map_err(|e| format!("CurseForge 版本解析失败：{e}"))?;
+        let pinned = !preferred_version.is_empty();
+        let file = body
+            .data
+            .into_iter()
+            .find(|f| {
+                if pinned {
+                    f.id.to_string() == preferred_version
+                } else {
+                    mc_version.is_empty()
+                        || f.game_versions
+                            .iter()
+                            .any(|v| v.eq_ignore_ascii_case(mc_version))
+                }
+            })
+            .ok_or_else(|| {
+                if pinned {
+                    "指定的前置版本在 CurseForge 上不存在".to_string()
+                } else {
+                    "该前置没有适配当前游戏版本的 CurseForge 文件".to_string()
+                }
+            })?;
+        let file_name = file.file_name.clone();
+        let url = file
+            .download_url
+            .clone()
+            .filter(|u| !u.is_empty())
+            .or_else(|| curseforge_fallback_url(file.id, &file_name))
+            .ok_or("该前置没有公开下载地址（作者可能关闭了第三方下载）")?;
+        let sha1 = file
+            .hashes
+            .iter()
+            .find(|h| h.algo == 1)
+            .map(|h| h.value.clone())
+            .unwrap_or_default();
+        let (mc_versions, loaders) = split_cf_versions(&file.game_versions);
+        let version_name = if file.display_name.is_empty() {
+            file_name.clone()
+        } else {
+            file.display_name
+        };
+        return Ok(ResolvedDep {
+            version_id: file.id.to_string(),
+            version_name,
+            file: ResolvedFile {
+                url,
+                file_name,
+                sha1,
+                size: file.file_length,
+                game_versions: mc_versions
+                    .split(", ")
+                    .filter(|v| !v.is_empty())
+                    .map(|v| v.to_string())
+                    .collect(),
+                loaders: loaders
+                    .split(", ")
+                    .filter(|v| !v.is_empty())
+                    .map(|v| v.to_string())
+                    .collect(),
+            },
+        });
+    }
+
+    let url = format!("https://api.modrinth.com/v2/project/{project_id}/version");
+    let list: Vec<ModrinthVersion> = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("Modrinth 版本请求失败：{e}"))?
+        .error_for_status()
+        .map_err(|e| format!("Modrinth 版本请求失败：{e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("Modrinth 版本解析失败：{e}"))?;
+    let wanted = loader.to_lowercase();
+    let pinned = !preferred_version.is_empty();
+    let version = list
+        .into_iter()
+        .find(|v| {
+            if pinned {
+                return v.id == preferred_version;
+            }
+            (mc_version.is_empty()
+                || v.game_versions
+                    .iter()
+                    .any(|g| g.eq_ignore_ascii_case(mc_version)))
+                && (wanted.is_empty()
+                    || wanted == "vanilla"
+                    || v.loaders.is_empty()
+                    || v.loaders.iter().any(|l| l.eq_ignore_ascii_case(&wanted)))
+        })
+        .ok_or_else(|| {
+            if pinned {
+                "指定的前置版本在 Modrinth 上不存在".to_string()
+            } else {
+                "该前置没有适配当前游戏版本/加载器的文件".to_string()
+            }
+        })?;
+    let file = version
+        .files
+        .iter()
+        .find(|f| f.primary)
+        .or_else(|| version.files.first())
+        .ok_or("该前置版本没有可下载文件")?;
+    let version_name = if version.name.is_empty() {
+        file.filename.clone()
+    } else {
+        version.name.clone()
+    };
+    Ok(ResolvedDep {
+        version_id: version.id.clone(),
+        version_name,
+        file: ResolvedFile {
+            url: file.url.clone(),
+            file_name: file.filename.clone(),
+            sha1: file.hashes.get("sha1").cloned().unwrap_or_default(),
+            size: file.size,
+            game_versions: version.game_versions.clone(),
+            loaders: version.loaders.clone(),
+        },
+    })
+}
+
+/// 批量取项目标题与图标，前端用来显示“前置是什么”。
+async fn project_info_map(
+    client: &reqwest::Client,
+    ids: &[String],
+    source: &str,
+) -> HashMap<String, (String, String)> {
+    let mut lookup: HashMap<String, (String, String)> = HashMap::new();
+    if ids.is_empty() {
+        return lookup;
+    }
+    if source.eq_ignore_ascii_case("curseforge") || source.eq_ignore_ascii_case("cf") {
+        let mut numeric: Vec<i64> = ids.iter().filter_map(|id| id.parse::<i64>().ok()).collect();
+        numeric.sort();
+        numeric.dedup();
+        for chunk in numeric.chunks(100) {
+            let body: CfProjectsResponse = match client
+                .post(format!("{CF_BASE}/mods"))
+                .json(&serde_json::json!({ "modIds": chunk }))
+                .send()
+                .await
+                .and_then(|r| r.error_for_status())
+            {
+                Ok(resp) => match resp.json().await {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                },
+                Err(_) => continue,
+            };
+            for p in body.data {
+                lookup.insert(
+                    p.id.to_string(),
+                    (p.name, p.logo.map(|l| l.url).unwrap_or_default()),
+                );
+            }
+        }
+    } else {
+        let mut sorted = ids.to_vec();
+        sorted.sort();
+        sorted.dedup();
+        for chunk in sorted.chunks(100) {
+            let ids_json = match serde_json::to_string(chunk) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let projects: Vec<ModrinthProjectLite> = match client
+                .get("https://api.modrinth.com/v2/projects")
+                .query(&[("ids", ids_json)])
+                .send()
+                .await
+                .and_then(|r| r.error_for_status())
+            {
+                Ok(resp) => match resp.json().await {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                },
+                Err(_) => continue,
+            };
+            for p in projects {
+                lookup.insert(p.id, (p.title, p.icon_url.unwrap_or_default()));
+            }
+        }
+    }
+    lookup
+}
+
+/// 同一项目在当前目录里已安装的文件（按 .mcweather-content.json 记录）。
+fn installed_content_for_project(run_dir: &Path, project_id: &str) -> Option<InstalledContentMeta> {
+    load_meta_index(run_dir)
+        .into_values()
+        .find(|m| m.project_id == project_id)
 }
 
 /// 已安装内容的来源元数据，用于更新检查；本地导入的文件没有这一项。
@@ -761,6 +1031,7 @@ struct CfHash {
 }
 
 /// 平台返回的一个可下载文件。
+#[derive(Clone)]
 pub(crate) struct ResolvedFile {
     pub(crate) url: String,
     pub(crate) file_name: String,
@@ -1349,12 +1620,12 @@ async fn resolve_dependency_version(
             .query(&queries)
             .send()
             .await
-            .map_err(|e| format!("CurseForge 前置版本请求失败：{e}"))?
+            .map_err(|e| format!("CurseForge 版本请求失败：{e}"))?
             .error_for_status()
-            .map_err(|e| format!("CurseForge 前置版本请求失败：{e}"))?
+            .map_err(|e| format!("CurseForge 版本请求失败：{e}"))?
             .json()
             .await
-            .map_err(|e| format!("CurseForge 前置版本解析失败：{e}"))?;
+            .map_err(|e| format!("CurseForge 版本解析失败：{e}"))?;
         body.data
             .into_iter()
             .find(|f| {
@@ -1371,12 +1642,12 @@ async fn resolve_dependency_version(
             .get(&url)
             .send()
             .await
-            .map_err(|e| format!("Modrinth 前置版本请求失败：{e}"))?
+            .map_err(|e| format!("Modrinth 版本请求失败：{e}"))?
             .error_for_status()
-            .map_err(|e| format!("Modrinth 前置版本请求失败：{e}"))?
+            .map_err(|e| format!("Modrinth 版本请求失败：{e}"))?
             .json()
             .await
-            .map_err(|e| format!("Modrinth 前置版本解析失败：{e}"))?;
+            .map_err(|e| format!("Modrinth 版本解析失败：{e}"))?;
         let wanted = loader.to_lowercase();
         list.into_iter()
             .find(|v| {
@@ -2389,8 +2660,18 @@ pub async fn plan_content_install(
     kind: String,
     source: String,
     instance_id: String,
+    dep_overrides: Option<Vec<DepSelection>>,
 ) -> Result<ContentInstallPlan, String> {
-    plan_content_install_inner(project_id, version_id, kind, source, instance_id).await
+    let target = ContentTarget::for_instance(&instance_id)?;
+    plan_content_install_target(
+        project_id,
+        version_id,
+        kind,
+        source,
+        target,
+        &dep_override_map(dep_overrides.as_deref()),
+    )
+    .await
 }
 
 /// 预览“安装到独立服务器”的依赖和冲突，不写入任何文件。
@@ -2401,20 +2682,18 @@ pub async fn plan_content_install_server(
     kind: String,
     source: String,
     server_id: String,
+    dep_overrides: Option<Vec<DepSelection>>,
 ) -> Result<ContentInstallPlan, String> {
     let target = ContentTarget::for_server(&server_id)?;
-    plan_content_install_target(project_id, version_id, kind, source, target).await
-}
-
-pub async fn plan_content_install_inner(
-    project_id: String,
-    version_id: String,
-    kind: String,
-    source: String,
-    instance_id: String,
-) -> Result<ContentInstallPlan, String> {
-    let target = ContentTarget::for_instance(&instance_id)?;
-    plan_content_install_target(project_id, version_id, kind, source, target).await
+    plan_content_install_target(
+        project_id,
+        version_id,
+        kind,
+        source,
+        target,
+        &dep_override_map(dep_overrides.as_deref()),
+    )
+    .await
 }
 
 async fn plan_content_install_target(
@@ -2423,20 +2702,33 @@ async fn plan_content_install_target(
     kind: String,
     source: String,
     target: ContentTarget,
+    overrides: &HashMap<String, String>,
 ) -> Result<ContentInstallPlan, String> {
     let client = content_client()?;
-    let file = resolve_content_file(&client, &project_id, &version_id, &source).await?;
+    let run_dir = target.root.clone();
+    let mc_version = target.mc_version.clone();
+    let loader = target.loader.clone();
+    // 非模组不按加载器过滤版本。
+    let filter_loader = if kind == "mod" {
+        loader.as_str()
+    } else {
+        ""
+    };
+    let main_dep = resolve_dep_candidate(
+        &client,
+        &project_id,
+        &version_id,
+        &source,
+        &mc_version,
+        filter_loader,
+    )
+    .await?;
+    let file = main_dep.file.clone();
     validate_content_url(&file.url, &source)?;
     validate_server_content(&file, &kind, &target)?;
     if file.size > 512 * 1024 * 1024 {
         return Err("文件超过 512MB，已停止安装".into());
     }
-    let ContentTarget {
-        root: run_dir,
-        mc_version,
-        loader,
-        ..
-    } = target;
     let dir = content_dir(&kind, &run_dir)?;
     fs::create_dir_all(&dir).map_err(|e| format!("创建内容目录失败：{e}"))?;
     let file_name = safe_file_name(
@@ -2453,13 +2745,20 @@ async fn plan_content_install_target(
     let main = ContentPlanItem {
         project_id: project_id.clone(),
         version_id: version_id.clone(),
+        name: String::new(),
+        icon_url: String::new(),
+        version_name: main_dep.version_name.clone(),
         file_name: file_name.clone(),
         size: file.size,
         installed: main_installed,
+        installed_version_id: String::new(),
+        installed_file: String::new(),
+        pinned: true,
         role: "main".into(),
+        depth: 0,
     };
 
-    let mut dependencies = Vec::new();
+    let mut dependencies: Vec<ContentPlanItem> = Vec::new();
     let mut warnings = Vec::new();
     let mut conflicts = Vec::new();
     if dest.exists() && !main_installed {
@@ -2486,6 +2785,10 @@ async fn plan_content_install_target(
                 }
             };
             for dep in deps {
+                let dep_pid = dep.project_id.trim().to_string();
+                if dep_pid.is_empty() {
+                    continue;
+                }
                 if dep.kind == "incompatible" {
                     conflicts.push(format!(
                         "{} 声明与 {} 不兼容",
@@ -2495,76 +2798,152 @@ async fn plan_content_install_target(
                             pid.as_str()
                         },
                         if dep.name.is_empty() {
-                            dep.project_id.as_str()
+                            dep_pid.as_str()
                         } else {
                             dep.name.as_str()
                         }
                     ));
                     continue;
                 }
-                if dep.kind != "required" {
+                // 必需 + 可选都列出来，让用户自己决定（HMCL 的做法）。
+                if dep.kind != "required" && dep.kind != "optional" {
                     continue;
                 }
-                let dep_pid = dep.project_id.trim().to_string();
-                if dep_pid.is_empty() || !visited.insert(dep_pid.clone()) {
+                if !visited.insert(dep_pid.clone()) {
                     continue;
                 }
-                let dep_vid = if !dep.version_id.is_empty() {
-                    dep.version_id.clone()
-                } else {
-                    match resolve_dependency_version(
-                        &client,
-                        &dep_pid,
-                        &source,
-                        &mc_version,
-                        &loader,
-                    )
-                    .await
-                    {
-                        Ok(v) => v,
-                        Err(e) => {
-                            warnings.push(format!("{}: {e}", dep.name));
-                            continue;
+                let user_pick = overrides
+                    .get(&dep_pid)
+                    .cloned()
+                    .filter(|v| !v.is_empty());
+                let preferred = user_pick
+                    .clone()
+                    .or_else(|| {
+                        if dep.version_id.is_empty() {
+                            None
+                        } else {
+                            Some(dep.version_id.clone())
                         }
+                    })
+                    .unwrap_or_default();
+                let resolved = match resolve_dep_candidate(
+                    &client,
+                    &dep_pid,
+                    &preferred,
+                    &source,
+                    &mc_version,
+                    filter_loader,
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        warnings.push(format!(
+                            "{}: {e}",
+                            if dep.name.is_empty() {
+                                dep_pid.as_str()
+                            } else {
+                                dep.name.as_str()
+                            }
+                        ));
+                        continue;
                     }
                 };
-                let dep_file =
-                    match resolve_content_file(&client, &dep_pid, &dep_vid, &source).await {
-                        Ok(f) => f,
-                        Err(e) => {
-                            warnings.push(format!("{}: {e}", dep.name));
-                            continue;
-                        }
-                    };
-                if let Err(e) = validate_content_url(&dep_file.url, &source) {
+                if let Err(e) = validate_content_url(&resolved.file.url, &source) {
                     warnings.push(format!("{}: {e}", dep.name));
                     continue;
                 }
-                if dep_file.size > 256 * 1024 * 1024 {
+                if resolved.file.size > 256 * 1024 * 1024 {
                     warnings.push(format!("{}: 前置文件超过 256MB，已跳过", dep.name));
                     continue;
                 }
                 let dep_name = safe_file_name(
-                    &dep_file.file_name,
-                    &format!("{}-{}.jar", safe_file_name(&dep_pid, "dependency"), dep_vid),
+                    &resolved.file.file_name,
+                    &format!(
+                        "{}-{}.jar",
+                        safe_file_name(&dep_pid, "dependency"),
+                        resolved.version_id
+                    ),
                 );
                 let dep_dest = dir.join(&dep_name);
-                let installed = crate::download::file_ok(&dep_dest, &dep_file.sha1, dep_file.size);
+                let exact = crate::download::file_ok(&dep_dest, &resolved.file.sha1, resolved.file.size);
+                let installed_meta = installed_content_for_project(&run_dir, &dep_pid);
+                let installed_version_id = installed_meta
+                    .as_ref()
+                    .map(|m| m.version_id.clone())
+                    .unwrap_or_default();
+                let installed_file = installed_meta
+                    .as_ref()
+                    .map(|m| m.file_name.clone())
+                    .unwrap_or_default();
+                // 同项目的其他版本已装时不算“已存在”，因为文件名不同，
+                // 安装会替换掉旧文件，这里照常计入下载量。
+                let installed = exact
+                    && (installed_version_id.is_empty()
+                        || installed_version_id == resolved.version_id);
                 if !installed {
-                    total_size = total_size.saturating_add(dep_file.size);
+                    total_size = total_size.saturating_add(resolved.file.size);
                 }
                 dependencies.push(ContentPlanItem {
                     project_id: dep_pid.clone(),
-                    version_id: dep_vid.clone(),
+                    version_id: resolved.version_id.clone(),
+                    name: if dep.name.is_empty() {
+                        dep_pid.clone()
+                    } else {
+                        dep.name.clone()
+                    },
+                    icon_url: dep.icon_url.clone(),
+                    version_name: resolved.version_name.clone(),
                     file_name: dep_name,
-                    size: dep_file.size,
+                    size: resolved.file.size,
                     installed,
-                    role: "required".into(),
+                    installed_version_id,
+                    installed_file,
+                    pinned: !preferred.is_empty(),
+                    role: if dep.kind == "required" {
+                        "required".into()
+                    } else {
+                        "optional".into()
+                    },
+                    depth: (depth + 1) as u32,
                 });
-                queue.push_back((dep_pid, dep_vid, depth + 1));
+                if dep.kind == "required" {
+                    queue.push_back((dep_pid, resolved.version_id, depth + 1));
+                }
             }
         }
     }
+
+    // 批量补全项目标题与图标，失败不影响计划本身。
+    let mut ids: Vec<String> = dependencies.iter().map(|d| d.project_id.clone()).collect();
+    ids.push(project_id.clone());
+    let info = project_info_map(&client, &ids, &source).await;
+    let mut main = main;
+    if let Some((name, icon)) = info.get(&project_id) {
+        main.name = name.clone();
+        main.icon_url = icon.clone();
+    }
+    if main.name.is_empty() {
+        main.name = project_id.clone();
+    }
+    if let Some(meta) = installed_content_for_project(&run_dir, &project_id) {
+        main.installed_version_id = meta.version_id;
+        main.installed_file = meta.file_name;
+    }
+    for dep in &mut dependencies {
+        if let Some((name, icon)) = info.get(&dep.project_id) {
+            dep.name = name.clone();
+            if dep.icon_url.is_empty() {
+                dep.icon_url = icon.clone();
+            }
+        }
+    }
+    dependencies.sort_by(|a, b| {
+        a.depth
+            .cmp(&b.depth)
+            .then_with(|| (a.role == "optional").cmp(&(b.role == "optional")))
+            .then_with(|| a.name.cmp(&b.name))
+    });
 
     Ok(ContentInstallPlan {
         main,
@@ -2574,6 +2953,9 @@ async fn plan_content_install_target(
         conflicts,
         total_size,
         target_dir: dir.display().to_string(),
+        mc_version,
+        loader,
+        kind,
     })
 }
 
@@ -2635,6 +3017,157 @@ pub async fn download_content_server(
         ),
     )
     .await
+}
+
+/// 按用户手动勾选的前置安装内容（HMCL 式：只装选中的前置，可逐个指定版本）。
+///
+/// `dependencies` 为空表示只装主文件；安装前前端已经用 `plan_content_install`
+/// 把前置列给用户确认过，这里不再自动补全。
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn download_content_selected(
+    project_id: String,
+    version_id: String,
+    kind: String,
+    source: String,
+    instance_id: Option<String>,
+    server_id: Option<String>,
+    dependencies: Vec<DepSelection>,
+    task_id: Option<String>,
+    app: tauri::AppHandle,
+) -> Result<String, String> {
+    let target = match (server_id.as_deref(), instance_id.as_deref()) {
+        (Some(sid), _) if !sid.is_empty() => ContentTarget::for_server(sid)?,
+        (_, Some(iid)) if !iid.is_empty() => ContentTarget::for_instance(iid)?,
+        _ => return Err("请先选择要安装到的实例或服务器".into()),
+    };
+    crate::cancel::with_task(
+        task_id,
+        install_content_with_selected_deps(
+            project_id,
+            version_id,
+            kind,
+            source,
+            target,
+            dependencies,
+            Some(&app),
+        ),
+    )
+    .await
+}
+
+/// 安装主文件 + 用户勾选的前置。
+async fn install_content_with_selected_deps(
+    project_id: String,
+    version_id: String,
+    kind: String,
+    source: String,
+    target: ContentTarget,
+    dependencies: Vec<DepSelection>,
+    app: Option<&tauri::AppHandle>,
+) -> Result<String, String> {
+    // 主文件先装：这样前置缺失时也能看到主文件已就位，和 HMCL 的提示逻辑一致。
+    let main_path = download_content_target(
+        project_id.clone(),
+        version_id.clone(),
+        kind.clone(),
+        source.clone(),
+        target.clone(),
+        app,
+        false,
+    )
+    .await?;
+    if kind != "mod" || dependencies.is_empty() {
+        return Ok(main_path);
+    }
+    let client = content_client()?;
+    let run_dir = target.root.clone();
+    let dir = content_dir("mod", &run_dir)?;
+    fs::create_dir_all(&dir).map_err(|e| format!("创建 mods 目录失败：{e}"))?;
+    let mut installed: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let total = dependencies.len();
+    for (index, dep) in dependencies.iter().enumerate() {
+        if crate::cancel::check().is_err() {
+            warnings.push(crate::cancel::CANCELED.to_string());
+            break;
+        }
+        let pid = dep.project_id.trim();
+        if pid.is_empty() || pid == project_id {
+            continue;
+        }
+        let progress = 30 + ((index as u64 * 60) / total.max(1) as u64) as u8;
+        let resolved = match resolve_dep_candidate(
+            &client,
+            pid,
+            dep.version_id.trim(),
+            &source,
+            &target.mc_version,
+            &target.loader,
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                warnings.push(format!("{pid}: {e}"));
+                continue;
+            }
+        };
+        if let Err(e) = validate_content_url(&resolved.file.url, &source) {
+            warnings.push(format!("{pid}: {e}"));
+            continue;
+        }
+        let file_name = safe_file_name(
+            &resolved.file.file_name,
+            &format!("{}-{}.jar", safe_file_name(pid, "dependency"), resolved.version_id),
+        );
+        emit_content_progress(
+            app,
+            "正在安装前置模组",
+            &file_name,
+            progress,
+            0,
+            resolved.file.size,
+        );
+        let dest = dir.join(&file_name);
+        let threads = crate::config::load().file_threads();
+        if let Err(e) = fetch_content_with_progress(
+            &client,
+            &resolved.file.url,
+            &dest,
+            &resolved.file.sha1,
+            resolved.file.size,
+            threads,
+            app,
+            "正在安装前置模组",
+            &file_name,
+        )
+        .await
+        {
+            warnings.push(format!("{pid}: {e}"));
+            continue;
+        }
+        // 同项目的旧版本文件删掉，避免 mods 里出现两个版本导致启动崩溃。
+        if let Some(old) = installed_content_for_project(&run_dir, pid)
+            && old.file_name != file_name
+        {
+            let old_path = dir.join(&old.file_name);
+            let _ = fs::remove_file(&old_path);
+            remove_content_meta_from_dir(&run_dir, "mod", &old.file_name);
+        }
+        record_content_meta(
+            &run_dir,
+            "mod",
+            &file_name,
+            pid,
+            &resolved.version_id,
+            &source,
+            &resolved.file.sha1,
+        );
+        installed.push(resolved.version_name.clone());
+    }
+    emit_dependency_result(app, &installed, &warnings);
+    Ok(main_path)
 }
 
 /// 下载实现本体（可脱离 AppHandle 测试）。

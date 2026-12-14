@@ -128,6 +128,7 @@ pub fn run() {
             content::update_instance_content,
             content::download_content,
             content::download_content_server,
+            content::download_content_selected,
             content::download_content_export,
             cancel::cancel_task,
             content::content_download_dir,

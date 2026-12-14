@@ -628,30 +628,51 @@ async function runTaskJob(job, taskId) {
       break;
     }
     case 'content_install': {
-      const path = await call('download_content', {
-        projectId: job.projectId,
-        versionId: job.versionId,
-        kind: job.kind,
-        source: job.source,
-        instanceId: job.instanceId,
-        taskId,
-        withDependencies: job.withDependencies !== false,
-      });
+      // 新版计划弹窗会带上用户勾选的前置；AI / 旧任务没有这个字段时走原来的自动补全。
+      const path = Array.isArray(job.dependencies)
+        ? await call('download_content_selected', {
+          projectId: job.projectId,
+          versionId: job.versionId,
+          kind: job.kind,
+          source: job.source,
+          instanceId: job.instanceId,
+          dependencies: job.dependencies,
+          taskId,
+        })
+        : await call('download_content', {
+          projectId: job.projectId,
+          versionId: job.versionId,
+          kind: job.kind,
+          source: job.source,
+          instanceId: job.instanceId,
+          taskId,
+          withDependencies: job.withDependencies !== false,
+        });
       const name = String(path).split(/[\\/]/).pop();
       updateTask(taskId, 100, `已安装到实例：${name}`, 'done');
       toast(`${contentKindLabel(job.kind)}下载完成：${name}`, 5000);
       break;
     }
     case 'content_install_server': {
-      const path = await call('download_content_server', {
-        projectId: job.projectId,
-        versionId: job.versionId,
-        kind: job.kind,
-        source: job.source,
-        serverId: job.serverId,
-        taskId,
-        withDependencies: job.withDependencies !== false,
-      });
+      const path = Array.isArray(job.dependencies)
+        ? await call('download_content_selected', {
+          projectId: job.projectId,
+          versionId: job.versionId,
+          kind: job.kind,
+          source: job.source,
+          serverId: job.serverId,
+          dependencies: job.dependencies,
+          taskId,
+        })
+        : await call('download_content_server', {
+          projectId: job.projectId,
+          versionId: job.versionId,
+          kind: job.kind,
+          source: job.source,
+          serverId: job.serverId,
+          taskId,
+          withDependencies: job.withDependencies !== false,
+        });
       const name = String(path).split(/[\\/]/).pop();
       updateTask(taskId, 100, `已安装到服务器 mods：${name}`, 'done');
       toast(`${contentKindLabel(job.kind)}已安装到服务器：${name}`, 6000);
@@ -4467,7 +4488,7 @@ async function openContentVersions(entry, trigger) {
       const kindText = contentKindLabel(kind);
       close();
       try {
-        await openContentInstallPlan(entry, version, kind, source, server ? null : inst, (withDependencies) => {
+        await openContentInstallPlan(entry, version, kind, source, server ? null : inst, ({ dependencies }) => {
           if (server) {
             enqueueTask(
               `安装${kindText}到服务器 ${entry.title || entry.project_id}`,
@@ -4480,7 +4501,7 @@ async function openContentVersions(entry, trigger) {
                 kind,
                 source,
                 serverId: server.id,
-                withDependencies,
+                dependencies,
               },
             );
           } else {
@@ -4495,7 +4516,7 @@ async function openContentVersions(entry, trigger) {
                 kind,
                 source,
                 instanceId: inst.id,
-                withDependencies,
+                dependencies,
               },
             );
           }
@@ -4510,79 +4531,288 @@ async function openContentVersions(entry, trigger) {
 }
 
 async function openContentInstallPlan(entry, version, kind, source, inst, onConfirm, server = null) {
-  const plan = server
-    ? await call('plan_content_install_server', {
+  const sourceLabel = source === 'curseforge' ? 'CurseForge' : 'Modrinth';
+  // 勾选状态按 projectId 保存，重新计算计划后仍然保留。
+  const selected = new Set();
+  const picked = new Map();
+  const known = new Set();
+  const expanded = new Set();
+  const versionCache = new Map();
+  const loadingVersion = new Set();
+  let plan = null;
+  let busy = false;
+
+  const requestPlan = () => {
+    const depOverrides = [...picked.entries()].map(([projectId, versionId]) => ({ projectId, versionId }));
+    const base = {
       projectId: entry.project_id,
       versionId: version.version_id,
       kind,
       source,
-      serverId: server.id,
-    })
-    : await call('plan_content_install', {
-      projectId: entry.project_id,
-      versionId: version.version_id,
-      kind,
-      source,
-      instanceId: inst.id,
-    });
+      depOverrides,
+    };
+    return server
+      ? call('plan_content_install_server', { ...base, serverId: server.id })
+      : call('plan_content_install', { ...base, instanceId: inst.id });
+  };
+
   const targetHtml = server
     ? `目标服务器：<b>${esc(server.name)}</b>（MC ${esc(server.mc_version)} · ${esc(server.loader)}${server.loader_version ? ' ' + esc(server.loader_version) : ''}）`
     : `目标实例：<b>${esc(inst.name)}</b>`;
-  const items = [plan.main, ...(plan.dependencies || [])].filter(Boolean);
-  const rows = items.map((it) => {
-    const role = it.role === 'main' ? '主文件' : '前置';
-    const stateText = it.installed ? '<span class="badge-ext">已存在，跳过</span>' : '';
-    return `
-      <div class="mgr-row" style="align-items:flex-start;">
-        <div class="mgr-info" style="min-width:0;">
-          <div class="instance-name" style="font-size:13px;">${role} · ${esc(it.fileName)}</div>
-          <div class="muted">${it.size ? formatBytes(it.size) : '大小未知'} · ${esc(it.projectId)}</div>
-        </div>
-        <div class="mgr-actions">${stateText}</div>
-      </div>`;
-  }).join('');
-  const warningHtml = (plan.warnings || []).map((w) => `<div class="dim" style="color:#f0a35e;">前置提示：${esc(w)}</div>`).join('');
-  const conflictHtml = (plan.conflicts || []).map((c) => `<div class="dim" style="color:#ff8d8d;">冲突：${esc(c)}</div>`).join('');
-  const missingDeps = items.filter((it) => it.role !== 'main' && !it.installed);
-  // 装服务器时把“是否一起装前置”交给用户决定；默认勾选，避免漏装导致服务端报错。
-  const depChoiceHtml = server && missingDeps.length
-    ? `<label class="plan-dep-choice"><input type="checkbox" id="plan-with-deps" checked />
-        一并安装 ${missingDeps.length} 个必需前置模组（推荐）</label>
-       <div class="dim" style="margin:-2px 0 8px 24px;">取消勾选则只安装主文件；缺少前置时服务端可能无法加载这个模组。</div>`
-    : '';
   const mask = document.createElement('div');
   mask.id = 'modal-mask';
   mask.className = 'modal-mask';
   mask.innerHTML = `
-    <div class="modal-card" style="width:min(720px,94vw);max-height:86vh;overflow:auto;">
+    <div class="modal-card" style="width:min(760px,95vw);max-height:88vh;overflow:auto;">
       <div class="modal-title">确认安装 · ${esc(entry.title || entry.project_id)}</div>
       <div class="modal-body">
-        <div class="dim" style="margin-bottom:8px;">${targetHtml} · 来源：${source === 'curseforge' ? 'CurseForge' : 'Modrinth'}</div>
-        <div class="dim" style="margin-bottom:8px;">安装目录：<span class="path-line">${esc(plan.targetDir || '')}</span></div>
-        <div class="dim" style="margin-bottom:8px;">将下载 ${items.filter((it) => !it.installed).length} 个文件，合计约 ${formatBytes(plan.totalSize || 0)}；已存在的文件会跳过。</div>
-        ${conflictHtml}
-        ${warningHtml}
-        ${depChoiceHtml}
-        <div class="mgr-list" style="margin-top:10px;">${rows}</div>
+        <div class="dim" style="margin-bottom:6px;">${targetHtml} · 来源：${sourceLabel}</div>
+        <div class="dim" style="margin-bottom:8px;">安装目录：<span class="path-line" id="plan-dir">—</span></div>
+        <div id="plan-alerts"></div>
+        <div id="plan-main-slot"></div>
+        <div id="plan-deps-slot"></div>
+        <div class="dim" id="plan-summary" style="margin-top:10px;"></div>
       </div>
       <div class="modal-actions">
         <button class="btn secondary" id="plan-cancel">取消</button>
-        <button class="btn" id="plan-confirm" ${plan.blocked ? 'disabled' : ''}>${plan.blocked ? '存在冲突，无法安装' : '确认安装'}</button>
+        <button class="btn" id="plan-confirm" disabled>确认安装</button>
       </div>
     </div>`;
   document.body.appendChild(mask);
-  mask.querySelector('#plan-cancel').onclick = closeModal;
-  mask.addEventListener('click', (e) => { if (e.target === mask) closeModal(); });
-  mask.querySelector('#plan-confirm').onclick = () => {
-    if (plan.blocked) return;
-    const depChoice = mask.querySelector('#plan-with-deps');
-    const withDependencies = depChoice ? depChoice.checked : true;
-    closeModal();
-    onConfirm(withDependencies);
+
+  // 先给出可见反馈：解析前置在依赖多时要跑很多次平台请求。
+  const showLoading = () => {
+    mask.querySelector('#plan-alerts').innerHTML = '';
+    mask.querySelector('#plan-main-slot').innerHTML = '';
+    mask.querySelector('#plan-deps-slot').innerHTML = '<div class="dim" style="margin-top:10px;">正在解析前置模组，请稍候…</div>';
+    mask.querySelector('#plan-summary').textContent = '';
+    const btn = mask.querySelector('#plan-confirm');
+    btn.disabled = true;
+    btn.textContent = '解析中…';
   };
+
+  const loadVersions = async (pid) => {
+    if (versionCache.has(pid) || loadingVersion.has(pid)) return;
+    loadingVersion.add(pid);
+    try {
+      const list = await call('content_versions', {
+        projectId: pid,
+        source,
+        kind,
+        mcVersion: plan.mcVersion || '',
+        loader: plan.loader || 'vanilla',
+      });
+      versionCache.set(pid, Array.isArray(list) ? list : []);
+    } catch (err) {
+      versionCache.set(pid, []);
+      toast(typeof err === 'string' ? err : (err && err.message) || '读取前置版本失败', 7000);
+    } finally {
+      loadingVersion.delete(pid);
+      if (expanded.has(pid)) render();
+    }
+  };
+
+  const render = () => {
+    mask.querySelector('#plan-dir').textContent = plan.targetDir || '—';
+    const conflictHtml = (plan.conflicts || []).map((c) => `<div class="dim" style="color:#ff8d8d;">冲突：${esc(c)}</div>`).join('');
+    const warningHtml = (plan.warnings || []).map((w) => `<div class="dim" style="color:#f0a35e;">前置提示：${esc(w)}</div>`).join('');
+    mask.querySelector('#plan-alerts').innerHTML = conflictHtml + warningHtml;
+
+    const main = plan.main || {};
+    mask.querySelector('#plan-main-slot').innerHTML = `
+      <div class="plan-main">
+        <div class="plan-main-name">${esc(main.name || entry.title || entry.project_id)}<span class="plan-tag req">主文件</span></div>
+        <div class="plan-dep-sub">${esc(main.versionName || main.fileName || '')} · ${main.size ? formatBytes(main.size) : '大小未知'}${main.installed ? ' · <span class="plan-ok">已安装，无需下载</span>' : ''}</div>
+      </div>`;
+
+    const deps = plan.dependencies || [];
+    deps.forEach((d) => {
+      if (!known.has(d.projectId)) {
+        known.add(d.projectId);
+        // 必需前置默认勾选；可选前置交给用户自己决定；已装的默认跳过。
+        if (d.role === 'required' && !d.installed) selected.add(d.projectId);
+      }
+    });
+    const chosenCount = deps.filter((d) => selected.has(d.projectId)).length;
+    const headHtml = deps.length
+      ? `<div class="plan-deps-head">
+          <b>前置模组</b>
+          <span class="dim">共 ${deps.length} 个 · 已选 ${chosenCount} 个</span>
+          <span style="flex:1;"></span>
+          <button class="btn secondary btn-sm" data-plan-all="1">全选</button>
+          <button class="btn secondary btn-sm" data-plan-none="1">全不选</button>
+        </div>`
+      : `<div class="dim" style="margin-top:10px;">这个版本没有声明前置模组。</div>`;
+
+    const rows = deps.map((d) => {
+      const pid = d.projectId;
+      const checked = selected.has(pid);
+      const tags = [];
+      if (d.role === 'optional') tags.push('<span class="plan-tag">可选</span>');
+      else tags.push('<span class="plan-tag req">必需</span>');
+      if (d.depth > 1) tags.push(`<span class="plan-tag dim">${d.depth} 层</span>`);
+      if (d.installed) tags.push('<span class="plan-tag ok">已安装</span>');
+      const replaceHint = d.installedVersionId && d.installedVersionId !== d.version_id
+        ? `<div class="plan-dep-warn">已装 ${esc(d.installedVersionId)}，这里选的是 ${esc(d.version_id)}，勾选后会替换旧文件</div>`
+        : '';
+      let pickHtml = '';
+      if (expanded.has(pid)) {
+        const list = versionCache.get(pid);
+        let options;
+        if (!list) {
+          options = '<option value="">正在读取版本…</option>';
+          loadVersions(pid);
+        } else if (!list.length) {
+          options = '<option value="">没有可用版本</option>';
+        } else {
+          const current = picked.get(pid) || d.version_id;
+          options = list.map((v) => {
+            const label = `${v.name || v.file_name || v.version_id}${v.release_type && v.release_type !== 'release' ? ` · ${v.release_type}` : ''}${v.date ? ` · ${String(v.date).slice(0, 10)}` : ''}`;
+            return `<option value="${esc(v.version_id)}" ${v.version_id === current ? 'selected' : ''}>${esc(label)}</option>`;
+          }).join('');
+        }
+        pickHtml = `<div class="plan-dep-vers">
+            <select data-dep-select="${esc(pid)}">${options}</select>
+            <button class="btn secondary btn-sm" data-dep-reset="${esc(pid)}" title="按平台推荐版本重新解析">恢复推荐</button>
+          </div>`;
+      }
+      return `
+        <div class="plan-dep">
+          <label class="plan-dep-check">
+            <input type="checkbox" data-dep-check="${esc(pid)}" ${checked ? 'checked' : ''} />
+          </label>
+          <div class="plan-dep-main">
+            <div class="plan-dep-title">${esc(d.name || pid)} ${tags.join('')}</div>
+            <div class="plan-dep-sub">${esc(d.versionName || d.fileName || '')}${d.installedVersionId ? ` · 已装 ${esc(d.installedVersionId)}` : ''} · ${d.size ? formatBytes(d.size) : '大小未知'}</div>
+            ${replaceHint}
+          </div>
+          <div class="plan-dep-actions">
+            <button class="btn secondary btn-sm" data-dep-ver="${esc(pid)}">${expanded.has(pid) ? '收起' : '换版本'}</button>
+          </div>
+        </div>
+        ${pickHtml}`;
+    }).join('');
+
+    mask.querySelector('#plan-deps-slot').innerHTML = headHtml + `<div class="plan-dep-list">${rows}</div>`;
+
+    const chosen = deps.filter((d) => selected.has(d.projectId));
+    const mainFiles = main.installed ? 0 : 1;
+    const depFiles = chosen.filter((d) => !d.installed).length;
+    const files = mainFiles + depFiles;
+    const size = (main.installed ? 0 : (main.size || 0))
+      + chosen.reduce((n, d) => n + (d.installed ? 0 : (d.size || 0)), 0);
+    mask.querySelector('#plan-summary').innerHTML = `将下载 <b>${files}</b> 个文件，合计约 <b>${formatBytes(size)}</b>；已安装的文件会跳过。`;
+
+    const btn = mask.querySelector('#plan-confirm');
+    btn.disabled = !!plan.blocked || busy || files === 0;
+    btn.textContent = plan.blocked
+      ? '存在冲突，无法安装'
+      : (files === 0 ? '已全部安装' : `确认安装（${files} 个文件）`);
+  };
+
+  const refreshPlan = async () => {
+    busy = true;
+    const btn = mask.querySelector('#plan-confirm');
+    btn.disabled = true;
+    btn.textContent = '重新计算…';
+    try {
+      plan = await fetchPlan();
+    } catch (err) {
+      toast(typeof err === 'string' ? err : (err && err.message) || '重新计算安装计划失败', 8000);
+    }
+    busy = false;
+    render();
+  };
+
+  mask.addEventListener('click', (e) => {
+    if (e.target === mask) { closeModal(); return; }
+    if (e.target.closest('[data-plan-all]')) {
+      (plan.dependencies || []).forEach((d) => selected.add(d.projectId));
+      render();
+      return;
+    }
+    if (e.target.closest('[data-plan-none]')) {
+      selected.clear();
+      render();
+      return;
+    }
+    const verBtn = e.target.closest('[data-dep-ver]');
+    if (verBtn) {
+      const pid = verBtn.dataset.depVer;
+      if (expanded.has(pid)) expanded.delete(pid); else expanded.add(pid);
+      render();
+      return;
+    }
+    const resetBtn = e.target.closest('[data-dep-reset]');
+    if (resetBtn) {
+      picked.delete(resetBtn.dataset.depReset);
+      expanded.delete(resetBtn.dataset.depReset);
+      refreshPlan();
+    }
+  });
+
+  mask.addEventListener('change', (e) => {
+    const box = e.target.closest('[data-dep-check]');
+    if (box) {
+      const pid = box.dataset.depCheck;
+      if (box.checked) selected.add(pid); else selected.delete(pid);
+      render();
+      return;
+    }
+    const sel = e.target.closest('[data-dep-select]');
+    if (sel && sel.value) {
+      picked.set(sel.dataset.depSelect, sel.value);
+      refreshPlan();
+    }
+  });
+
+  mask.querySelector('#plan-cancel').onclick = closeModal;
+  mask.querySelector('#plan-confirm').onclick = () => {
+    if (!plan || plan.blocked || busy) return;
+    const dependencies = (plan.dependencies || [])
+      .filter((d) => selected.has(d.projectId))
+      .map((d) => ({ projectId: d.projectId, versionId: d.version_id }));
+    closeModal();
+    onConfirm({ dependencies });
+  };
+
+  // 平台接口偶尔瞬断（connection reset 之类），自动再试一次，仍失败才显示错误界面。
+  const fetchPlan = async () => {
+    try {
+      return await requestPlan();
+    } catch (first) {
+      await new Promise((r) => setTimeout(r, 700));
+      return requestPlan();
+    }
+  };
+
+  showLoading();
+  try {
+    plan = await fetchPlan();
+    render();
+  } catch (err) {
+    const msg = typeof err === 'string' ? err : (err && err.message) || '解析安装计划失败';
+    mask.querySelector('#plan-deps-slot').innerHTML = `<div class="dim" style="color:#ff8d8d;margin:10px 0;">${esc(msg)}</div>
+      <div class="dim">可以点下面的“重试”再解析一次，或关掉弹窗只下载主文件（到下载页的“下载到本地”）。</div>`;
+    const btn = mask.querySelector('#plan-confirm');
+    btn.disabled = false;
+    btn.textContent = '重试';
+    btn.onclick = async () => {
+      showLoading();
+      try {
+        plan = await fetchPlan();
+        render();
+      } catch (e2) {
+        const m2 = typeof e2 === 'string' ? e2 : (e2 && e2.message) || '解析安装计划失败';
+        toast(m2, 8000);
+        btn.disabled = false;
+        btn.textContent = '重试';
+      }
+    };
+  }
 }
 
-async function downloadVersion(versionId, trigger = null) {
+async function downloadVersion(versionId, trigger = null, instanceName = null) {
   if (state.taskChannels.game) {
     toast('已有游戏版本正在下载，请等它完成');
     return;
@@ -4591,7 +4821,7 @@ async function downloadVersion(versionId, trigger = null) {
   const taskId = startTask(`下载游戏 ${versionId}`, 'game', '正在拉取版本清单…');
   state.provisionChannel = 'game';
   try {
-    const local = await call('download_version', { versionId });
+    const local = await call('download_version', { versionId, instanceName });
     state.localVersions = await call('list_local_versions');
     state.selectedInstance = local.id;
     updateTask(taskId, 100, '游戏及依赖下载完成，可直接启动', 'done');
@@ -4831,6 +5061,18 @@ const GAME_LOADER_OPTIONS = [
   { value: 'optifine', label: 'OptiFine' },
 ];
 
+/** 实例名规则，与后端 validate_instance_name 保持一致。 */
+function instanceNameError(raw) {
+  const v = String(raw || '').trim();
+  if (!v) return '实例名不能为空';
+  if (v.length > 64) return '实例名最多 64 个字符';
+  if (/[^\x20-\x7e]/.test(v)) return '实例名必须是英文，不能用中文或其他语言';
+  if (/[^A-Za-z0-9 _-]/.test(v)) return '只能用英文字母、数字、空格、- 和 _';
+  if (!/^[A-Za-z0-9]/.test(v)) return '开头必须是英文字母或数字，不能是空格或符号';
+  if (!/[A-Za-z0-9]$/.test(v)) return '结尾必须是英文字母或数字，不能是空格或符号';
+  return '';
+}
+
 async function openGameInstallDialog(versionId, trigger) {
   const loaderOptions = GAME_LOADER_OPTIONS.map((o) =>
     `<option value="${esc(o.value)}">${esc(o.label)}</option>`
@@ -4851,6 +5093,14 @@ async function openGameInstallDialog(versionId, trigger) {
             <label>加载器版本</label>
             <select id="game-install-version"></select>
           </div>
+          <div class="field">
+            <label>实例名称</label>
+            <div class="row" style="align-items:center;width:100%;">
+              <input type="text" id="game-install-name" maxlength="64" autocomplete="off" spellcheck="false" style="flex:1;min-width:0;" />
+              <button class="btn secondary" id="game-install-name-reset" style="width:auto;flex-shrink:0;" title="恢复默认名称">默认</button>
+            </div>
+            <div class="dim" id="game-install-name-hint">只能英文、数字、空格、- 和 _，首尾必须是字母或数字。</div>
+          </div>
         </div>
         <div class="dim" id="game-install-status" style="min-height:20px;"></div>
         <div class="dim" style="margin-top:6px;">会一次性下载原版客户端、加载器和全部依赖库/资源，完成后可直接启动；这也是 HMCL 安装向导的做法。</div>
@@ -4867,16 +5117,51 @@ async function openGameInstallDialog(versionId, trigger) {
   const versionSel = mask.querySelector('#game-install-version');
   const status = mask.querySelector('#game-install-status');
   const startBtn = mask.querySelector('#game-install-start');
+  const nameInput = mask.querySelector('#game-install-name');
+  const nameHint = mask.querySelector('#game-install-name-hint');
+  const nameReset = mask.querySelector('#game-install-name-reset');
   const cache = {};
   let installing = false;
+  let nameTouched = false;
+
+  const defaultName = () => {
+    const loader = loaderSel.value;
+    if (loader === 'vanilla') return versionId;
+    const ver = versionSel.value || '';
+    return ver ? `${versionId}-${loader}-${ver}` : `${versionId}-${loader}`;
+  };
+
+  // 校验名称并同步按钮 / 提示；返回错误文案（空串表示通过）。
+  const refreshName = () => {
+    const err = instanceNameError(nameInput.value);
+    nameHint.textContent = err || '只能英文、数字、空格、- 和 _，首尾必须是字母或数字。';
+    nameHint.style.color = err ? '#ff8d8d' : '';
+    const noLoaderVer = loaderSel.value !== 'vanilla' && !versionSel.value;
+    startBtn.disabled = !!err || noLoaderVer || !!status.dataset.blocked;
+    return err;
+  };
+
+  const fillDefaultName = () => {
+    nameInput.value = defaultName();
+    nameTouched = false;
+    refreshName();
+  };
+
+  nameInput.oninput = () => {
+    nameTouched = true;
+    refreshName();
+  };
+  nameReset.onclick = () => fillDefaultName();
 
   const refresh = async () => {
     const loader = loaderSel.value;
     versionField.style.display = loader === 'vanilla' ? 'none' : '';
     versionSel.innerHTML = '';
+    delete status.dataset.blocked;
     startBtn.disabled = false;
     if (loader === 'vanilla') {
       status.textContent = '将安装 Mojang 原版，并补齐依赖库与资源文件。';
+      if (!nameTouched) fillDefaultName(); else refreshName();
       return;
     }
     startBtn.disabled = true;
@@ -4897,13 +5182,18 @@ async function openGameInstallDialog(versionId, trigger) {
         `<option value="${esc(v.version)}" ${v.version === preferred.version ? 'selected' : ''}>${esc(loaderVersionText(loader, v.version))}${v.stable ? '（稳定）' : '（测试）'}</option>`
       ).join('');
       status.textContent = `共 ${versions.length} 个版本；默认选最新稳定版，安装时会一并补齐依赖库与资源。`;
-      startBtn.disabled = false;
+      if (!nameTouched) fillDefaultName(); else refreshName();
     } catch (err) {
       const msg = typeof err === 'string' ? err : (err && err.message) || '加载器版本读取失败';
       status.textContent = msg;
+      status.dataset.blocked = '1';
+      startBtn.disabled = true;
     }
   };
   loaderSel.onchange = refresh;
+  versionSel.onchange = () => {
+    if (!nameTouched) fillDefaultName(); else refreshName();
+  };
   mask.querySelector('#game-install-cancel').onclick = close;
   mask.addEventListener('click', (e) => { if (e.target === mask) close(); });
   startBtn.onclick = async () => {
@@ -4914,6 +5204,13 @@ async function openGameInstallDialog(versionId, trigger) {
       toast('请选择加载器版本');
       return;
     }
+    const nameErr = instanceNameError(nameInput.value);
+    if (nameErr) {
+      toast(nameErr, 6000);
+      refreshName();
+      return;
+    }
+    const customName = nameInput.value.trim() === defaultName() ? null : nameInput.value.trim();
     if (loader === 'vanilla' && state.taskChannels.game) {
       toast('已有游戏版本正在下载，请等它完成');
       return;
@@ -4926,9 +5223,9 @@ async function openGameInstallDialog(versionId, trigger) {
     startBtn.disabled = true;
     close();
     if (loader === 'vanilla') {
-      await downloadVersion(versionId, trigger);
+      await downloadVersion(versionId, trigger, customName);
     } else {
-      await installLoader(loader, versionId, loaderVersion, trigger);
+      await installLoader(loader, versionId, loaderVersion, trigger, customName);
     }
   };
   refresh();
@@ -5020,7 +5317,7 @@ async function renderLoaderPanel(list) {
   refreshVersions();
 }
 
-async function installLoader(type, mc, loaderVersion, trigger) {
+async function installLoader(type, mc, loaderVersion, trigger, instanceName = null) {
   if (state.taskChannels.loader) {
     toast('已有加载器正在安装，请等它完成');
     return;
@@ -5032,7 +5329,7 @@ async function installLoader(type, mc, loaderVersion, trigger) {
   const taskId = startTask(`安装 ${loaderLabel(type)} ${loaderVersionText(type, loaderVersion)}`, 'loader', '正在准备加载器安装…');
   state.provisionChannel = 'loader';
   try {
-    const local = await call('install_loader', { loader: type, mcVersion: mc, loaderVersion });
+    const local = await call('install_loader', { loader: type, mcVersion: mc, loaderVersion, instanceName });
     state.localVersions = await call('list_local_versions');
     state.selectedInstance = local.id;
     updateTask(taskId, 100, '加载器安装完成，已加入启动页实例列表', 'done');
@@ -7851,7 +8148,7 @@ function setAppMode(mode) {
 }
 
 function updateModeVersion() {
-  const v = String(state.launcherVersion || '0.10.5').replace(/^v/i, '');
+  const v = String(state.launcherVersion || '0.10.6').replace(/^v/i, '');
   const title = document.querySelector('.status-bar .app-title');
   if (title) title.textContent = `MC Weather Launcher v${v}`;
   const el = document.getElementById('mode-version');

@@ -1336,6 +1336,65 @@ body::before {
   cursor: pointer;
 }
 
+.plan-main {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.03);
+  margin: 6px 0 10px;
+}
+.plan-main-name { font-size: 14px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+.plan-ok { color: #7bd88f; }
+.plan-tag {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+  color: #9fb4c7;
+  background: rgba(140, 170, 200, 0.16);
+  border: 1px solid rgba(140, 170, 200, 0.25);
+}
+.plan-tag.req { color: #f0c46a; background: rgba(240, 190, 90, 0.12); border-color: rgba(240, 190, 90, 0.32); }
+.plan-tag.ok { color: #7bd88f; background: rgba(90, 200, 120, 0.12); border-color: rgba(90, 200, 120, 0.3); }
+.plan-tag.dim { color: #8fa0b0; background: transparent; }
+
+.plan-deps-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 4px 0 8px;
+  font-size: 13px;
+}
+.plan-deps-head .btn-sm { min-width: 0; }
+.plan-dep-list { display: flex; flex-direction: column; gap: 6px; }
+.plan-dep {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.02);
+}
+.plan-dep:hover { border-color: rgba(120, 200, 255, 0.35); }
+.plan-dep-check { display: flex; align-items: center; padding-top: 2px; }
+.plan-dep-check input { width: 15px; height: 15px; cursor: pointer; }
+.plan-dep-main { min-width: 0; flex: 1; }
+.plan-dep-title { font-size: 13px; font-weight: 500; display: flex; align-items: center; flex-wrap: wrap; gap: 2px; }
+.plan-dep-sub { font-size: 12px; color: var(--muted); margin-top: 2px; word-break: break-all; }
+.plan-dep-warn { font-size: 12px; color: #f0a35e; margin-top: 3px; }
+.plan-dep-actions { flex-shrink: 0; }
+.plan-dep-vers {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: -2px 0 2px 34px;
+}
+.plan-dep-vers select { flex: 1; min-width: 0; }
+
 .server-lan-panel { padding: 4px 2px; }
 .server-lan-grid {
   display: grid;

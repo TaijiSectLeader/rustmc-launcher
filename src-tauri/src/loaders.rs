@@ -291,11 +291,25 @@ pub async fn install_loader(
     loader: String,
     mc_version: String,
     loader_version: String,
+    instance_name: Option<String>,
 ) -> Result<LocalVersion, String> {
-    install_loader_inner(&loader, &mc_version, &loader_version, Some(&app)).await
+    let name = match instance_name {
+        Some(raw) => Some(crate::versions::claim_instance_name(&raw)?),
+        None => None,
+    };
+    install_loader_named(
+        &loader,
+        &mc_version,
+        &loader_version,
+        name.as_deref(),
+        name.as_deref(),
+        Some(&app),
+    )
+    .await
 }
 
-/// 安装实现本体（脱离 AppHandle，便于测试与复用）。
+/// 安装实现本体（脱离 AppHandle，仅测试使用）。
+#[allow(dead_code)]
 pub async fn install_loader_inner(
     loader: &str,
     mc_version: &str,
@@ -386,7 +400,7 @@ pub async fn install_loader_named(
 
     // 3. 登记实例并写入 profile 作为版本元数据。
     let instance_id = instance_id
-        .map(|id| safe_instance_id(id, "loader"))
+        .map(custom_instance_id)
         .unwrap_or_else(|| format!("{mc_version}-{loader_key}-{loader_version}"));
     let display_name = display_name
         .map(|name| name.to_string())
@@ -424,6 +438,14 @@ pub async fn install_loader_named(
     emit_loader(app, "加载器安装完成", &display_name);
 
     Ok(meta.local)
+}
+
+/// 用户手动命名的实例：已是合法名字时原样使用，否则回落到安全化处理。
+fn custom_instance_id(raw: &str) -> String {
+    match crate::versions::validate_instance_name(raw) {
+        Ok(name) => name,
+        Err(_) => safe_instance_id(raw, "loader"),
+    }
 }
 
 /// 生成可安全用作实例目录名的字符串。
