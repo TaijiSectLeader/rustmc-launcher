@@ -1,27 +1,76 @@
 name: macos-rebuild
 
-# 用途：GitHub 托管的 macOS runner 偶尔长时间分配不到（作业排队 15 分钟后被取消，
+# 用途：GitHub 托管的 macOS runner 偶尔长时间分配不到（作业排队约 15 分钟后被取消，
 # 注解为 "The job was not acquired by Runner of type hosted"）。
-# 该工作流用于给「已经发布的版本」单独补构建 macOS 安装包并挂到同一个 Release 上，
+# 该工作流给「已经发布的版本」单独补构建 macOS 安装包并挂到同一个 Release，
 # 不必重新打 tag，也不必重建 Linux / Windows 产物。
+#
+# 触发方式：
+#   1) 手动：指定 tag（留空则用最新 Release）与 runner 标签；
+#   2) 定时：每 6 小时检查最近 7 天发布的 Release，缺 .dmg 就自动补构建。
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "要补构建的版本标签（例如 v0.10.7）"
-        required: true
+        description: "要补构建的版本标签（留空 = 最新 Release）"
+        required: false
       runner_label:
-        description: "macOS runner 标签（容量紧张时可换 macos-15-intel 再试）"
+        description: "macOS runner 标签（容量紧张时可换 macos-15-intel）"
         required: true
         default: macos-26-intel
+  schedule:
+    - cron: "23 */6 * * *"
 
 permissions:
   contents: write
 
+concurrency:
+  group: macos-rebuild
+  cancel-in-progress: false
+
 jobs:
+  check:
+    name: 检查是否需要补构建
+    runs-on: ubuntu-22.04
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      needed: ${{ steps.check.outputs.needed }}
+    steps:
+      - name: 检查目标 Release 是否缺少 macOS 安装包
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-}"
+          if [ -z "$TAG" ]; then
+            TAG=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)
+          fi
+          echo "目标标签：$TAG"
+
+          INFO=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json publishedAt,assets)
+          PUBLISHED=$(echo "$INFO" | jq -r '.publishedAt')
+          DMG=$(echo "$INFO" | jq '[.assets[].name | select(endswith(".dmg"))] | length')
+          AGE_DAYS=$(( ( $(date -u +%s) - $(date -u -d "$PUBLISHED" +%s) ) / 86400 ))
+          echo "发布时间：$PUBLISHED（$AGE_DAYS 天前），已有 .dmg 数量：$DMG"
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          if [ "$DMG" -ge 2 ]; then
+            echo "已包含两个架构的 dmg，无需补构建。"
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+          elif [ "$AGE_DAYS" -gt 7 ]; then
+            echo "版本发布已超过 7 天，跳过自动补构建。"
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          fi
+
   macos:
     name: 补构建 macOS ${{ matrix.name }}
+    needs: check
+    if: needs.check.outputs.needed == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -30,11 +79,11 @@ jobs:
             target: aarch64-apple-darwin
           - name: Intel
             target: x86_64-apple-darwin
-    runs-on: ${{ inputs.runner_label }}
+    runs-on: ${{ inputs.runner_label || 'macos-26-intel' }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ needs.check.outputs.tag }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -100,6 +149,6 @@ jobs:
       - name: 补传到已有 Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.tag }}
+          tag_name: ${{ needs.check.outputs.tag }}
           files: artifacts/*
           fail_on_unmatched_files: true
