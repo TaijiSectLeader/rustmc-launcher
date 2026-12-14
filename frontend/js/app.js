@@ -135,6 +135,11 @@ function esc(s) {
     .replace(/'/g, '&#39;');
 }
 
+// 列表里显示已安装文件时用短名（去掉 .jar），比版本哈希好认。
+function shortFileName(name) {
+  return String(name || '').replace(/\.(jar|zip|disabled)$/i, '');
+}
+
 function toast(msg, duration = 2600) {
   const t = $('#toast');
   t.textContent = msg;
@@ -4652,8 +4657,9 @@ async function openContentInstallPlan(entry, version, kind, source, inst, onConf
       else tags.push('<span class="plan-tag req">必需</span>');
       if (d.depth > 1) tags.push(`<span class="plan-tag dim">${d.depth} 层</span>`);
       if (d.installed) tags.push('<span class="plan-tag ok">已安装</span>');
+      const installedLabel = d.installedFile ? shortFileName(d.installedFile) : (d.installedVersionId ? '其他版本' : '');
       const replaceHint = d.installedVersionId && d.installedVersionId !== d.version_id
-        ? `<div class="plan-dep-warn">已装 ${esc(d.installedVersionId)}，这里选的是 ${esc(d.version_id)}，勾选后会替换旧文件</div>`
+        ? `<div class="plan-dep-warn">已装 ${esc(installedLabel)}，这里选的是 ${esc(d.versionName || d.fileName || d.version_id)}，勾选后会替换旧文件</div>`
         : '';
       let pickHtml = '';
       if (expanded.has(pid)) {
@@ -4683,7 +4689,7 @@ async function openContentInstallPlan(entry, version, kind, source, inst, onConf
           </label>
           <div class="plan-dep-main">
             <div class="plan-dep-title">${esc(d.name || pid)} ${tags.join('')}</div>
-            <div class="plan-dep-sub">${esc(d.versionName || d.fileName || '')}${d.installedVersionId ? ` · 已装 ${esc(d.installedVersionId)}` : ''} · ${d.size ? formatBytes(d.size) : '大小未知'}</div>
+            <div class="plan-dep-sub">${esc(d.versionName || d.fileName || '')}${d.installedVersionId ? ` · 已装 ${esc(installedLabel)}` : ''} · ${d.size ? formatBytes(d.size) : '大小未知'}</div>
             ${replaceHint}
           </div>
           <div class="plan-dep-actions">
@@ -8148,7 +8154,7 @@ function setAppMode(mode) {
 }
 
 function updateModeVersion() {
-  const v = String(state.launcherVersion || '0.10.6').replace(/^v/i, '');
+  const v = String(state.launcherVersion || '0.10.7').replace(/^v/i, '');
   const title = document.querySelector('.status-bar .app-title');
   if (title) title.textContent = `MC Weather Launcher v${v}`;
   const el = document.getElementById('mode-version');
