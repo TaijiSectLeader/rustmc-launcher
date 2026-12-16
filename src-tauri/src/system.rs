@@ -82,26 +82,30 @@ fn fallback_cpu_cores() -> Option<u32> {
         .map(|n| n.get() as u32)
 }
 
-/// 根据物理内存给出推荐区间 `(最小, 最大)`，单位 MB。
+/// 根据物理内存给出推荐分配 `(初始堆, 最大堆)`，单位 MB。
+///
+/// 初始堆固定推荐 0，表示不向 JVM 传 `-Xms`：堆从很小的初始值按需增长，
+/// 空闲时 G1 能把空出来的堆还给系统。HMCL 默认同样不传 `-Xms`；固定一个很大的
+/// `-Xms` 会让游戏常驻内存居高不下。
 pub fn recommend(total_mb: u64) -> (u32, u32) {
-    match total_mb {
-        0..=4096 => (512, 1536),
-        4097..=6144 => (1024, 2048),
-        6145..=8192 => (2048, 4096),
-        8193..=12288 => (2048, 5120),
-        12289..=16384 => (3072, 6144),
-        16385..=24576 => (4096, 8192),
-        _ => (4096, 8192),
-    }
+    let max = match total_mb {
+        0..=4096 => 1536,
+        4097..=6144 => 2048,
+        6145..=8192 => 4096,
+        8193..=12288 => 5120,
+        12289..=16384 => 6144,
+        16385..=24576 => 8192,
+        _ => 8192,
+    };
+    (0, max)
 }
 
 /// 推荐值的一句话说明，给前端设置页展示。
 pub fn advice_note(total_mb: u64) -> String {
-    let (min, max) = recommend(total_mb);
+    let (_, max) = recommend(total_mb);
     format!(
-        "本机物理内存约 {}GB，建议分配 {}–{}MB。给得过大反而可能让系统换页、游戏卡顿。",
+        "本机物理内存约 {}GB，建议最大分配 {}MB；初始内存用 0（按需）——不固定初始堆，空闲时内存才能降下来。",
         (total_mb as f64 / 1024.0).round() as u64,
-        min,
         max
     )
 }
@@ -112,10 +116,10 @@ mod tests {
 
     #[test]
     fn recommendations_follow_machine_memory() {
-        assert_eq!(recommend(4096), (512, 1536));
-        assert_eq!(recommend(8192), (2048, 4096));
-        assert_eq!(recommend(16384), (3072, 6144));
-        assert_eq!(recommend(32768), (4096, 8192));
+        assert_eq!(recommend(4096), (0, 1536));
+        assert_eq!(recommend(8192), (0, 4096));
+        assert_eq!(recommend(16384), (0, 6144));
+        assert_eq!(recommend(32768), (0, 8192));
     }
 
     #[test]

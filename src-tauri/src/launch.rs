@@ -150,11 +150,11 @@ pub async fn launch_version(
         .max_memory_mb
         .or(options.max_memory_mb)
         .unwrap_or(cfg.max_memory_mb);
-    if min == 0 || max == 0 {
-        return Err("内存设置必须大于 0 MB".into());
+    if max == 0 {
+        return Err("最大内存设置必须大于 0 MB".into());
     }
     if min > max {
-        return Err(format!("最小内存（{min}M）不能大于最大内存（{max}M）"));
+        return Err(format!("初始内存（{min}M）不能大于最大内存（{max}M）"));
     }
 
     let jvm_args = if !options.jvm_args.is_empty() {
@@ -254,8 +254,11 @@ pub fn build_command(
     agent_arg: Option<&str>,
 ) -> Command {
     let mut cmd = Command::new(java_path);
-    cmd.arg(format!("-Xms{min_memory_mb}M"))
-        .arg(format!("-Xmx{max_memory_mb}M"));
+    // 初始堆 0 表示不固定：不传 -Xms，由 JVM 按需增长，空闲时可以把内存还给系统。
+    if min_memory_mb > 0 {
+        cmd.arg(format!("-Xms{min_memory_mb}M"));
+    }
+    cmd.arg(format!("-Xmx{max_memory_mb}M"));
     for arg in optimize_args {
         cmd.arg(arg);
     }
@@ -318,6 +321,29 @@ mod tests {
             .position(|a| a == "net.minecraft.client.main.Main")
             .unwrap();
         assert!(agent < main, "javaagent 必须在主类之前：{args:?}");
+    }
+
+    #[test]
+    fn zero_initial_heap_omits_xms() {
+        let prov = dummy_prov();
+        let cmd = build_command("java", &prov, 0, 2048, &[], "", None);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert!(!args.iter().any(|a| a.starts_with("-Xms")), "{args:?}");
+        assert!(args.iter().any(|a| a == "-Xmx2048M"));
+    }
+
+    #[test]
+    fn explicit_initial_heap_keeps_xms() {
+        let prov = dummy_prov();
+        let cmd = build_command("java", &prov, 1024, 2048, &[], "", None);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert!(args.iter().any(|a| a == "-Xms1024M"));
     }
 
     #[test]

@@ -51,6 +51,10 @@ pub fn run() {
     if let Err(err) = config::migrate_legacy_key() {
         eprintln!("迁移旧版 AI Key 失败：{err}");
     }
+    // 0.10.8：初始堆默认改为 0（按需），把沿用旧默认值的配置迁移过来。
+    if let Err(err) = config::migrate_memory_policy() {
+        eprintln!("迁移旧版内存默认值失败：{err}");
+    }
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(accounts::MsAuthState::default())

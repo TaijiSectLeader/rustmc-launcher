@@ -2108,9 +2108,9 @@ async function openInstanceSettings(instanceId) {
           <div class="dim">优先于设置页的全局 Java；留空时按游戏版本自动选择，找不到匹配版本会自动下载 JRE。</div>
         </div>
         <div class="field">
-          <label>实例内存（MB，留空跟随全局设置）</label>
+          <label>实例内存（MB，留空跟随全局；初始堆填 0 = 按需分配）</label>
           <div class="row">
-            <input type="number" id="set-minmem" value="${opts.minMemoryMb ?? ''}" placeholder="推荐最小 ${opts.recommendedMinMb}" min="1" style="flex:1;" />
+            <input type="number" id="set-minmem" value="${opts.minMemoryMb ?? ''}" placeholder="初始堆（0 = 按需）" min="0" style="flex:1;" />
             <input type="number" id="set-maxmem" value="${opts.maxMemoryMb ?? ''}" placeholder="推荐最大 ${opts.recommendedMaxMb}" min="1" style="flex:1;" />
             <button class="btn secondary" id="set-mem-recommend" style="width:auto;min-width:92px;white-space:nowrap;">使用推荐</button>
           </div>
@@ -2136,7 +2136,7 @@ async function openInstanceSettings(instanceId) {
 
   document.getElementById('set-cancel').onclick = closeModal;
   document.getElementById('set-mem-recommend').onclick = () => {
-    document.getElementById('set-minmem').value = opts.recommendedMinMb;
+    document.getElementById('set-minmem').value = opts.recommendedMinMb || 0;
     document.getElementById('set-maxmem').value = opts.recommendedMaxMb;
   };
   document.getElementById('set-save').onclick = async () => {
@@ -2148,9 +2148,9 @@ async function openInstanceSettings(instanceId) {
     const maxRaw = document.getElementById('set-maxmem').value.trim();
     const minMem = minRaw ? Number(minRaw) : null;
     const maxMem = maxRaw ? Number(maxRaw) : null;
-    if (minMem !== null && (!Number.isInteger(minMem) || minMem <= 0)) { toast('最小内存需为正整数 MB'); return; }
+    if (minMem !== null && (!Number.isInteger(minMem) || minMem < 0)) { toast('初始内存需为不小于 0 的整数 MB'); return; }
     if (maxMem !== null && (!Number.isInteger(maxMem) || maxMem <= 0)) { toast('最大内存需为正整数 MB'); return; }
-    if (minMem !== null && maxMem !== null && minMem > maxMem) { toast('最小内存不能大于最大内存'); return; }
+    if (minMem !== null && maxMem !== null && minMem > maxMem) { toast('初始内存不能大于最大内存'); return; }
     try {
       if (isolateBox) {
         await call('set_instance_isolation', { instanceId: id, isolated: isolateBox.checked });
@@ -5397,14 +5397,15 @@ function renderSettings(view) {
       </div>
       <div class="row">
         <div class="field" style="flex:1;">
-          <label>最小内存（MB）</label>
-          <input type="number" id="cfg-minmem" value="${c.min_memory_mb ?? 512}" />
+          <label>初始内存（MB，0 = 按需）</label>
+          <input type="number" id="cfg-minmem" value="${c.min_memory_mb ?? 0}" min="0" />
         </div>
         <div class="field" style="flex:1;">
           <label>最大内存（MB）</label>
-          <input type="number" id="cfg-maxmem" value="${c.max_memory_mb ?? 2048}" />
+          <input type="number" id="cfg-maxmem" value="${c.max_memory_mb ?? 2048}" min="1" />
         </div>
       </div>
+      <div class="dim" style="margin-top:-6px;">初始内存填 0 时不向 Java 传 <code>-Xms</code>，堆从很小的初始值按需增长，空闲时自动还给系统（HMCL 默认也不传）。最大内存是上限，别超过物理内存的一半。</div>
       <div class="field">
         <label>版本隔离</label>
         <div class="dim">
@@ -5512,8 +5513,8 @@ function renderSettings(view) {
     const maxMem = Number($('#cfg-maxmem').value);
     if (!Number.isInteger(fileThreads) || fileThreads < 1 || fileThreads > 256) { toast('单文件分片线程数需为 1–256 的整数'); return; }
     if (!Number.isInteger(taskThreads) || taskThreads < 1 || taskThreads > 256) { toast('多文件并发线程数需为 1–256 的整数'); return; }
-    if (!Number.isInteger(minMem) || minMem <= 0 || !Number.isInteger(maxMem) || maxMem <= 0) { toast('内存需为正整数 MB'); return; }
-    if (minMem > maxMem) { toast('最小内存不能大于最大内存'); return; }
+    if (!Number.isInteger(minMem) || minMem < 0 || !Number.isInteger(maxMem) || maxMem <= 0) { toast('初始内存需为不小于 0 的整数，最大内存需为正整数 MB'); return; }
+    if (minMem > maxMem) { toast('初始内存不能大于最大内存'); return; }
     const extraDirs = [...new Set($('#cfg-extra-dirs').value
       .split(/\r?\n/)
       .map((s) => s.trim())
@@ -5560,12 +5561,17 @@ const OPT_PRESET_CARDS = [
   {
     key: 'performance', jvm: 'performance', game: 'performance',
     label: '性能优先', desc: '视距 6 · 粒子最少 · 流畅画质 · 关阴影',
-    jvmNote: 'G1 · 30ms 停顿 + 禁用显式 GC',
+    jvmNote: 'G1 · 30ms 停顿目标',
+  },
+  {
+    key: 'lowmem', jvm: 'lowmem', game: 'performance',
+    label: '低内存', desc: '视距 6 · 粒子最少 · 关阴影；JVM 空闲时把内存还给系统',
+    jvmNote: 'G1 · 空闲 60 秒回收 + 堆收缩',
   },
   {
     key: 'extreme', jvm: 'extreme', game: 'performance',
     label: '极致帧数', desc: '最省资源的画面 + 最激进的 JVM 调优',
-    jvmNote: 'Java 21+ 用分代 ZGC',
+    jvmNote: 'G1 · 20ms 停顿目标',
   },
 ];
 
@@ -5664,7 +5670,8 @@ async function renderOptimize(view) {
   const activePreset = (ov.preset === 'performance' && ov.gamePreset === 'performance')
     ? 'performance'
     : (ov.preset === 'extreme') ? 'extreme'
-      : (ov.preset === 'balanced') ? 'balanced' : '';
+      : (ov.preset === 'lowmem') ? 'lowmem'
+        : (ov.preset === 'balanced') ? 'balanced' : '';
 
   const rd = g.renderDistance ?? 10;
   const sim = g.simulationDistance ?? 8;
@@ -5729,7 +5736,7 @@ async function renderOptimize(view) {
             <span class="opt-hw-item">MC ${esc(ov.mcVersion || '—')}</span>
             <span class="opt-hw-item">${esc(ov.loader || 'Vanilla')}</span>
             <span class="opt-hw-item">Java ${ov.javaMajor ? esc(ov.javaMajor) : '未检测'}${hw.javaMajors && hw.javaMajors.length ? `（已装 ${hw.javaMajors.map((m) => esc(m)).join('/')}）` : ''}</span>
-            <span class="opt-hw-item">内存分配 ${esc(ov.minMemoryMb)}–${esc(ov.maxMemoryMb)}MB</span>
+            <span class="opt-hw-item">内存 ${ov.minMemoryMb > 0 ? `${esc(ov.minMemoryMb)}–` : '按需 · 最大 '}${esc(ov.maxMemoryMb)}MB</span>
           </div>
           <div class="field" style="margin-top:12px;">
             <label>一键优化</label>
@@ -5745,29 +5752,30 @@ async function renderOptimize(view) {
               <label>调优档位</label>
               <select id="opt-jvm-preset">
                 <option value="off" ${ov.preset === 'off' ? 'selected' : ''}>关闭（完全用自定义参数）</option>
-                <option value="balanced" ${ov.preset === 'balanced' ? 'selected' : ''}>均衡</option>
+                <option value="balanced" ${ov.preset === 'balanced' ? 'selected' : ''}>均衡（HMCL 同款 G1 参数）</option>
                 <option value="performance" ${ov.preset === 'performance' ? 'selected' : ''}>性能优先</option>
+                <option value="lowmem" ${ov.preset === 'lowmem' ? 'selected' : ''}>低内存（空闲时把堆还给系统）</option>
                 <option value="extreme" ${ov.preset === 'extreme' ? 'selected' : ''}>极致低延迟</option>
               </select>
             </div>
             <div class="field" style="flex:1;">
               <label>垃圾回收器</label>
               <select id="opt-jvm-gc">
-                <option value="auto" ${ov.gc === 'auto' ? 'selected' : ''}>自动（按档位与 Java 版本）</option>
+                <option value="auto" ${ov.gc === 'auto' ? 'selected' : ''}>自动（统一 G1，最省内存）</option>
                 <option value="g1" ${ov.gc === 'g1' ? 'selected' : ''}>G1（通用，Java 8+）</option>
-                <option value="zgc" ${ov.gc === 'zgc' ? 'selected' : ''}>ZGC（Java 15+，超低停顿）</option>
+                <option value="zgc" ${ov.gc === 'zgc' ? 'selected' : ''}>ZGC（Java 15+，停顿低，但更占内存）</option>
                 <option value="serial" ${ov.gc === 'serial' ? 'selected' : ''}>Serial（低配 / 小内存）</option>
               </select>
             </div>
           </div>
           <label class="check-row" style="margin-top:10px;">
             <input type="checkbox" id="opt-pretouch" ${ov.preTouch ? 'checked' : ''} />
-            <span>预触碰堆内存（<code>-XX:+AlwaysPreTouch</code>）：启动慢几秒，运行期更少卡顿</span>
+            <span>预触碰堆内存（<code>-XX:+AlwaysPreTouch</code>）：启动快一点，但会把整个堆都占进物理内存；想压低内存占用时不要勾</span>
           </label>
           <div class="field" style="margin-top:12px;">
             <label>本实例启动时会追加的参数</label>
             <div class="opt-code" id="opt-jvm-preview">${esc((ov.jvmArgs || []).join(' ') || '（不追加参数）')}</div>
-            <div class="dim" id="opt-jvm-hint">Java ${ov.javaMajor || '?'} · 这些参数排在自定义 JVM 参数之前，同名参数以你填写的为准。</div>
+            <div class="dim" id="opt-jvm-hint">Java ${ov.javaMajor || '?'} · 这些参数排在自定义 JVM 参数之前，同名参数以你填写的为准。${ov.minMemoryMb > 0 ? `当前固定了初始堆 ${esc(ov.minMemoryMb)}MB，空闲内存降不下来；到设置里把「初始内存」改成 0 即可按需分配。` : '初始堆为按需分配（不传 -Xms），游戏空闲时内存可以降下来。'}</div>
           </div>
           <div class="row" style="margin-top:10px;">
             <button class="btn" id="opt-jvm-save" style="width:auto;">保存 JVM 设置</button>
@@ -8154,7 +8162,7 @@ function setAppMode(mode) {
 }
 
 function updateModeVersion() {
-  const v = String(state.launcherVersion || '0.10.7').replace(/^v/i, '');
+  const v = String(state.launcherVersion || '0.10.8').replace(/^v/i, '');
   const title = document.querySelector('.status-bar .app-title');
   if (title) title.textContent = `MC Weather Launcher v${v}`;
   const el = document.getElementById('mode-version');

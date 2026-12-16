@@ -68,6 +68,9 @@ pub struct AppConfig {
     /// 游戏优化：游戏内渲染预设（off / performance / balanced / quality）。
     #[serde(default = "default_optimize_preset")]
     pub optimize_game_preset: String,
+    /// 内存默认策略版本：v2（0.10.8）起初始堆默认 0（按需），旧配置启动时迁移一次。
+    #[serde(default)]
+    pub memory_policy_v2: bool,
 }
 
 fn default_optimize_preset() -> String {
@@ -107,6 +110,7 @@ impl Default for AppConfig {
             optimize_pre_touch: false,
             optimize_game_auto: false,
             optimize_game_preset: default_optimize_preset(),
+            memory_policy_v2: true,
         }
     }
 }
@@ -178,6 +182,40 @@ pub fn save(cfg: &AppConfig) -> Result<(), String> {
     fs::write(paths::config_file(), text).map_err(|e| e.to_string())?;
     crate::mirror::set_prefer_mirror(cfg.prefer_bmclapi);
     Ok(())
+}
+
+/// 旧版默认把「最小内存」填成推荐区间下限（8GB 机器 2048MB、16GB 机器 3072MB），
+/// 于是每次启动都传 `-Xms2048M` 之类，空闲时内存也降不下来。
+/// 升级后把仍然等于旧推荐值的配置改回 0（按需）；用户自己改过的值不动。
+pub fn migrate_memory_policy() -> Result<(), String> {
+    let path = paths::config_file();
+    let Ok(text) = fs::read_to_string(&path) else {
+        return Ok(());
+    };
+    let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&text) else {
+        return Ok(());
+    };
+    if cfg.memory_policy_v2 {
+        return Ok(());
+    }
+    if cfg.min_memory_mb == legacy_recommend_min(crate::system::total_memory_mb()) {
+        cfg.min_memory_mb = 0;
+    }
+    cfg.memory_policy_v2 = true;
+    save(&cfg)
+}
+
+/// v0.10.8 之前 `system::recommend` 返回的初始堆推荐值。
+fn legacy_recommend_min(total_mb: u64) -> u32 {
+    match total_mb {
+        0..=4096 => 512,
+        4097..=6144 => 1024,
+        6145..=8192 => 2048,
+        8193..=12288 => 2048,
+        12289..=16384 => 3072,
+        16385..=24576 => 4096,
+        _ => 4096,
+    }
 }
 
 /// 把旧版本遗留的明文 `ai_key` 迁移成密文；启动时调用一次。
@@ -274,6 +312,15 @@ mod tests {
         };
         assert_eq!(cfg.file_threads(), 2);
         assert_eq!(cfg.task_threads(), 6);
+    }
+
+    #[test]
+    fn legacy_recommended_min_is_recognized() {
+        assert_eq!(legacy_recommend_min(8192), 2048);
+        assert_eq!(legacy_recommend_min(16384), 3072);
+        assert_eq!(legacy_recommend_min(32768), 4096);
+        // 新默认值 0 不再是推荐值，不会被迁移逻辑误判。
+        assert_eq!(legacy_recommend_min(0), 512);
     }
 
     #[test]

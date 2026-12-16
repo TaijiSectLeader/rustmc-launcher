@@ -46,10 +46,10 @@ impl Default for GameOptions {
             java_path: String::new(),
             min_memory_mb: None,
             max_memory_mb: None,
-            recommended_min_mb: 2048,
+            recommended_min_mb: 0,
             recommended_max_mb: 4096,
             total_memory_mb: 8192,
-            memory_advice: "本机物理内存约 8GB，建议分配 2048–4096MB。".into(),
+            memory_advice: "本机物理内存约 8GB，建议最大分配 4096MB；初始内存用 0（按需）。".into(),
         }
     }
 }
@@ -686,7 +686,7 @@ pub fn save_instance_options(
     if let (Some(min), Some(max)) = (min_memory_mb, max_memory_mb)
         && min > max
     {
-        return Err("最小内存不能大于最大内存".into());
+        return Err("初始内存不能大于最大内存".into());
     }
     save(
         &version_id,

@@ -47,30 +47,30 @@ fn hardware_profile() -> HardwareProfile {
 /* ---------------- JVM 调优 ---------------- */
 
 /// GC 策略：auto / g1 / zgc / serial。
-pub fn effective_gc(selected: &str, preset: &str, major: u32) -> &'static str {
+///
+/// auto 统一用 G1（Java 8 起可用，常驻内存比 ZGC 低）；ZGC 只在用户手动选择时启用。
+/// 这和 HMCL 的默认做法一致：HMCL 默认只开 G1，不会自动切 ZGC。
+pub fn effective_gc(selected: &str, _preset: &str, major: u32) -> &'static str {
     match selected {
         "g1" => "g1",
         "serial" => "serial",
-        "zgc" => {
-            if major >= 15 {
-                "zgc"
-            } else {
-                // Java 15 以前 ZGC 还带实验标记，不冒险。
-                "g1"
-            }
-        }
-        // auto：极致预设且 Java 21+ 才走 ZGC，其余统一 G1。
-        _ => {
-            if preset == "extreme" && major >= 21 {
-                "zgc"
-            } else {
-                "g1"
-            }
-        }
+        // Java 15 以前 ZGC 还带实验标记，不冒险。
+        "zgc" if major >= 15 => "zgc",
+        "zgc" => "g1",
+        _ => "g1",
     }
 }
 
 /// 生成追加到 java 命令行的优化参数（不含用户自己填的参数）。
+///
+/// G1 参数取自 HMCL 默认生成的优化项（`G1MixedGCCountTarget=5`、`G1NewSizePercent=20`、
+/// `G1ReservePercent=20`、`G1HeapRegionSize=32m`、`MaxGCPauseMillis`），并按内存占用做了取舍：
+///
+/// - 不再自动打开 `AlwaysPreTouch`：预触碰会把整个堆都驻留进物理内存；
+/// - 不追加 `DisableExplicitGC`：模组主动调用 `System.gc()` 时仍能把空堆还回来；
+/// - `lowmem` 档把 `MaxHeapFreeRatio` / `MinHeapFreeRatio` 调低，并在 Java 12+ 打开
+///   `G1PeriodicGCInterval`，游戏空闲（一段时间没有 GC）时触发会收缩堆的 GC；
+/// - Java 25/26 打开紧凑对象头（HMCL 同样只在 25–26 开启），对象头从 12–16 字节压到 8 字节。
 pub fn jvm_args(preset: &str, gc_selected: &str, pre_touch: bool, major: u32) -> Vec<String> {
     if preset.is_empty() || preset == "off" {
         return Vec::new();
@@ -85,19 +85,20 @@ pub fn jvm_args(preset: &str, gc_selected: &str, pre_touch: bool, major: u32) ->
             if (21..=22).contains(&major) {
                 args.push("-XX:+ZGenerational".into());
             }
-            args.push("-XX:+DisableExplicitGC".into());
-            // ZGC 靠并发标记，预触碰只影响启动耗时，按用户开关执行。
-            if pre_touch || preset == "extreme" {
+            if pre_touch {
                 args.push("-XX:+AlwaysPreTouch".into());
             }
         }
         "serial" => {
             args.push("-XX:+UseSerialGC".into());
-            if pre_touch || preset == "extreme" {
+            if pre_touch {
                 args.push("-XX:+AlwaysPreTouch".into());
             }
         }
         _ => {
+            // 与 HMCL 默认生成的 G1 参数保持一致。
+            args.push("-XX:+UnlockExperimentalVMOptions".into());
+            args.push("-XX:+UnlockDiagnosticVMOptions".into());
             args.push("-XX:+UseG1GC".into());
             let pause = match preset {
                 "performance" => 30,
@@ -106,17 +107,31 @@ pub fn jvm_args(preset: &str, gc_selected: &str, pre_touch: bool, major: u32) ->
             };
             args.push(format!("-XX:MaxGCPauseMillis={pause}"));
             args.push("-XX:+ParallelRefProcEnabled".into());
-            // G1 专属，Java 8u20 之后可用，能明显降低模组包里的字符串占用。
+            // 能明显降低模组包里的字符串占用。
             args.push("-XX:+UseStringDeduplication".into());
-            if preset != "balanced" {
-                // 关掉模组随手调用的 System.gc()，以及性能计数文件的磁盘写。
-                args.push("-XX:+DisableExplicitGC".into());
-                args.push("-XX:+PerfDisableSharedMem".into());
+            args.push("-XX:G1MixedGCCountTarget=5".into());
+            args.push("-XX:G1NewSizePercent=20".into());
+            args.push("-XX:G1ReservePercent=20".into());
+            args.push("-XX:G1HeapRegionSize=32m".into());
+            if preset == "lowmem" {
+                // 空闲后把空出来的堆还给系统。G1PeriodicGCInterval 是 Java 12 才有的参数。
+                args.push("-XX:MaxHeapFreeRatio=40".into());
+                args.push("-XX:MinHeapFreeRatio=10".into());
+                if major >= 12 {
+                    args.push("-XX:G1PeriodicGCInterval=60000".into());
+                }
             }
-            if pre_touch || preset == "extreme" {
+            if pre_touch {
                 args.push("-XX:+AlwaysPreTouch".into());
             }
         }
+    }
+    // 紧凑对象头：HMCL 只在 Java 25/26 上开启。
+    if (25..=26).contains(&major) {
+        if !args.iter().any(|a| a == "-XX:+UnlockExperimentalVMOptions") {
+            args.push("-XX:+UnlockExperimentalVMOptions".into());
+        }
+        args.push("-XX:+UseCompactObjectHeaders".into());
     }
     args
 }
@@ -527,6 +542,7 @@ async fn resolve_perf_mods(
 fn build_advice(
     hw: &HardwareProfile,
     loader: &str,
+    min_memory_mb: u32,
     max_memory_mb: u32,
     tuning: &crate::options::GameTuningState,
     mods: &[PerfMod],
@@ -548,6 +564,11 @@ fn build_advice(
                 "还有 {missing} 个常用性能模组没装，点「一键安装缺失项」即可（依赖会自动补齐）。"
             ));
         }
+    }
+    if min_memory_mb > 0 {
+        tips.push(format!(
+            "初始内存固定为 {min_memory_mb}MB：即使游戏空闲，这部分堆也不会还给系统；把「初始内存」改成 0（按需）能明显降低常驻内存。"
+        ));
     }
     if max_memory_mb < 2048 {
         tips.push(format!(
@@ -614,12 +635,8 @@ pub async fn get_optimize_overview(instance_id: String) -> Result<OptimizeOvervi
     let hw = hardware_profile();
 
     let required = crate::java::required_major(&meta.local.mc_version);
-    // 实例/全局内存设置优先，取不到时用推荐值。
-    let min_mem = meta
-        .local
-        .min_memory_mb
-        .unwrap_or(cfg.min_memory_mb)
-        .max(1);
+    // 实例/全局内存设置优先，取不到时用推荐值。初始堆 0 表示按需（不传 -Xms），不能钳成 1。
+    let min_mem = meta.local.min_memory_mb.unwrap_or(cfg.min_memory_mb);
     let max_mem = meta.local.max_memory_mb.unwrap_or(cfg.max_memory_mb).max(1);
 
     // 优先用实例实际可用的 Java：实例指定 > 全局指定 > 版本要求 > 本地最高版本。
@@ -649,7 +666,7 @@ pub async fn get_optimize_overview(instance_id: String) -> Result<OptimizeOvervi
     }
 
     let mods = resolve_perf_mods(&meta.local.mc_version, &meta.local.loader, &installed).await;
-    let advice = build_advice(&hw, &meta.local.loader, max_mem, &game, &mods);
+    let advice = build_advice(&hw, &meta.local.loader, min_mem, max_mem, &game, &mods);
 
     Ok(OptimizeOverview {
         hardware: hw,
@@ -781,12 +798,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn balanced_uses_safe_g1_flags() {
+    fn balanced_uses_hmcl_style_g1_flags() {
         let args = jvm_args("balanced", "auto", false, 17);
-        assert!(args.iter().any(|a| a == "-XX:+UseG1GC"));
-        assert!(args.iter().any(|a| a == "-XX:MaxGCPauseMillis=50"));
+        for flag in [
+            "-XX:+UseG1GC",
+            "-XX:MaxGCPauseMillis=50",
+            "-XX:G1MixedGCCountTarget=5",
+            "-XX:G1NewSizePercent=20",
+            "-XX:G1ReservePercent=20",
+            "-XX:G1HeapRegionSize=32m",
+            "-XX:+UseStringDeduplication",
+        ] {
+            assert!(args.iter().any(|a| a == flag), "缺少 {flag}: {args:?}");
+        }
+        // 低内存优先：默认不预触碰、不禁用显式 GC、不做空闲周期回收。
         assert!(!args.iter().any(|a| a == "-XX:+AlwaysPreTouch"));
-        assert!(!args.iter().any(|a| a.contains("G1NewSizePercent")));
+        assert!(!args.iter().any(|a| a == "-XX:+DisableExplicitGC"));
+        assert!(!args.iter().any(|a| a.contains("G1PeriodicGCInterval")));
     }
 
     #[test]
@@ -795,10 +823,21 @@ mod tests {
     }
 
     #[test]
-    fn extreme_uses_zgc_on_java21() {
+    fn extreme_uses_g1_without_pre_touch() {
         let args = jvm_args("extreme", "auto", false, 21);
+        assert!(args.iter().any(|a| a == "-XX:+UseG1GC"));
+        assert!(args.iter().any(|a| a == "-XX:MaxGCPauseMillis=20"));
+        assert!(!args.iter().any(|a| a.contains("ZGC")));
+        assert!(!args.iter().any(|a| a == "-XX:+AlwaysPreTouch"));
+    }
+
+    #[test]
+    fn zgc_only_when_explicitly_selected() {
+        let args = jvm_args("extreme", "zgc", false, 21);
         assert!(args.iter().any(|a| a == "-XX:+UseZGC"));
         assert!(args.iter().any(|a| a == "-XX:+ZGenerational"));
+        assert!(!args.iter().any(|a| a == "-XX:+AlwaysPreTouch"));
+        let args = jvm_args("extreme", "zgc", true, 21);
         assert!(args.iter().any(|a| a == "-XX:+AlwaysPreTouch"));
     }
 
@@ -810,9 +849,37 @@ mod tests {
     }
 
     #[test]
+    fn lowmem_trims_heap_when_idle() {
+        let args = jvm_args("lowmem", "auto", false, 21);
+        assert!(args.iter().any(|a| a == "-XX:MaxHeapFreeRatio=40"));
+        assert!(args.iter().any(|a| a == "-XX:MinHeapFreeRatio=10"));
+        assert!(args.iter().any(|a| a == "-XX:G1PeriodicGCInterval=60000"));
+        assert!(!args.iter().any(|a| a == "-XX:+AlwaysPreTouch"));
+        // Java 8 没有 G1PeriodicGCInterval，不能传，否则 JVM 直接起不来。
+        let args = jvm_args("lowmem", "auto", false, 8);
+        assert!(!args.iter().any(|a| a.contains("G1PeriodicGCInterval")));
+        assert!(args.iter().any(|a| a == "-XX:MaxHeapFreeRatio=40"));
+    }
+
+    #[test]
+    fn compact_object_headers_only_on_java_25_26() {
+        assert!(jvm_args("balanced", "auto", false, 25)
+            .iter()
+            .any(|a| a == "-XX:+UseCompactObjectHeaders"));
+        assert!(!jvm_args("balanced", "auto", false, 21)
+            .iter()
+            .any(|a| a == "-XX:+UseCompactObjectHeaders"));
+        assert!(!jvm_args("balanced", "auto", false, 8)
+            .iter()
+            .any(|a| a == "-XX:+UseCompactObjectHeaders"));
+    }
+
+    #[test]
     fn zgc_selection_is_ignored_below_15() {
         assert_eq!(effective_gc("zgc", "balanced", 8), "g1");
         assert_eq!(effective_gc("zgc", "balanced", 17), "zgc");
+        // auto 永远是 G1，不再随档位切 ZGC。
+        assert_eq!(effective_gc("auto", "extreme", 21), "g1");
     }
 
     #[test]
