@@ -229,6 +229,15 @@ const PERF_MODS: &[PerfModDef] = &[
         advanced: false,
     },
     PerfModDef {
+        slug: "lightspeedre",
+        name: "LightSpeedRe 光速版",
+        summary: "启动优化：缓存并并行化整合包加载时的资源与文件读取，作者称可缩短 48%–71% 启动时间（Forge 1.20.1 / NeoForge 1.21.1 等）。",
+        group: "startup",
+        loaders: &["fabric", "forge", "neoforge"],
+        detect_ids: &["lightspeed"],
+        advanced: false,
+    },
+    PerfModDef {
         slug: "badoptimizations",
         name: "BadOptimizations",
         summary: "杂项渲染与逻辑微优化，和 Sodium 系列互补。",

@@ -5584,7 +5584,7 @@ const OPT_PRESET_NAMES = {
 };
 const OPT_GROUP_LABELS = {
   render: '渲染', logic: '逻辑 / CPU', memory: '内存', network: '网络',
-  misc: '综合', advanced: '进阶',
+  misc: '综合', startup: '启动', advanced: '进阶',
 };
 const OPT_STATUS_LABELS = {
   installed: '已安装', available: '可安装', incompatible: '当前版本不适用', unavailable: '查询失败',
@@ -8162,7 +8162,7 @@ function setAppMode(mode) {
 }
 
 function updateModeVersion() {
-  const v = String(state.launcherVersion || '0.10.8').replace(/^v/i, '');
+  const v = String(state.launcherVersion || '0.10.9').replace(/^v/i, '');
   const title = document.querySelector('.status-bar .app-title');
   if (title) title.textContent = `MC Weather Launcher v${v}`;
   const el = document.getElementById('mode-version');

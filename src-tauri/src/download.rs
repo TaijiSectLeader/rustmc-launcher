@@ -79,6 +79,10 @@ pub fn file_sha1(path: &Path) -> Option<String> {
 }
 
 /// 文件是否已完整存在（有校验和时按 SHA-1 判断）。
+///
+/// 启动前供给会把全部依赖库与资源对象过一遍：文件没变过（大小、修改时间与
+/// 上次校验时一致）就直接命中校验缓存，只做一次 stat；只有新增或被改动过的
+/// 文件才真的读盘重新算 SHA-1。
 pub fn file_ok(path: &Path, expected_sha1: &str, expected_size: u64) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
@@ -92,9 +96,16 @@ pub fn file_ok(path: &Path, expected_sha1: &str, expected_size: u64) -> bool {
     if expected_sha1.is_empty() {
         return true;
     }
-    file_sha1(path)
-        .map(|h| h.eq_ignore_ascii_case(expected_sha1))
-        .unwrap_or(false)
+    if crate::verify_cache::matches_expected(path, &meta, expected_sha1) {
+        return true;
+    }
+    match file_sha1(path) {
+        Some(h) if h.eq_ignore_ascii_case(expected_sha1) => {
+            crate::verify_cache::remember(path, &meta, &h);
+            true
+        }
+        _ => false,
+    }
 }
 
 /// 探测远端大小与是否支持分片。
@@ -283,7 +294,10 @@ fn finalize(tmp: &Path, dest: &Path, sha1: &str, size: u64) -> Result<(), String
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    fs::rename(tmp, dest).map_err(|e| format!("落盘失败：{e}"))
+    fs::rename(tmp, dest).map_err(|e| format!("落盘失败：{e}"))?;
+    // 刚校验过的文件直接记进校验缓存，下次启动不必再读一遍。
+    crate::verify_cache::remember_written(dest, sha1);
+    Ok(())
 }
 
 /// 下载一个文件到目标路径（已存在且校验通过时跳过）。

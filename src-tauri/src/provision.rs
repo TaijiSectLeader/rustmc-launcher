@@ -381,27 +381,46 @@ async fn run_jobs(
 
     let mut done = 0usize;
     let mut done_bytes = 0u64;
+    let mut failed = None;
+    // 进度事件按时间节流（约 8 次/秒）：几千个文件命中校验缓存时任务会瞬间完成，
+    // 以前每 3 个文件发一次事件，上千次 IPC 反而比校验本身还慢。
+    let mut last_emit = std::time::Instant::now();
     while let Some(result) = stream.next().await {
-        let (label, size) = result?;
-        done += 1;
-        done_bytes = done_bytes.saturating_add(size);
-        if (done.is_multiple_of(3) || done == total)
-            && let Some(app) = app
-        {
-            let _ = app.emit(
-                "provision-progress",
-                serde_json::json!({
-                    "stage": stage,
-                    "detail": label,
-                    "done": done,
-                    "total": total,
-                    "bytes_done": done_bytes,
-                    "bytes_total": total_bytes,
-                }),
-            );
+        match result {
+            Ok((label, size)) => {
+                done += 1;
+                done_bytes = done_bytes.saturating_add(size);
+                let due = done == total
+                    || last_emit.elapsed() >= std::time::Duration::from_millis(120);
+                if due
+                    && let Some(app) = app
+                {
+                    last_emit = std::time::Instant::now();
+                    let _ = app.emit(
+                        "provision-progress",
+                        serde_json::json!({
+                            "stage": stage,
+                            "detail": label,
+                            "done": done,
+                            "total": total,
+                            "bytes_done": done_bytes,
+                            "bytes_total": total_bytes,
+                        }),
+                    );
+                }
+            }
+            Err(err) => {
+                failed = Some(err);
+                break;
+            }
         }
     }
-    Ok(())
+    // 本轮校验过哪些文件统一记进校验缓存，下次启动只做 stat。
+    crate::verify_cache::flush();
+    match failed {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 /// 把一组加载器 profile 的 libraries 预取到指定根目录。
@@ -751,9 +770,11 @@ fn split_legacy_args(raw: &str) -> Vec<String> {
 }
 
 /// 解压原生库 jar 到目录，跳过 `extract.exclude` 指定的前缀。
-fn extract_natives(jar: &Path, dest: &Path, exclude: &[String]) -> Result<(), String> {
+/// 返回本次写出的相对路径，供解压缓存判断文件是否齐全。
+fn extract_natives(jar: &Path, dest: &Path, exclude: &[String]) -> Result<Vec<String>, String> {
     let file = fs::File::open(jar).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    let mut written = Vec::new();
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
         let Some(name) = entry.enclosed_name() else {
@@ -773,8 +794,42 @@ fn extract_natives(jar: &Path, dest: &Path, exclude: &[String]) -> Result<(), St
         let mut buf = Vec::new();
         entry.read_to_end(&mut buf).map_err(|e| e.to_string())?;
         fs::write(&out, buf).map_err(|e| e.to_string())?;
+        written.push(name_str);
     }
-    Ok(())
+    Ok(written)
+}
+
+/// 原生库解压缓存的标记文件内容。
+#[derive(serde::Serialize, serde::Deserialize)]
+struct NativesStamp {
+    /// 原生库 jar 列表（路径、大小、修改时间、排除列表）的指纹。
+    source: String,
+    /// 上次解压出的文件（相对 natives 目录）。
+    files: Vec<String>,
+}
+
+fn mtime_nanos(meta: &fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
+/// 原生库解压来源的指纹：jar 被替换（大小或修改时间变化）或列表变化都会变。
+fn natives_source(native_jars: &[(PathBuf, Vec<String>)]) -> String {
+    let mut out = String::from("v1\n");
+    for (jar, exclude) in native_jars {
+        let (len, mtime) = fs::metadata(jar)
+            .map(|m| (m.len(), mtime_nanos(&m)))
+            .unwrap_or((0, 0));
+        out.push_str(&format!(
+            "{}\t{len}\t{mtime}\t{}\n",
+            jar.to_string_lossy(),
+            exclude.join(",")
+        ));
+    }
+    out
 }
 
 /// 供给指定实例的全部依赖，返回启动所需信息。
@@ -1004,10 +1059,34 @@ pub async fn provision_with_session(
         }
     }
 
-    // 3. 解压原生库。
+    // 3. 解压原生库。jar 没变、上次解压出的文件也都还在时直接跳过，
+    //    不必每次启动都把 dll/so 重新写一遍（Windows 上还会触发杀毒扫描）。
     fs::create_dir_all(&natives_dir).map_err(|e| e.to_string())?;
-    for (jar, exclude) in &native_jars {
-        extract_natives(jar, &natives_dir, exclude)?;
+    if !native_jars.is_empty() {
+        let stamp_path = natives_dir.join(".mcw-natives.json");
+        let source = natives_source(&native_jars);
+        let stamped = fs::read_to_string(&stamp_path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<NativesStamp>(&text).ok())
+            .is_some_and(|stamp| {
+                stamp.source == source
+                    && stamp
+                        .files
+                        .iter()
+                        .all(|rel| natives_dir.join(rel).is_file())
+            });
+        if !stamped {
+            let mut files = Vec::new();
+            for (jar, exclude) in &native_jars {
+                files.extend(extract_natives(jar, &natives_dir, exclude)?);
+            }
+            files.sort();
+            files.dedup();
+            let stamp = NativesStamp { source, files };
+            if let Ok(text) = serde_json::to_string(&stamp) {
+                let _ = fs::write(&stamp_path, text);
+            }
+        }
     }
 
     // 4. classpath：客户端 jar 在前，其余库按版本 JSON 顺序。
@@ -1217,6 +1296,52 @@ mod tests {
                 "800"
             ]
         );
+    }
+
+    #[test]
+    fn natives_source_changes_when_jar_changes() {
+        let dir = std::env::temp_dir().join(format!("mcw-nstatus-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let jar = dir.join("n.jar");
+        fs::write(&jar, b"one").unwrap();
+        let jars = vec![(jar.clone(), vec!["META-INF/".to_string()])];
+        let a = natives_source(&jars);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&jar, b"two-two").unwrap();
+        let b = natives_source(&jars);
+        assert_ne!(a, b, "jar 大小/修改时间变化后指纹必须变化");
+        assert_eq!(b, natives_source(&jars), "没变化时指纹应稳定");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 本机实测用：连续供给两次，第一次是冷缓存（逐个 SHA-1），第二次应命中缓存。
+    /// 需要本机已下载对应实例，默认忽略。
+    #[test]
+    #[ignore = "本机实测用，需要已下载实例"]
+    fn bench_provision_cache() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let session = crate::accounts::Session {
+                name: "Bench".into(),
+                uuid: crate::accounts::offline_uuid("Bench"),
+                access_token: "offline".into(),
+                user_type: "legacy".into(),
+                auth_server: String::new(),
+            };
+            let version = std::env::var("MCW_BENCH_INSTANCE")
+                .unwrap_or_else(|_| "1.20.1-forge-47.4.29".to_string());
+            let t = std::time::Instant::now();
+            provision_with_session(&version, &session, None)
+                .await
+                .expect("首次供给失败");
+            println!("provision cold: {:?}", t.elapsed());
+            let t = std::time::Instant::now();
+            provision_with_session(&version, &session, None)
+                .await
+                .expect("二次供给失败");
+            println!("provision warm: {:?}", t.elapsed());
+        });
     }
 
     /// 端到端拉取一个真实版本的完整依赖，校验 classpath 与资源落盘。

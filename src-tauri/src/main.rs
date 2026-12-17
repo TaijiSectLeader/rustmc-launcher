@@ -42,6 +42,7 @@ mod secret;
 mod server;
 mod system;
 mod update;
+mod verify_cache;
 mod versions;
 mod weather;
 
