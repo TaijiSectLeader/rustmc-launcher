@@ -87,12 +87,22 @@ pub async fn launch_version(
     account_id: String,
     options: LaunchOptions,
 ) -> Result<(), String> {
-    let meta = versions::load_instance(&version_id)
-        .ok_or_else(|| "实例不存在，请先下载该版本".to_string())?;
+    crate::diag_log::write(&format!(
+        "[launch] 收到启动请求 version={version_id} account={account_id}"
+    ));
+    let meta = versions::load_instance(&version_id).ok_or_else(|| {
+        crate::diag_log::write(&format!("[launch] 实例不存在：{version_id}"));
+        "实例不存在，请先下载该版本".to_string()
+    })?;
 
     if meta.jar.is_empty() {
+        crate::diag_log::write(&format!("[launch] 实例缺少游戏本体 jar：{version_id}"));
         return Err("该实例尚未安装游戏本体，请先下载对应原版版本".into());
     }
+    crate::diag_log::write(&format!(
+        "[launch] 实例信息 loader={} mc={} java={:?}",
+        meta.local.loader, meta.local.mc_version, meta.local.java
+    ));
 
     let cfg = crate::config::load();
 
@@ -112,7 +122,20 @@ pub async fn launch_version(
     }
 
     // 供给依赖（已下载过的文件会按校验和跳过）。
-    let prov = provision::provision_with_session(&version_id, &session, Some(&app)).await?;
+    crate::diag_log::write("[launch] 开始供给依赖（校验 / 补下载）");
+    let prov = match provision::provision_with_session(&version_id, &session, Some(&app)).await {
+        Ok(prov) => prov,
+        Err(err) => {
+            crate::diag_log::write(&format!("[launch] 供给失败：{err}"));
+            return Err(err);
+        }
+    };
+    crate::diag_log::write(&format!(
+        "[launch] 供给完成 java_major={:?} main_class={} classpath_len={}",
+        prov.java_major,
+        prov.main_class,
+        prov.classpath.len()
+    ));
 
     let required = prov
         .java_major
@@ -211,7 +234,21 @@ pub async fn launch_version(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let mut child = cmd.spawn().map_err(|e| format!("启动进程失败：{e}"))?;
+    crate::diag_log::write(&format!(
+        "[launch] 拉起 Java：{} 参数 {} 个，目录 {}",
+        java.path,
+        cmd.get_args().count(),
+        meta.run_dir().display()
+    ));
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            let msg = format!("启动进程失败：{err}");
+            crate::diag_log::write(&format!("[launch] {msg}"));
+            return Err(msg);
+        }
+    };
+    crate::diag_log::write(&format!("[launch] 游戏进程已拉起 pid={}", child.id()));
 
     // 启动器不再“spawn 完就当成功”：后台等待进程退出，非 0 退出时读日志尾部
     // 做一次可读化诊断，并把结论推给前端弹窗。正常退出（0）不打扰用户。
@@ -225,6 +262,9 @@ pub async fn launch_version(
             Ok(Ok(status)) => status.code(),
             _ => None,
         };
+        crate::diag_log::write(&format!(
+            "[launch] 游戏进程退出 version={monitor_version} code={code:?}"
+        ));
         if code == Some(0) {
             return;
         }

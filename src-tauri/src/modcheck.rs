@@ -599,9 +599,36 @@ pub fn instance_mod_entries(version_id: &str) -> Vec<(String, Vec<String>)> {
 }
 
 /// 扫描实例的 mods 目录并做启动前预检。
+///
+/// 放到阻塞线程池里跑（`async` 命令不会占住主线程）：以前同步命令跑在主线程上，
+/// 模组多或磁盘慢时会把整个界面卡住，表现出来就是点「启动游戏」没有任何反应。
+/// 另外用 `catch_unwind` 兜住 panic：预检只是提示，绝不能阻断启动。
 #[tauri::command]
-pub fn preflight_instance(version_id: String) -> Result<PreflightReport, String> {
-    let meta = crate::versions::load_instance(&version_id)
+pub async fn preflight_instance(version_id: String) -> Result<PreflightReport, String> {
+    crate::diag_log::write(&format!("[preflight] 开始 version={version_id}"));
+    let id = version_id.clone();
+    let joined = tauri::async_runtime::spawn_blocking(move || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| preflight_sync(&id)))
+    })
+    .await;
+    let result = match joined {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => Err("启动前预检异常（已跳过预检）".to_string()),
+        Err(err) => Err(format!("启动前预检任务异常：{err}")),
+    };
+    match &result {
+        Ok(report) => crate::diag_log::write(&format!(
+            "[preflight] 完成 mods={} issues={}",
+            report.mod_count,
+            report.issues.len()
+        )),
+        Err(err) => crate::diag_log::write(&format!("[preflight] 失败：{err}")),
+    }
+    result
+}
+
+fn preflight_sync(version_id: &str) -> Result<PreflightReport, String> {
+    let meta = crate::versions::load_instance(version_id)
         .ok_or_else(|| format!("找不到实例：{version_id}"))?;
     let mods_dir = meta.run_dir().join("mods");
     let mods = scan_mods_dir(&mods_dir);

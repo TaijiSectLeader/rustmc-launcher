@@ -2124,7 +2124,7 @@ dependencies = [
 
 [[package]]
 name = "mc-weather-launcher"
-version = "0.10.9"
+version = "0.10.10"
 dependencies = [
  "aes-gcm",
  "anyhow",

@@ -196,6 +196,22 @@ async function call(cmd, args = {}) {
   }
 }
 
+// 前端诊断日志：排查「点启动没反应」时把关键步骤写到 logs/launcher-diag.log。
+// 写日志失败一律吞掉，绝不影响正常流程。
+function uiDiag(line) {
+  try {
+    const p = invoke('ui_diag', { line: String(line) });
+    if (p && p.catch) p.catch(() => {});
+  } catch (_) { /* 忽略 */ }
+}
+window.addEventListener('error', (e) => {
+  uiDiag(`[ui] JS 异常: ${(e && e.message) || e.type || 'unknown'} @${(e && e.filename) || ''}:${(e && e.lineno) || 0}`);
+});
+window.addEventListener('unhandledrejection', (e) => {
+  const r = e && e.reason;
+  uiDiag(`[ui] 未处理的 Promise 异常: ${(r && (r.message || r)) || 'unknown'}`);
+});
+
 /* ---------------- 动态背景：时段 × 天气 ---------------- */
 // 时段按本地小时判定：早上 5–10 / 中午 11–13 / 下午 14–17 / 晚上 18–4
 function slotOfHour(hour) {
@@ -1136,6 +1152,7 @@ function renderPlay(view) {
           <button class="btn secondary" id="btn-add-account">添加账号</button>
         </div>
         <button class="btn" id="btn-export-log">导出游戏日志</button>
+        <button class="btn secondary" id="btn-diag-log" title="启动没反应时点这里，把内容截图或复制给开发者">启动诊断</button>
 
         <div class="detail-box">
           <div class="detail-title">实例详情</div>
@@ -1220,6 +1237,7 @@ function renderPlay(view) {
     if (!state.selectedInstance) { toast('请先选择实例'); return; }
     openContentManager(state.selectedInstance, 'log');
   };
+  $('#btn-diag-log').onclick = () => openDiagLogViewer();
   hydrateAvatars(view);
   $('#btn-instance-mgr').onclick = openInstanceManager;
   $('#btn-instance-set').onclick = () => openInstanceSettings();
@@ -2033,6 +2051,32 @@ const GAME_LANGUAGES = [
   { code: 'vi_vn', label: 'Tiếng Việt' },
   { code: 'th_th', label: 'ไทย' },
 ];
+
+/* 启动诊断日志查看器：把最近的前后端诊断记录显示出来。 */
+async function openDiagLogViewer() {
+  let text = '';
+  try {
+    text = await invoke('read_ui_log');
+  } catch (err) {
+    text = `读取诊断日志失败：${(err && (err.message || err)) || err}`;
+  }
+  const mask = document.createElement('div');
+  mask.id = 'diag-viewer-mask';
+  mask.className = 'modal-mask';
+  mask.innerHTML = `
+    <div class="modal-card" style="width:min(900px,94vw);max-height:90vh;overflow:hidden;display:flex;flex-direction:column;">
+      <div class="modal-title">启动诊断日志（把这里的内容发给开发者）</div>
+      <div class="modal-body" style="flex:1;min-height:0;">
+        <pre class="log-view">${esc(text)}</pre>
+      </div>
+      <div class="modal-actions">
+        <button class="btn" id="diag-log-close">关闭</button>
+      </div>
+    </div>`;
+  document.body.appendChild(mask);
+  mask.querySelector('#diag-log-close').onclick = () => mask.remove();
+  mask.addEventListener('click', (e) => { if (e.target === mask) mask.remove(); });
+}
 
 // 关闭弹窗并清理遮罩。
 function closeModal() {
@@ -2936,9 +2980,16 @@ function setLaunchProgress(pct, text, active = true) {
 function confirmPreflight(versionId) {
   return new Promise(async (resolve) => {
     let report;
+    uiDiag(`[ui] 预检请求发送 ${versionId}`);
     try {
-      report = await call('preflight_instance', { versionId });
-    } catch (_) {
+      // 预检只是提示：最多等 4 秒，超时/失败都直接继续启动，不能把“点启动”卡死。
+      report = await Promise.race([
+        call('preflight_instance', { versionId }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('预检超时（4 秒）')), 4000)),
+      ]);
+      uiDiag(`[ui] 预检返回 issues=${((report && report.issues) || []).length}`);
+    } catch (err) {
+      uiDiag(`[ui] 预检失败或超时，直接继续启动：${(err && (err.message || err)) || 'unknown'}`);
       resolve(true); // 预检失败不阻断启动
       return;
     }
@@ -2984,15 +3035,25 @@ function confirmPreflight(versionId) {
 }
 
 async function launchSelected() {
-  if (!state.selectedInstance) { toast('请先选择要启动的实例'); return; }
+  uiDiag(`[ui] 点击启动：selected=${state.selectedInstance || '(空)'} launching=${state.launching}`);
+  if (!state.selectedInstance) { toast('请先选择要启动的实例'); uiDiag('[ui] 未选择实例，忽略'); return; }
   // 用户双击、或按钮响应慢时连续点击，都会在这里被拦下；否则会拉起多个游戏进程。
-  if (state.launching) { toast('游戏正在启动，请稍候'); return; }
+  if (state.launching) { toast('游戏正在启动，请稍候'); uiDiag('[ui] 正在启动中，忽略重复点击'); return; }
   if (state.lastLaunchId === state.selectedInstance && Date.now() - state.lastLaunchAt < 4000) {
     toast('该实例刚刚启动，请稍候再试');
+    uiDiag('[ui] 启动冷却中，忽略');
     return;
   }
   // 启动前预检只做提示，不强制拦截；用户可以选择“仍然启动”。
-  if (!(await confirmPreflight(state.selectedInstance))) return;
+  let preflightOk = true;
+  try {
+    preflightOk = await confirmPreflight(state.selectedInstance);
+  } catch (err) {
+    uiDiag(`[ui] 预检流程异常，继续启动：${(err && (err.message || err)) || 'unknown'}`);
+    preflightOk = true;
+  }
+  uiDiag(`[ui] 预检结束，继续=${preflightOk}`);
+  if (!preflightOk) { uiDiag('[ui] 已取消启动'); return; }
   state.launching = true;
   const launchBtn = $('#btn-launch-main');
   if (launchBtn) { launchBtn.disabled = true; launchBtn.textContent = '正在启动…'; }
@@ -3006,12 +3067,14 @@ async function launchSelected() {
   updateTask(taskId, 5, '正在校验依赖…', 'running');
   setLaunchProgress(5, '正在校验依赖，缺失文件会自动下载…', true);
   toast('开始启动游戏；缺失依赖会显示在任务进度中', 4200);
+  uiDiag(`[ui] 调用 launch_version versionId=${versionId} account=${acc ? acc.id : ''}`);
   try {
     await call('launch_version', {
       versionId,
       accountId: acc ? acc.id : '',
       options: {},
     });
+    uiDiag('[ui] launch_version 成功返回');
     state.lastLaunchId = versionId;
     state.lastLaunchAt = Date.now();
     markInstancePlayed(versionId);
@@ -3027,6 +3090,7 @@ async function launchSelected() {
     toast('游戏已启动');
   } catch (err) {
     const msg = typeof err === 'string' ? err : (err && err.message) || '启动失败';
+    uiDiag(`[ui] launch_version 返回错误：${msg}`);
     updateTask(taskId, 0, msg, 'failed');
     delete state.taskChannels.launch;
     state.provisionChannel = '';
@@ -8162,7 +8226,7 @@ function setAppMode(mode) {
 }
 
 function updateModeVersion() {
-  const v = String(state.launcherVersion || '0.10.9').replace(/^v/i, '');
+  const v = String(state.launcherVersion || '0.10.10').replace(/^v/i, '');
   const title = document.querySelector('.status-bar .app-title');
   if (title) title.textContent = `MC Weather Launcher v${v}`;
   const el = document.getElementById('mode-version');

@@ -38,6 +38,7 @@ mod options;
 mod paths;
 mod profile;
 mod provision;
+mod diag_log;
 mod secret;
 mod server;
 mod system;
@@ -102,6 +103,8 @@ pub fn run() {
             import::import_external_game,
             // 启动
             launch::launch_version,
+            diag_log::ui_diag,
+            diag_log::read_ui_log,
             // 实例选项（语言 / 跳过开场提示）
             options::get_instance_options,
             options::save_instance_options,
