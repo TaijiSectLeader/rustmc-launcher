@@ -144,6 +144,7 @@ pub fn run() {
             modpack::install_modpack,
             modpack::inspect_local_modpack,
             modpack::install_local_modpack,
+            modpack::fetch_modpack_url,
             modpack::export_modpack,
             logs::list_instance_logs,
             logs::read_instance_log,

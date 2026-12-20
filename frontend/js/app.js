@@ -733,6 +733,20 @@ async function runTaskJob(job, taskId) {
       }
       break;
     }
+    case 'url_modpack_fetch': {
+      // 先下载并解析整合包，弹出确认窗口；用户点“确认安装”后才会创建实例。
+      state.provisionChannel = 'modpack';
+      let info;
+      try {
+        info = await call('fetch_modpack_url', { url: job.url, taskId });
+      } finally {
+        state.provisionChannel = '';
+      }
+      updateTask(taskId, 100, `已下载并解析：${info.name}（等待确认安装）`, 'done');
+      toast('整合包下载完成，请确认安装信息', 5000);
+      showModpackPreview(info);
+      break;
+    }
     default:
       throw new Error(`未知任务类型：${job.type}`);
   }
@@ -1167,6 +1181,7 @@ function renderPlay(view) {
         <button class="btn secondary" id="btn-instance-set">实例设置</button>
         <button class="btn secondary" id="btn-export-modpack">导出整合包</button>
         <button class="btn secondary" id="btn-local-modpack">安装本地整合包</button>
+        <button class="btn secondary" id="btn-url-modpack">从网址安装整合包</button>
       </aside>
 
       <section class="canvas-col card">
@@ -1246,6 +1261,7 @@ function renderPlay(view) {
     openExportModpackDialog(state.selectedInstance);
   };
   $('#btn-local-modpack').onclick = installLocalModpackDialog;
+  $('#btn-url-modpack').onclick = openUrlModpackDialog;
   $('#btn-content-mgr').onclick = () => {
     if (!state.selectedInstance) { toast('请先选择实例'); return; }
     openContentManager(state.selectedInstance);
@@ -1314,6 +1330,7 @@ async function openInstanceManager() {
           <div class="row" style="margin-bottom:8px;flex-wrap:wrap;">
             <button class="btn secondary" id="btn-scan-others">扫描其他启动器</button>
             <button class="btn" id="mgr-local-modpack" style="width:auto;">安装本地整合包</button>
+            <button class="btn secondary" id="mgr-url-modpack" style="width:auto;">从网址安装整合包</button>
           </div>
           <div id="scan-results" class="mgr-list" style="margin-top:10px;"></div>
         </div>
@@ -1342,6 +1359,10 @@ async function openInstanceManager() {
   mask.querySelector('#mgr-local-modpack').onclick = () => {
     closeModal();
     installLocalModpackDialog();
+  };
+  mask.querySelector('#mgr-url-modpack').onclick = () => {
+    closeModal();
+    openUrlModpackDialog();
   };
 
   const results = mask.querySelector('#scan-results');
@@ -3676,12 +3697,57 @@ const DL_CATEGORIES = [
   { key: 'resourcepack', label: '资源包下载' },
   { key: 'shader', label: '光影下载' },
   { key: 'world', label: '世界下载' },
+  { key: 'url', label: '网址下载' },
 ];
+
+function bindDownloadCatButtons(view) {
+  view.querySelectorAll('.cat-btn').forEach((b) => {
+    b.addEventListener('click', () => {
+      state.dlCategory = b.dataset.cat;
+      state.entries = [];
+      state.dlSelected.clear();
+      // Modrinth 没有世界分类，切到世界时自动改用 CurseForge。
+      if (state.dlCategory === 'world') state.dlSource = 'curseforge';
+      renderDownload(view);
+      // “网址下载”面板不查询平台 API。
+      if (state.dlCategory !== 'url') loadDownloadEntries();
+    });
+  });
+}
 
 function renderDownload(view) {
   const catBtns = DL_CATEGORIES.map((c) =>
     `<button class="cat-btn ${state.dlCategory === c.key ? 'active' : ''}" data-cat="${c.key}">${c.label}</button>`
   ).join('');
+
+  // “网址下载”不是搜索分类：提供一个输入框，下载任意直链的整合包并安装。
+  if (state.dlCategory === 'url') {
+    view.innerHTML = `
+      <div class="dl-layout">
+        <aside class="dl-cats">${catBtns}</aside>
+        <section class="dl-main card">
+          <div class="detail-title" style="margin-bottom:4px;">从自定义网址下载整合包</div>
+          <div class="dim" style="margin-bottom:10px;">粘贴整合包文件的下载直链（http / https），启动器会把整合包下载到本地、解析清单，确认版本与加载器后创建实例。</div>
+          <div class="search-row">
+            <input type="text" id="url-pack-input" placeholder="https://example.com/pack.mrpack 或 .zip" autocomplete="off" spellcheck="false" />
+            <button class="btn" id="url-pack-go" style="width:auto;">下载并检查</button>
+          </div>
+          <div class="dim" id="url-pack-error" style="color:#ff8d8d;min-height:18px;margin-top:4px;"></div>
+          <div class="mgr-list" style="margin-top:6px;">
+            <div class="mgr-row"><div class="mgr-info"><div class="instance-name">支持的格式</div><div class="muted">Modrinth .mrpack · CurseForge .zip · MultiMC / Prism / HMCL 导出的 .zip 整合包</div></div></div>
+            <div class="mgr-row"><div class="mgr-info"><div class="instance-name">注意事项</div><div class="muted">需要填写文件的下载直链；论坛帖子、网盘分享页等网页地址无法直接下载，也不支持需要登录才能下载的链接。</div></div></div>
+          </div>
+        </section>
+      </div>`;
+    bindDownloadCatButtons(view);
+    const input = $('#url-pack-input');
+    const err = $('#url-pack-error');
+    const submit = () => startUrlModpackFetch(input.value, err);
+    $('#url-pack-go').onclick = submit;
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
+    input.addEventListener('input', () => { err.textContent = ''; });
+    return;
+  }
 
   view.innerHTML = `
     <div class="dl-layout">
@@ -3724,17 +3790,7 @@ function renderDownload(view) {
       </section>
     </div>`;
 
-  view.querySelectorAll('.cat-btn').forEach((b) => {
-    b.addEventListener('click', () => {
-      state.dlCategory = b.dataset.cat;
-      state.entries = [];
-      state.dlSelected.clear();
-      // Modrinth 没有世界分类，切到世界时自动改用 CurseForge。
-      if (state.dlCategory === 'world') state.dlSource = 'curseforge';
-      renderDownload(view);
-      loadDownloadEntries();
-    });
-  });
+  bindDownloadCatButtons(view);
   $('#dl-source').onchange = () => {
     state.dlSource = $('#dl-source').value;
     loadDownloadEntries();
@@ -5075,7 +5131,15 @@ async function previewLocalModpack(path) {
     toast(msg, 9000);
     return;
   }
+  showModpackPreview(info, path);
+}
+
+/** 整合包安装前确认窗口：本地文件和网址下载共用同一套预览。 */
+function showModpackPreview(info, installPath) {
   const warnings = (info.warnings || []).map((w) => `<div class="dim" style="color:#f0a35e;">${esc(w)}</div>`).join('');
+  const sourceRow = info.sourceUrl
+    ? `<div class="mgr-row"><div class="mgr-info"><div class="instance-name">来源网址</div><div class="muted path-line" title="${esc(info.sourceUrl)}">${esc(info.sourceUrl)}</div></div></div>`
+    : '';
   const mask = document.createElement('div');
   mask.id = 'modal-mask';
   mask.className = 'modal-mask';
@@ -5087,6 +5151,7 @@ async function previewLocalModpack(path) {
           <div class="mgr-row"><div class="mgr-info"><div class="instance-name">${esc(info.name)} ${esc(info.version || '')}</div><div class="muted">MC ${esc(info.mcVersion || '未声明')} · ${esc(info.loader || 'Vanilla')}${info.loaderVersion ? ' ' + esc(info.loaderVersion) : ''}</div></div></div>
           <div class="mgr-row"><div class="mgr-info"><div class="instance-name">文件清单</div><div class="muted">${info.fileCount} 个下载文件 · 约 ${formatBytes((info.totalSize || 0) + (info.archiveSize || 0))}（含整合包本体）</div></div></div>
           <div class="mgr-row"><div class="mgr-info"><div class="instance-name">覆盖目录</div><div class="muted">${esc(info.contentDirs || '无覆盖文件')}</div></div></div>
+          ${sourceRow}
         </div>
         ${warnings}
         <div class="dim" style="margin-top:8px;">安装会新建一个实例，并自动下载对应 Minecraft、加载器和清单内文件。</div>
@@ -5101,13 +5166,13 @@ async function previewLocalModpack(path) {
   mask.addEventListener('click', (e) => { if (e.target === mask) closeModal(); });
   mask.querySelector('#pack-preview-install').onclick = () => {
     closeModal();
-    installLocalModpackPath(path);
+    installLocalModpackPath(installPath || info.path, info.name);
   };
 }
 
-async function installLocalModpackPath(path) {
+async function installLocalModpackPath(path, displayName = '') {
   if (!path) return;
-  const name = String(path).split(/[\\/]/).pop() || '本地整合包';
+  const name = displayName || String(path).split(/[\\/]/).pop() || '本地整合包';
   enqueueTask(`安装本地整合包 ${name}`, 'modpack', '正在读取整合包…', {
     type: 'local_modpack_install',
     path,
@@ -5118,6 +5183,77 @@ async function installLocalModpackDialog() {
   const path = await pickLocalModpackFile();
   if (!path) return;
   await previewLocalModpack(path);
+}
+
+/* ---------------- 从自定义网址安装整合包 ---------------- */
+/** 校验用户填的网址：只接受 http/https，没写协议时自动补 https；返回 { url } 或 { error }。 */
+function parseUrlPackInput(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return { error: '请输入整合包下载网址' };
+  if (trimmed.length > 4096) return { error: '网址过长，请检查后重试' };
+  const withScheme = trimmed.includes('://') ? trimmed : `https://${trimmed}`;
+  let parsed;
+  try {
+    parsed = new URL(withScheme);
+  } catch (_) {
+    return { error: '网址格式无效，请检查后重试' };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { error: '只支持 http:// 或 https:// 开头的下载网址' };
+  }
+  if (!parsed.hostname) return { error: '网址缺少域名' };
+  return { url: parsed.href };
+}
+
+/** 把网址加入后台任务：先下载到缓存并解析清单，完成后弹出确认安装窗口。 */
+function startUrlModpackFetch(raw, errEl) {
+  const check = parseUrlPackInput(raw);
+  if (check.error) {
+    if (errEl) errEl.textContent = check.error;
+    return false;
+  }
+  if (errEl) errEl.textContent = '';
+  let host = '';
+  try { host = new URL(check.url).hostname; } catch (_) { /* 已校验过，忽略 */ }
+  if (document.getElementById('modal-mask')) closeModal();
+  enqueueTask(`从网址下载整合包${host ? ' · ' + host : ''}`, 'modpack', '下载整合包', {
+    type: 'url_modpack_fetch',
+    url: check.url,
+  });
+  return true;
+}
+
+function openUrlModpackDialog() {
+  const mask = document.createElement('div');
+  mask.id = 'modal-mask';
+  mask.className = 'modal-mask';
+  mask.innerHTML = `
+    <div class="modal-card" style="width:min(620px,94vw);">
+      <div class="modal-title">从网址安装整合包</div>
+      <div class="modal-body">
+        <div class="field">
+          <label>整合包下载直链（http / https）</label>
+          <input type="text" id="url-pack-input" placeholder="https://example.com/pack.mrpack" autocomplete="off" spellcheck="false" />
+        </div>
+        <div class="dim" style="margin-top:8px;">支持 Modrinth <code>.mrpack</code>、CurseForge <code>.zip</code>、MultiMC / Prism / HMCL 导出的 <code>.zip</code> 整合包直链。</div>
+        <div class="dim" style="margin-top:4px;">需要是文件的下载直链（论坛帖子、网盘分享页等网页地址无法直接下载，也不支持需要登录才能下载的链接）。启动器会先下载到本地并解析清单，确认版本和加载器后再创建实例。</div>
+        <div class="dim" id="url-pack-error" style="color:#ff8d8d;min-height:18px;margin-top:8px;"></div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn secondary" id="url-pack-cancel">取消</button>
+        <button class="btn" id="url-pack-go">下载并检查</button>
+      </div>
+    </div>`;
+  document.body.appendChild(mask);
+  const input = mask.querySelector('#url-pack-input');
+  const err = mask.querySelector('#url-pack-error');
+  const submit = () => startUrlModpackFetch(input.value, err);
+  mask.querySelector('#url-pack-cancel').onclick = closeModal;
+  mask.addEventListener('click', (e) => { if (e.target === mask) closeModal(); });
+  mask.querySelector('#url-pack-go').onclick = submit;
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
+  input.addEventListener('input', () => { err.textContent = ''; });
+  setTimeout(() => input.focus(), 30);
 }
 
 /* HMCL 式游戏安装向导：原版 / 加载器在同一个弹窗里选，安装一次完成。 */
@@ -8226,7 +8362,7 @@ function setAppMode(mode) {
 }
 
 function updateModeVersion() {
-  const v = String(state.launcherVersion || '0.10.10').replace(/^v/i, '');
+  const v = String(state.launcherVersion || '0.11.0').replace(/^v/i, '');
   const title = document.querySelector('.status-bar .app-title');
   if (title) title.textContent = `MC Weather Launcher v${v}`;
   const el = document.getElementById('mode-version');

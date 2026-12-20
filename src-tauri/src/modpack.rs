@@ -112,7 +112,7 @@ pub async fn install_modpack_inner(
     .await
 }
 
-/// 本地整合包预览信息：不创建实例、不下载文件，只读清单。
+/// 整合包预览信息：不创建实例、不下载文件，只读清单。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModpackInspect {
@@ -126,27 +126,18 @@ pub struct ModpackInspect {
     pub archive_size: u64,
     pub content_dirs: String,
     pub warnings: Vec<String>,
+    /// 整合包文件的本地路径：本地文件是原路径，网址下载的是缓存路径。
+    /// 前端确认安装时直接把这个路径交回 `install_local_modpack`。
+    pub path: String,
+    /// 整合包来源网址；本地文件为空。
+    pub source_url: String,
 }
 
-/// 预览本地整合包：解析格式、版本、加载器与文件数量，供安装前确认。
-#[tauri::command]
-pub fn inspect_local_modpack(path: String) -> Result<ModpackInspect, String> {
-    let src = PathBuf::from(&path);
-    if !src.is_file() {
-        return Err("整合包文件不存在".into());
-    }
-    let ext = src
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    if ext != "mrpack" && ext != "zip" {
-        return Err(
-            "只支持 Modrinth .mrpack、CurseForge .zip、MultiMC / HMCL 导出的 .zip 整合包".into(),
-        );
-    }
-    let plan = parse_pack(&src)?;
+/// 解析整合包文件并生成预览信息。
+fn inspect_pack(path: &Path, source_url: &str) -> Result<ModpackInspect, String> {
+    let plan = parse_pack(path)?;
     let total_size = plan.files.iter().map(|f| f.size).sum();
-    let archive_size = fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+    let archive_size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let mut warnings = Vec::new();
     if plan.files.is_empty() {
         warnings.push("整合包没有声明需要下载的文件，只包含覆盖配置".into());
@@ -165,7 +156,290 @@ pub fn inspect_local_modpack(path: String) -> Result<ModpackInspect, String> {
         archive_size,
         content_dirs: plan.content_prefixes.join(" / "),
         warnings,
+        path: path.to_string_lossy().into_owned(),
+        source_url: source_url.to_string(),
     })
+}
+
+/// 预览本地整合包：解析格式、版本、加载器与文件数量，供安装前确认。
+#[tauri::command]
+pub fn inspect_local_modpack(path: String) -> Result<ModpackInspect, String> {
+    let src = PathBuf::from(&path);
+    if !src.is_file() {
+        return Err("整合包文件不存在".into());
+    }
+    let ext = src
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext != "mrpack" && ext != "zip" {
+        return Err(
+            "只支持 Modrinth .mrpack、CurseForge .zip、MultiMC / HMCL 导出的 .zip 整合包".into(),
+        );
+    }
+    inspect_pack(&src, "")
+}
+
+/* ---------------- 从自定义网址下载整合包 ---------------- */
+
+/// 自定义网址整合包的大小上限，与本地安装保持一致。
+const MAX_URL_PACK_SIZE: u64 = 2 * 1024 * 1024 * 1024;
+
+/// 规范化用户输入的整合包网址：只接受 http/https，缺少协议时自动补 https。
+fn normalize_modpack_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请输入整合包下载网址".into());
+    }
+    if trimmed.len() > 4096 {
+        return Err("网址过长，请检查后重试".into());
+    }
+    let with_scheme = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+    let url = reqwest::Url::parse(&with_scheme)
+        .map_err(|_| "网址格式无效，请检查后重试".to_string())?;
+    match url.scheme() {
+        "http" | "https" => {}
+        _ => return Err("只支持 http:// 或 https:// 开头的下载网址".into()),
+    }
+    if url.host_str().unwrap_or("").is_empty() {
+        return Err("网址缺少域名".into());
+    }
+    Ok(url.to_string())
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// 把网址路径里的 %XX 解码成可读文件名（不依赖额外的 crate）。
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_digit(bytes[i + 1]), hex_digit(bytes[i + 2]))
+        {
+            out.push(hi * 16 + lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 从网址路径里推断整合包文件名主干与扩展名；没有扩展名时按 zip 处理。
+fn url_pack_names(url: &str) -> (String, String) {
+    let parsed = reqwest::Url::parse(url).ok();
+    let last = parsed
+        .as_ref()
+        .and_then(|u| u.path_segments())
+        .and_then(|mut s| s.next_back())
+        .unwrap_or("");
+    let decoded = percent_decode(last);
+    let trimmed = decoded.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let (stem, ext) = if lower.ends_with(".mrpack") {
+        (&trimmed[..trimmed.len() - ".mrpack".len()], "mrpack")
+    } else if lower.ends_with(".zip") {
+        (&trimmed[..trimmed.len() - ".zip".len()], "zip")
+    } else {
+        (trimmed, "zip")
+    };
+    let stem = stem.trim().trim_matches('.');
+    let stem = if stem.is_empty() {
+        "url-pack".to_string()
+    } else {
+        stem.chars().take(60).collect()
+    };
+    (stem, ext.to_string())
+}
+
+/// 粗略判断文件是不是 zip（所有整合包格式都是 zip，网页/错误页不是）。
+fn zip_head_ok(path: &Path) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 4];
+    matches!(file.read_exact(&mut head), Ok(())) && &head[..2] == b"PK"
+}
+
+/// 清掉某个目标文件残留的分片 / 临时文件（取消或失败时调用）。
+fn cleanup_parts(dest: &Path) {
+    let Some(parent) = dest.parent() else {
+        return;
+    };
+    let Some(stem) = dest.file_stem().map(|s| s.to_string_lossy().into_owned()) else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(&stem) && name.contains(".part") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn fmt_size(bytes: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.2} GB", bytes as f64 / (1024.0 * MB))
+    } else {
+        format!("{:.1} MB", bytes as f64 / MB)
+    }
+}
+
+/// 下载阶段的进度事件：走 `modpack-progress` 通道，带明确百分比和字节数，
+/// 前端任务栏能显示进度条和实时速度。
+fn emit_download(app: Option<&tauri::AppHandle>, done: u64, total: u64) {
+    use tauri::Emitter;
+    let Some(app) = app else {
+        return;
+    };
+    let detail = if total > 0 {
+        format!("{} / {}", fmt_size(done.min(total)), fmt_size(total))
+    } else {
+        format!("已下载 {}", fmt_size(done))
+    };
+    let mut payload = serde_json::json!({
+        "stage": "正在下载整合包",
+        "detail": detail,
+        "bytes_done": done,
+        "bytes_total": total,
+    });
+    if total > 0 {
+        // 下载阶段占 1~45%，后续创建实例 / 安装加载器 / 下载模组接着往回 100% 走。
+        let percent = ((done.min(total) as f64 / total as f64) * 44.0 + 1.0)
+            .clamp(1.0, 45.0)
+            .round();
+        payload["progress"] = serde_json::json!(percent);
+    }
+    let _ = app.emit("modpack-progress", payload);
+}
+
+/// 下载自定义网址上的整合包并解析清单（不创建实例）。
+///
+/// 支持 Modrinth `.mrpack`、CurseForge `.zip`、MultiMC / Prism / HMCL `.zip`
+/// 的任意 http/https 直链。下载到缓存后返回预览信息，前端确认后再调用
+/// `install_local_modpack` 安装，两步之间不会重复下载。
+#[tauri::command]
+pub async fn fetch_modpack_url(
+    app: tauri::AppHandle,
+    url: String,
+    task_id: Option<String>,
+) -> Result<ModpackInspect, String> {
+    crate::cancel::with_task(task_id, fetch_modpack_url_inner(&url, Some(&app))).await
+}
+
+pub async fn fetch_modpack_url_inner(
+    raw_url: &str,
+    app: Option<&tauri::AppHandle>,
+) -> Result<ModpackInspect, String> {
+    let url = normalize_modpack_url(raw_url)?;
+    let client = crate::download::http_client()?;
+    emit(app, "正在连接下载源", 0, 1, "");
+
+    // 先探测远端大小：既用于大小上限，也用于下载进度。部分网盘直链不支持
+    // Range 探测，失败时仍然继续下载（进度退化为“已下载 x MB”）。
+    let total = match crate::download::probe(&client, &url).await {
+        Ok(meta) => {
+            if meta.size > MAX_URL_PACK_SIZE {
+                return Err("整合包超过 2GB，已停止下载".into());
+            }
+            meta.size
+        }
+        Err(e) => {
+            if crate::cancel::is_cancel_error(&e) {
+                return Err(e);
+            }
+            0
+        }
+    };
+    crate::cancel::check()?;
+
+    let cache = crate::paths::root_dir().join("cache").join("custom");
+    fs::create_dir_all(&cache).map_err(|e| format!("创建整合包缓存目录失败：{e}"))?;
+    let (stem, ext) = url_pack_names(&url);
+    let archive = cache.join(format!(
+        "{}-{}.{ext}",
+        safe_component(&stem, "url-pack"),
+        short_hash(&url)
+    ));
+
+    // 同一个网址之前下载过、文件大小和 zip 头都对得上时直接复用，避免重复下载。
+    let cached_size = fs::metadata(&archive).map(|m| m.len()).unwrap_or(0);
+    let cached_ok = cached_size > 0
+        && zip_head_ok(&archive)
+        && (total == 0 || cached_size == total)
+        && parse_pack(&archive).is_ok();
+    if cached_ok {
+        emit(app, "使用已下载的整合包缓存", 1, 1, "");
+    } else {
+        if archive.exists() {
+            let _ = fs::remove_file(&archive);
+        }
+        let threads = crate::config::load().file_threads();
+        emit_download(app, 0, total);
+        let download = crate::download::fetch_to_file(&client, &url, &archive, "", total, threads);
+        tokio::pin!(download);
+        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(300));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let result: Result<(), String> = loop {
+            tokio::select! {
+                r = &mut download => break r,
+                _ = ticker.tick() => {
+                    if let Err(e) = crate::cancel::check() {
+                        break Err(e);
+                    }
+                    let done = fs::metadata(&archive)
+                        .map(|m| m.len())
+                        .unwrap_or(0)
+                        .max(crate::download::partial_bytes(&archive));
+                    emit_download(app, done, total);
+                }
+            }
+        };
+        if let Err(e) = result {
+            cleanup_parts(&archive);
+            let _ = fs::remove_file(&archive);
+            if crate::cancel::is_cancel_error(&e) {
+                return Err(e);
+            }
+            return Err(format!("整合包下载失败：{e}"));
+        }
+    }
+
+    // 防止网页 / 错误页 / 登录页被当成整合包。
+    if !zip_head_ok(&archive) {
+        let _ = fs::remove_file(&archive);
+        return Err("下载到的不是 zip 整合包（可能是网页、错误页或需要登录的链接），请确认填写的是 .mrpack / .zip 整合包的下载直链".into());
+    }
+    let size = fs::metadata(&archive).map(|m| m.len()).unwrap_or(0);
+    if size > MAX_URL_PACK_SIZE {
+        let _ = fs::remove_file(&archive);
+        return Err("整合包超过 2GB，已停止下载".into());
+    }
+    // 把字节进度补到 100%，任务栏就不会停在“0 B / 515 B”。
+    emit_download(app, size, size);
+    emit(app, "正在解析整合包清单", 1, 1, "");
+    let inspect = inspect_pack(&archive, &url)?;
+    emit(app, "整合包下载完成，等待确认安装", 1, 1, "");
+    Ok(inspect)
 }
 
 /// 从本地文件安装整合包。支持 Modrinth `.mrpack` 与 CurseForge `.zip`。
@@ -1994,5 +2268,71 @@ mod tests {
             "HD_U_I5_pre4"
         );
         assert_eq!(normalize_optifine_version("HD_U_I5", "1.20.1"), "HD_U_I5");
+    }
+
+    #[test]
+    fn custom_url_normalization() {
+        assert_eq!(
+            normalize_modpack_url("  https://cdn.example.com/pack.mrpack  ").unwrap(),
+            "https://cdn.example.com/pack.mrpack"
+        );
+        // 缺少协议时自动补 https
+        assert_eq!(
+            normalize_modpack_url("example.com/files/pack.zip").unwrap(),
+            "https://example.com/files/pack.zip"
+        );
+        // 允许 http（自建下载站 / 局域网）
+        assert!(normalize_modpack_url("http://192.168.1.5/pack.zip").is_ok());
+        for bad in [
+            "",
+            "   ",
+            "ftp://example.com/pack.zip",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https://",
+        ] {
+            assert!(
+                normalize_modpack_url(bad).is_err(),
+                "应拒绝无效网址：{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_url_pack_names() {
+        assert_eq!(
+            url_pack_names("https://cdn.example.com/files/Create%20Pack%20v1.2.mrpack?download=1"),
+            ("Create Pack v1.2".to_string(), "mrpack".to_string())
+        );
+        assert_eq!(
+            url_pack_names("https://example.com/a/b/MyPack.ZIP"),
+            ("MyPack".to_string(), "zip".to_string())
+        );
+        assert_eq!(
+            url_pack_names("https://example.com/download?id=123"),
+            ("download".to_string(), "zip".to_string())
+        );
+        assert_eq!(
+            url_pack_names("https://example.com/"),
+            ("url-pack".to_string(), "zip".to_string())
+        );
+    }
+
+    #[test]
+    fn custom_url_zip_head_detection() {
+        let dir = std::env::temp_dir().join(format!(
+            "mc-url-ziphead-{}-{}",
+            std::process::id(),
+            crate::versions::chrono_like_now_reexport()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_file = dir.join("good.zip");
+        make_test_zip(&zip_file, &[("manifest.json", "{}")]);
+        assert!(zip_head_ok(&zip_file), "真实 zip 应通过");
+        let html_file = dir.join("bad.zip");
+        std::fs::write(&html_file, "<!DOCTYPE html><html>404</html>").unwrap();
+        assert!(!zip_head_ok(&html_file), "网页不应被当成整合包");
+        assert!(!zip_head_ok(&dir.join("missing.zip")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
