@@ -1,0 +1,982 @@
+//! 启动器音乐播放器后端：扫描系统 / 自定义音乐文件夹、读取标签封面与歌词。
+//!
+//! 音频解码与播放交给前端 WebView 的 `<audio>`：后端在本机 `127.0.0.1` 的随机端口上
+//! 启动一个只读、带随机令牌的 HTTP 流媒体服务（支持 Range 请求），把扫描到的音乐文件
+//! 提供给 `<audio>` 播放。这样不依赖各平台 WebView 对自定义协议播放媒体文件的差异
+//! （Linux 的 WebKitGTK / GStreamer 无法直接播放 Tauri 的 `asset://` 地址）。
+//! 后端还负责：
+//! - 默认音乐目录：系统音乐文件夹（`dirs::audio_dir()`，找不到时回落到 `~/Music`）；
+//! - 递归扫描音频文件并用 lofty 读取标题 / 歌手 / 专辑 / 时长 / 是否有歌词；
+//! - 读取同目录同名 `.lrc`（支持 UTF-8 / UTF-16 / GBK 编码与多时间戳）或内嵌歌词；
+//! - 懒加载歌曲封面（data URL）。
+
+use std::fs;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
+use std::time::Duration;
+
+use base64::Engine as _;
+use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::tag::{ItemKey, Tag};
+use rand::Rng as _;
+use serde::Serialize;
+
+const AUDIO_EXTS: &[&str] = &["mp3", "flac", "wav", "ogg", "oga", "m4a", "aac", "opus"];
+const MAX_TRACKS: usize = 3000;
+const MAX_DEPTH: usize = 6;
+const MAX_LRC_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_EMBEDDED_LYRICS_BYTES: usize = 2 * 1024 * 1024;
+const MAX_COVER_BYTES: usize = 8 * 1024 * 1024;
+
+
+/// 本机音频 HTTP 服务：只监听 127.0.0.1 随机端口，只允许读取已扫描音乐目录内的音频文件。
+struct AudioServer {
+    port: u16,
+    token: String,
+    roots: RwLock<Vec<PathBuf>>,
+}
+
+static AUDIO_SERVER: OnceLock<Option<AudioServer>> = OnceLock::new();
+
+fn audio_server() -> Option<&'static AudioServer> {
+    AUDIO_SERVER
+        .get_or_init(|| {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).ok()?;
+            let port = listener.local_addr().ok()?.port();
+            let mut token_bytes = [0u8; 16];
+            rand::rng().fill_bytes(&mut token_bytes);
+            let token = hex::encode(token_bytes);
+            std::thread::Builder::new()
+                .name("music-audio-http".into())
+                .spawn(move || {
+                    for stream in listener.incoming().flatten() {
+                        std::thread::spawn(move || {
+                            let _ = handle_audio_client(stream);
+                        });
+                    }
+                })
+                .ok()?;
+            Some(AudioServer {
+                port,
+                token,
+                roots: RwLock::new(Vec::new()),
+            })
+        })
+        .as_ref()
+}
+
+impl AudioServer {
+    fn track_url(&self, canonical: &Path) -> String {
+        let hex_path = hex::encode(canonical.to_string_lossy().as_bytes());
+        format!("http://127.0.0.1:{}/audio/{}/{}", self.port, self.token, hex_path)
+    }
+
+    fn allow_root(&self, dir: &Path) {
+        let Ok(canon) = fs::canonicalize(dir) else {
+            return;
+        };
+        let mut roots = self.roots.write().unwrap_or_else(|e| e.into_inner());
+        if !roots.iter().any(|r| r == &canon) {
+            roots.push(canon);
+        }
+    }
+
+    fn is_allowed(&self, canonical: &Path) -> bool {
+        let roots = self.roots.read().unwrap_or_else(|e| e.into_inner());
+        roots.iter().any(|root| canonical.starts_with(root))
+    }
+}
+
+fn audio_mime(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .as_deref()
+    {
+        Some("mp3") => "audio/mpeg",
+        Some("flac") => "audio/flac",
+        Some("wav") => "audio/wav",
+        Some("ogg") | Some("oga") => "audio/ogg",
+        Some("m4a") => "audio/mp4",
+        Some("aac") => "audio/aac",
+        Some("opus") => "audio/ogg",
+        _ => "application/octet-stream",
+    }
+}
+
+/// 解析 `Range: bytes=...` 请求头，返回闭区间 `(start, end)`。
+/// 支持 `bytes=start-`、`bytes=start-end`、`bytes=-suffix`；非法或越界返回 None。
+fn parse_range(header: Option<&str>, total: u64) -> Option<(u64, u64)> {
+    if total == 0 {
+        return None;
+    }
+    let spec = header?.trim().strip_prefix("bytes=")?;
+    let spec = spec.split(',').next().unwrap_or("").trim();
+    let (a, b) = spec.split_once('-')?;
+    let a = a.trim();
+    let b = b.trim();
+    if a.is_empty() {
+        let n = b.parse::<u64>().ok()?;
+        if n == 0 {
+            return None;
+        }
+        let start = total.saturating_sub(n);
+        return Some((start, total - 1));
+    }
+    let start = a.parse::<u64>().ok()?;
+    if start >= total {
+        return None;
+    }
+    let end = if b.is_empty() {
+        total - 1
+    } else {
+        b.parse::<u64>().ok()?.min(total - 1)
+    };
+    if end < start {
+        return None;
+    }
+    Some((start, end))
+}
+
+fn respond_text(stream: &mut TcpStream, status: u16, body: &str) -> std::io::Result<()> {
+    let reason = match status {
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        503 => "Service Unavailable",
+        _ => "Error",
+    };
+    let resp = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(resp.as_bytes())
+}
+
+fn handle_audio_client(mut stream: TcpStream) -> std::io::Result<()> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    loop {
+        let n = stream.read(&mut tmp)?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 16 * 1024 {
+            break;
+        }
+    }
+    let req = String::from_utf8_lossy(&buf);
+    let mut lines = req.split("\r\n");
+    let first = lines.next().unwrap_or("");
+    let mut parts = first.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    if method != "GET" && method != "HEAD" {
+        return respond_text(&mut stream, 405, "Method Not Allowed");
+    }
+    let Some(server) = audio_server() else {
+        return respond_text(&mut stream, 503, "Service Unavailable");
+    };
+    let Some(rest) = target.strip_prefix("/audio/") else {
+        return respond_text(&mut stream, 404, "Not Found");
+    };
+    let (token, hex_path) = rest.split_once('/').unwrap_or(("", ""));
+    if token.is_empty() || token != server.token {
+        return respond_text(&mut stream, 403, "Forbidden");
+    }
+    let Some(path) = hex::decode(hex_path)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .map(PathBuf::from)
+    else {
+        return respond_text(&mut stream, 400, "Bad Request");
+    };
+    let Ok(canon) = fs::canonicalize(&path) else {
+        return respond_text(&mut stream, 404, "Not Found");
+    };
+    if !is_audio_path(&canon) || !server.is_allowed(&canon) {
+        return respond_text(&mut stream, 403, "Forbidden");
+    }
+    let Ok(meta) = fs::metadata(&canon) else {
+        return respond_text(&mut stream, 404, "Not Found");
+    };
+    let total = meta.len();
+    if total == 0 {
+        return respond_text(&mut stream, 404, "Not Found");
+    }
+    let range_header = lines
+        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+        .and_then(|l| l.split_once(':'))
+        .map(|(_, v)| v.trim().to_string());
+    let (start, end, partial) = match parse_range(range_header.as_deref(), total) {
+        Some((s, e)) => (s, e, true),
+        None if range_header.is_some() => {
+            let resp = format!(
+                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            return stream.write_all(resp.as_bytes());
+        }
+        None => (0, total - 1, false),
+    };
+    let len = end - start + 1;
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\nConnection: close\r\nCache-Control: no-store\r\n",
+        if partial { 206 } else { 200 },
+        if partial { "Partial Content" } else { "OK" },
+        audio_mime(&canon)
+    );
+    if partial {
+        head.push_str(&format!("Content-Range: bytes {start}-{end}/{total}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes())?;
+    if method == "HEAD" {
+        return Ok(());
+    }
+    let mut file = fs::File::open(&canon)?;
+    file.seek(SeekFrom::Start(start))?;
+    let mut remaining = len;
+    let mut io_buf = vec![0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = remaining.min(io_buf.len() as u64) as usize;
+        let n = file.read(&mut io_buf[..want])?;
+        if n == 0 {
+            break;
+        }
+        stream.write_all(&io_buf[..n])?;
+        remaining -= n as u64;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MusicFolderInfo {
+    pub dir: String,
+    pub exists: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MusicTrack {
+    pub path: String,
+    pub file_name: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration_ms: u64,
+    pub has_lyrics: bool,
+    /// lrc / embedded / 空
+    pub lyrics_source: String,
+    pub ext: String,
+    /// 本机音乐流媒体地址（仅 127.0.0.1，带随机令牌）
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MusicLibrary {
+    pub dir: String,
+    pub is_default: bool,
+    pub exists: bool,
+    pub tracks: Vec<MusicTrack>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LyricLine {
+    pub time_ms: Option<u64>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MusicLyrics {
+    /// lrc / embedded / none
+    pub source: String,
+    pub synced: bool,
+    pub lines: Vec<LyricLine>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub album: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+}
+
+/// 系统音乐文件夹（Linux 走 XDG MUSIC，macOS 为 ~/Music，Windows 为「音乐」已知文件夹）。
+pub fn system_music_dir() -> PathBuf {
+    dirs::audio_dir()
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| dirs::home_dir().map(|h| h.join("Music")))
+        .unwrap_or_else(|| PathBuf::from("Music"))
+}
+
+fn expand_tilde(raw: &str) -> PathBuf {
+    let raw = raw.trim();
+    if raw == "~" {
+        return dirs::home_dir().unwrap_or_else(|| PathBuf::from(raw));
+    }
+    if let (Some(rest), Some(home)) = (
+        raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")),
+        dirs::home_dir(),
+    ) {
+        return home.join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+/// 解析实际使用的音乐目录：传入 dir > 配置里的 music_dir > 系统音乐文件夹。
+fn resolve_music_dir(raw: Option<&str>) -> PathBuf {
+    if let Some(custom) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        return expand_tilde(custom);
+    }
+    let cfg = crate::config::load();
+    let custom = cfg.music_dir.trim();
+    if !custom.is_empty() {
+        return expand_tilde(custom);
+    }
+    system_music_dir()
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    norm(a) == norm(b)
+}
+
+fn is_audio_path(path: &Path) -> bool {
+    path.extension()
+        .map(|e| {
+            let ext = e.to_string_lossy().to_lowercase();
+            AUDIO_EXTS.iter().any(|a| *a == ext)
+        })
+        .unwrap_or(false)
+}
+
+/// 给前端展示的默认音乐文件夹。
+#[tauri::command]
+pub fn music_default_dir() -> MusicFolderInfo {
+    let dir = system_music_dir();
+    MusicFolderInfo {
+        exists: dir.is_dir(),
+        dir: dir.to_string_lossy().to_string(),
+    }
+}
+
+/// 扫描音乐库。`dir` 为空时读取配置里的自定义目录，再回落到系统音乐文件夹。
+#[tauri::command]
+pub async fn music_scan(
+    app: tauri::AppHandle,
+    dir: Option<String>,
+) -> Result<MusicLibrary, String> {
+    let _ = app;
+    let resolved = resolve_music_dir(dir.as_deref());
+    let is_default = same_path(&resolved, &system_music_dir());
+    if let Some(server) = audio_server() {
+        server.allow_root(&resolved);
+    }
+    let display = resolved.to_string_lossy().to_string();
+    tauri::async_runtime::spawn_blocking(move || scan_dir(&resolved, &display, is_default))
+        .await
+        .map_err(|e| format!("音乐扫描失败：{e}"))?
+}
+
+fn scan_dir(dir: &Path, display: &str, is_default: bool) -> Result<MusicLibrary, String> {
+    let mut library = MusicLibrary {
+        dir: display.to_string(),
+        is_default,
+        exists: dir.is_dir(),
+        tracks: Vec::new(),
+        truncated: false,
+    };
+    if !dir.exists() {
+        return Ok(library);
+    }
+    if !dir.is_dir() {
+        return Err(format!("音乐目录不是文件夹：{display}"));
+    }
+
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    'walk: while let Some((current, depth)) = stack.pop() {
+        let Ok(reader) = fs::read_dir(&current) else {
+            continue;
+        };
+        let mut entries: Vec<PathBuf> = reader.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for path in entries {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if name.starts_with('.') {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                if depth < MAX_DEPTH {
+                    stack.push((path, depth + 1));
+                }
+            } else if meta.is_file() && is_audio_path(&path) {
+                if files.len() >= MAX_TRACKS {
+                    library.truncated = true;
+                    break 'walk;
+                }
+                files.push(path);
+            }
+        }
+    }
+    files.sort_by_key(|p| p.to_string_lossy().to_lowercase());
+
+    for path in files {
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let stem = path
+            .file_stem()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| file_name.clone());
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let parent_album = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let meta = read_track_meta(&path);
+
+        let lrc = find_lrc(&path);
+        let (has_lyrics, lyrics_source) = if lrc.is_some() {
+            (true, "lrc".to_string())
+        } else if meta.has_embedded_lyrics {
+            (true, "embedded".to_string())
+        } else {
+            (false, String::new())
+        };
+
+        let url = audio_server()
+            .map(|server| {
+                let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                server.track_url(&canon)
+            })
+            .unwrap_or_default();
+        library.tracks.push(MusicTrack {
+            path: path.to_string_lossy().to_string(),
+            file_name,
+            title: meta.title.unwrap_or(stem),
+            artist: meta.artist.unwrap_or_default(),
+            album: meta.album.unwrap_or(parent_album),
+            duration_ms: meta.duration_ms,
+            has_lyrics,
+            lyrics_source,
+            ext,
+            url,
+        });
+    }
+    Ok(library)
+}
+
+#[derive(Default)]
+struct TrackMeta {
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+    duration_ms: u64,
+    has_embedded_lyrics: bool,
+}
+
+fn read_track_meta(path: &Path) -> TrackMeta {
+    let mut info = TrackMeta::default();
+    let Ok(tagged) = lofty::read_from_path(path) else {
+        return info;
+    };
+    info.duration_ms = tagged.properties().duration().as_millis() as u64;
+    let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) else {
+        return info;
+    };
+    info.title = tag_string(tag, &[ItemKey::TrackTitle]);
+    info.artist = tag_string(tag, &[ItemKey::TrackArtist, ItemKey::AlbumArtist]);
+    info.album = tag_string(tag, &[ItemKey::AlbumTitle]);
+    info.has_embedded_lyrics = tag_string(tag, &[ItemKey::Lyrics, ItemKey::UnsyncLyrics])
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    info
+}
+
+fn tag_string(tag: &Tag, keys: &[ItemKey]) -> Option<String> {
+    for key in keys {
+        if let Some(value) = tag.get_string(*key) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 找与音频同目录、同名的 `.lrc`（扩展名与文件名比较不区分大小写）。
+fn find_lrc(audio: &Path) -> Option<PathBuf> {
+    let parent = audio.parent()?;
+    let stem = audio.file_stem()?.to_string_lossy().to_lowercase();
+    let reader = fs::read_dir(parent).ok()?;
+    for entry in reader.flatten() {
+        let path = entry.path();
+        let is_lrc = path
+            .extension()
+            .map(|e| e.to_string_lossy().eq_ignore_ascii_case("lrc"))
+            .unwrap_or(false);
+        if !is_lrc || !path.is_file() {
+            continue;
+        }
+        let file_stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if file_stem == stem {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn read_lrc_file(lrc: &Path) -> Option<MusicLyrics> {
+    let meta = fs::metadata(lrc).ok()?;
+    if meta.len() > MAX_LRC_BYTES {
+        return None;
+    }
+    let bytes = fs::read(lrc).ok()?;
+    let parsed = parse_lyrics(&decode_text(&bytes), "lrc");
+    (!parsed.lines.is_empty()).then_some(parsed)
+}
+
+fn read_embedded_lyrics(audio: &Path) -> Option<MusicLyrics> {
+    let tagged = lofty::read_from_path(audio).ok()?;
+    let tag = tagged.primary_tag().or_else(|| tagged.first_tag())?;
+    for key in [ItemKey::Lyrics, ItemKey::UnsyncLyrics] {
+        let Some(text) = tag.get_string(key) else { continue };
+        if text.trim().is_empty() || text.len() > MAX_EMBEDDED_LYRICS_BYTES {
+            continue;
+        }
+        let parsed = parse_lyrics(text, "embedded");
+        if !parsed.lines.is_empty() {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+/// 读取歌曲歌词：优先同目录同名 `.lrc`，其次音频标签里的内嵌歌词。
+#[tauri::command]
+pub fn music_lyrics(path: String) -> Result<MusicLyrics, String> {
+    let audio = PathBuf::from(&path);
+    if !audio.is_file() {
+        return Err("歌曲文件不存在".into());
+    }
+    if let Some(parsed) = find_lrc(&audio).and_then(|lrc| read_lrc_file(&lrc)) {
+        return Ok(parsed);
+    }
+    if let Some(parsed) = read_embedded_lyrics(&audio) {
+        return Ok(parsed);
+    }
+    Ok(MusicLyrics {
+        source: "none".into(),
+        ..Default::default()
+    })
+}
+
+/// 懒加载歌曲内嵌封面，返回 data URL；没有封面返回 None。
+#[tauri::command]
+pub fn music_cover(path: String) -> Result<Option<String>, String> {
+    let audio = PathBuf::from(&path);
+    if !audio.is_file() {
+        return Err("歌曲文件不存在".into());
+    }
+    let Ok(tagged) = lofty::read_from_path(&audio) else {
+        return Ok(None);
+    };
+    let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) else {
+        return Ok(None);
+    };
+    let Some(picture) = tag.pictures().first() else {
+        return Ok(None);
+    };
+    let data = picture.data();
+    if data.is_empty() || data.len() > MAX_COVER_BYTES {
+        return Ok(None);
+    }
+    let mime = sniff_image_mime(data)
+        .or_else(|| {
+            picture
+                .mime_type()
+                .map(|m| m.as_str().to_string())
+                .filter(|m| m.starts_with("image/"))
+        })
+        .unwrap_or_else(|| "image/jpeg".into());
+    let encoded = base64::engine::general_purpose::STANDARD.encode(data);
+    Ok(Some(format!("data:{mime};base64,{encoded}")))
+}
+
+fn sniff_image_mime(data: &[u8]) -> Option<String> {
+    if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg".into())
+    } else if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png".into())
+    } else if data.starts_with(b"GIF8") {
+        Some("image/gif".into())
+    } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        Some("image/webp".into())
+    } else {
+        None
+    }
+}
+
+/// 解码歌词文件：UTF-8（带 / 不带 BOM）、UTF-16 BOM，出错时按 GB18030（兼容 GBK/GB2312）。
+pub(crate) fn decode_text(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(&bytes[3..]).into_owned();
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        return encoding_rs::UTF_16LE.decode(&bytes[2..]).0.into_owned();
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        return encoding_rs::UTF_16BE.decode(&bytes[2..]).0.into_owned();
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_string(),
+        Err(_) => encoding_rs::GB18030.decode(bytes).0.into_owned(),
+    }
+}
+
+/// 解析 `[mm:ss]` / `[mm:ss.xx]` / `[hh:mm:ss.xx]` 时间标签。
+fn parse_time_tag(tag: &str) -> Option<u64> {
+    let tag = tag.trim();
+    let parts: Vec<&str> = tag.split(':').collect();
+    if parts.len() < 2 || parts.len() > 3 {
+        return None;
+    }
+    let (hours, minutes_part, seconds_part) = match parts.len() {
+        2 => (0u64, parts[0], parts[1]),
+        3 => (parts[0].parse::<u64>().ok()?, parts[1], parts[2]),
+        _ => return None,
+    };
+    let minutes = minutes_part.parse::<u64>().ok()?;
+    let (sec_str, frac) = match seconds_part.split_once('.') {
+        Some((sec, frac)) => (sec, Some(frac)),
+        None => (seconds_part, None),
+    };
+    let seconds = sec_str.parse::<u64>().ok()?;
+    let mut ms = 0u64;
+    if let Some(frac) = frac {
+        if frac.is_empty() || !frac.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let mut digits: String = frac.chars().take(3).collect();
+        while digits.len() < 3 {
+            digits.push('0');
+        }
+        ms = digits.parse::<u64>().ok()?;
+    }
+    Some(((hours * 60 + minutes) * 60 + seconds) * 1000 + ms)
+}
+
+/// 去掉增强型 LRC 里的逐字时间标签，例如 `<00:12.30>`。
+fn strip_enhanced_timestamps(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('<') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after
+            .find('>')
+            .filter(|&end| parse_time_tag(&after[..end]).is_some())
+        {
+            rest = &after[end + 1..];
+            continue;
+        }
+        out.push('<');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 解析 LRC / 纯文本歌词。多条时间戳展开为多行；相同时间戳的原文与翻译合并为一行。
+pub(crate) fn parse_lyrics(text: &str, source: &str) -> MusicLyrics {
+    let text = text.trim_start_matches('\u{feff}');
+    let mut offset_ms: i64 = 0;
+    let mut title = None;
+    let mut artist = None;
+    let mut album = None;
+    let mut by = None;
+    let mut entries: Vec<(i64, String)> = Vec::new();
+    let mut plain: Vec<String> = Vec::new();
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut rest = line;
+        let mut times: Vec<u64> = Vec::new();
+        while let Some(stripped) = rest.strip_prefix('[') {
+            let Some(end) = stripped.find(']') else {
+                break;
+            };
+            let tag = &stripped[..end];
+            if let Some(ms) = parse_time_tag(tag) {
+                times.push(ms);
+                rest = &stripped[end + 1..];
+                continue;
+            }
+            if let Some((key, value)) = tag.split_once(':') {
+                let k = key.trim().to_ascii_lowercase();
+                let v = value.trim();
+                match k.as_str() {
+                    "offset" => {
+                        if let Ok(n) = v.parse::<i64>() {
+                            offset_ms = n;
+                        }
+                    }
+                    "ti" => {
+                        if !v.is_empty() {
+                            title = Some(v.to_string());
+                        }
+                    }
+                    "ar" => {
+                        if !v.is_empty() {
+                            artist = Some(v.to_string());
+                        }
+                    }
+                    "al" => {
+                        if !v.is_empty() {
+                            album = Some(v.to_string());
+                        }
+                    }
+                    "by" => {
+                        if !v.is_empty() {
+                            by = Some(v.to_string());
+                        }
+                    }
+                    _ => break,
+                }
+                rest = &stripped[end + 1..];
+                continue;
+            }
+            break;
+        }
+        let body = strip_enhanced_timestamps(rest).trim().to_string();
+        if times.is_empty() {
+            if !body.is_empty() {
+                plain.push(body);
+            }
+        } else if !body.is_empty() {
+            for t in times {
+                entries.push((t as i64, body.clone()));
+            }
+        }
+    }
+
+    let base = MusicLyrics {
+        source: source.to_string(),
+        title,
+        artist,
+        album,
+        by,
+        ..Default::default()
+    };
+
+    if entries.is_empty() {
+        return MusicLyrics {
+            lines: plain
+                .into_iter()
+                .map(|text| LyricLine {
+                    time_ms: None,
+                    text,
+                })
+                .collect(),
+            ..base
+        };
+    }
+
+    entries.sort_by_key(|(t, _)| *t);
+    let mut merged: Vec<(u64, String)> = Vec::new();
+    for (t, body) in entries {
+        let adjusted = (t - offset_ms).max(0) as u64;
+        if let Some(last) = merged.iter_mut().find(|(lt, _)| *lt == adjusted) {
+            if !last.1.split('\n').any(|line| line == body) {
+                last.1.push('\n');
+                last.1.push_str(&body);
+            }
+        } else {
+            merged.push((adjusted, body));
+        }
+    }
+    MusicLyrics {
+        synced: true,
+        lines: merged
+            .into_iter()
+            .map(|(time_ms, text)| LyricLine {
+                time_ms: Some(time_ms),
+                text,
+            })
+            .collect(),
+        ..base
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lrc_parses_timestamps_offset_and_translation() {
+        let text = "[ti:测试歌曲]\n[ar:歌手]\n[offset:500]\n[00:01.00]第一句\n[00:01.00]First line\n[00:05.5][00:10.250]<00:05.50>第二句 <00:05.80>加强\n[00:12]第三句";
+        let parsed = parse_lyrics(text, "lrc");
+        assert_eq!(parsed.source, "lrc");
+        assert!(parsed.synced);
+        assert_eq!(parsed.title.as_deref(), Some("测试歌曲"));
+        assert_eq!(parsed.artist.as_deref(), Some("歌手"));
+        assert_eq!(parsed.lines.len(), 4);
+        assert_eq!(parsed.lines[0].time_ms, Some(500));
+        assert_eq!(parsed.lines[0].text, "第一句\nFirst line");
+        assert_eq!(parsed.lines[1].time_ms, Some(5000));
+        assert_eq!(parsed.lines[1].text, "第二句 加强");
+        assert_eq!(parsed.lines[2].time_ms, Some(9750));
+        assert_eq!(parsed.lines[3].time_ms, Some(11500));
+        assert_eq!(parsed.lines[3].text, "第三句");
+    }
+
+    #[test]
+    fn lrc_plain_text_and_bracket_lyrics() {
+        let parsed = parse_lyrics("没有时间戳的歌词\n[副歌]\n第二行", "embedded");
+        assert!(!parsed.synced);
+        assert_eq!(parsed.source, "embedded");
+        assert_eq!(parsed.lines.len(), 3);
+        assert_eq!(parsed.lines[0].time_ms, None);
+        assert_eq!(parsed.lines[0].text, "没有时间戳的歌词");
+        assert_eq!(parsed.lines[1].text, "[副歌]");
+    }
+
+    #[test]
+    fn decodes_gbk_and_bom_text() {
+        assert_eq!(decode_text(&[0xC4, 0xE3, 0xBA, 0xC3]), "你好");
+        assert_eq!(decode_text(&[0xEF, 0xBB, 0xBF, b'a', b'b']), "ab");
+        assert_eq!(decode_text(&[0xFF, 0xFE, b'A', 0, b'B', 0]), "AB");
+    }
+
+    #[test]
+    fn scan_library_finds_songs_and_lrc() {
+        let dir = std::env::temp_dir().join(format!("mcw-music-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("album")).unwrap();
+        fs::write(dir.join("Song A.wav"), b"RIFF").unwrap();
+        fs::write(dir.join("Song A.lrc"), "[00:01.00]你好").unwrap();
+        fs::write(dir.join("album").join("b.mp3"), b"ID3").unwrap();
+        fs::write(dir.join("readme.txt"), b"x").unwrap();
+        let lib = scan_dir(&dir, &dir.to_string_lossy(), true).unwrap();
+        assert!(lib.exists);
+        assert_eq!(lib.tracks.len(), 2);
+        let a = lib
+            .tracks
+            .iter()
+            .find(|t| t.file_name == "Song A.wav")
+            .unwrap();
+        assert_eq!(a.title, "Song A");
+        assert_eq!(a.artist, "");
+        assert!(a.has_lyrics);
+        assert_eq!(a.lyrics_source, "lrc");
+        assert_eq!(a.ext, "wav");
+        let b = lib
+            .tracks
+            .iter()
+            .find(|t| t.file_name == "b.mp3")
+            .unwrap();
+        assert_eq!(b.album, "album");
+        assert!(!b.has_lyrics);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_missing_dir_reports_not_exists() {
+        let missing = std::env::temp_dir().join("mcw-music-not-exist-xyz");
+        let lib = scan_dir(&missing, "x", false).unwrap();
+        assert!(!lib.exists);
+        assert!(lib.tracks.is_empty());
+    }
+
+    #[test]
+    fn range_parser_handles_common_forms() {
+        assert_eq!(parse_range(Some("bytes=0-"), 100), Some((0, 99)));
+        assert_eq!(parse_range(Some("bytes=10-19"), 100), Some((10, 19)));
+        assert_eq!(parse_range(Some("bytes=90-200"), 100), Some((90, 99)));
+        assert_eq!(parse_range(Some("bytes=-10"), 100), Some((90, 99)));
+        assert_eq!(parse_range(Some("bytes=100-"), 100), None);
+        assert_eq!(parse_range(Some("bytes=20-10"), 100), None);
+        assert_eq!(parse_range(Some("items=0-1"), 100), None);
+        assert_eq!(parse_range(None, 100), None);
+        assert_eq!(parse_range(Some("bytes=0-"), 0), None);
+    }
+
+    #[test]
+    fn audio_mime_maps_extensions() {
+        assert_eq!(audio_mime(Path::new("a.MP3")), "audio/mpeg");
+        assert_eq!(audio_mime(Path::new("a.flac")), "audio/flac");
+        assert_eq!(audio_mime(Path::new("a.ogg")), "audio/ogg");
+        assert_eq!(audio_mime(Path::new("a.m4a")), "audio/mp4");
+        assert_eq!(audio_mime(Path::new("a.txt")), "application/octet-stream");
+    }
+
+    #[test]
+    fn local_server_streams_range_with_token() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("mcw-music-http-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let file = dir.join("tone.mp3");
+        let data: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        fs::write(&file, &data).unwrap();
+        let server = audio_server().expect("audio server");
+        server.allow_root(&dir);
+        let url = server.track_url(&fs::canonicalize(&file).unwrap());
+        let addr = url.strip_prefix("http://").unwrap().split('/').next().unwrap().to_string();
+        let path = format!("/{}", url.splitn(4, '/').nth(3).unwrap());
+
+        let mut stream = TcpStream::connect(&addr).unwrap();
+        write!(stream, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=100-199\r\n\r\n").unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 206 Partial Content"), "{text}");
+        assert!(text.contains("Content-Range: bytes 100-199/4096"));
+        assert!(text.contains("Content-Type: audio/mpeg"));
+        let body_start = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        assert_eq!(&resp[body_start..], &data[100..200]);
+
+        // 错误令牌被拒绝
+        let mut bad = TcpStream::connect(&addr).unwrap();
+        let bad_path = path.replace(&server.token, "bad");
+        write!(bad, "GET {bad_path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+        let mut bad_resp = Vec::new();
+        bad.read_to_end(&mut bad_resp).unwrap();
+        assert!(String::from_utf8_lossy(&bad_resp).starts_with("HTTP/1.1 403"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

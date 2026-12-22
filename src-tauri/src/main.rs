@@ -33,6 +33,7 @@ mod mirror;
 mod modcheck;
 mod model;
 mod modpack;
+mod music;
 mod optimize;
 mod options;
 mod paths;
@@ -166,6 +167,11 @@ pub fn run() {
             // AI
             ai::ai_chat,
             ai::ai_config_status,
+            // 音乐播放器
+            music::music_default_dir,
+            music::music_scan,
+            music::music_lyrics,
+            music::music_cover,
             // 联机
             lan::lan_ensure_started,
             lan::lan_runtime,

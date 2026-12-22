@@ -71,6 +71,9 @@ pub struct AppConfig {
     /// 内存默认策略版本：v2（0.10.8）起初始堆默认 0（按需），旧配置启动时迁移一次。
     #[serde(default)]
     pub memory_policy_v2: bool,
+    /// 音乐播放器的音乐文件夹；留空则读取系统音乐文件夹（`~/Music`、`C:\\Users\\...\\Music` 等）。
+    #[serde(default)]
+    pub music_dir: String,
 }
 
 fn default_optimize_preset() -> String {
@@ -111,6 +114,7 @@ impl Default for AppConfig {
             optimize_game_auto: false,
             optimize_game_preset: default_optimize_preset(),
             memory_policy_v2: true,
+            music_dir: String::new(),
         }
     }
 }
