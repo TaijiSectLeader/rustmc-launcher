@@ -313,10 +313,20 @@ async fn fetch_version_json_with_mirror(
     Err(last_err)
 }
 
+/// Windows 下不能用作文件夹名的保留设备名。
+const WINDOWS_RESERVED_NAMES: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
 /// 校验用户填写的实例名。
 ///
-/// 规则与 HMCL 一致但更严格：只允许英文字母、数字、空格、`-`、`_`，
-/// 首尾必须是字母或数字（不能是空格或符号），长度 1–64。
+/// 规则：
+/// - 只允许英文（ASCII）字符，长度 1–64；
+/// - **开头和结尾**必须是英文字母或数字，不能是空格或特殊符号；
+/// - 中间允许常见特殊符号（如 `.`、`+`、`(`、`)`、`&`、`!` 等）和空格，
+///   因为这些名字会直接作为实例目录名，只拒绝文件夹名不允许的字符
+///   `\ / : * ? " < > |`、控制字符以及 Windows 保留设备名。
 pub fn validate_instance_name(raw: &str) -> Result<String, String> {
     let name = raw.trim();
     if name.is_empty() {
@@ -326,23 +336,34 @@ pub fn validate_instance_name(raw: &str) -> Result<String, String> {
         return Err("实例名最多 64 个字符".into());
     }
     for ch in name.chars() {
-        if ch.is_ascii_alphanumeric() || ch == ' ' || ch == '-' || ch == '_' {
-            continue;
+        if !ch.is_ascii() {
+            return Err("实例名必须是英文，不能用中文或其他语言".into());
         }
-        if ch.is_ascii() {
+        if ch.is_ascii_control() {
+            return Err("实例名不能包含控制字符".into());
+        }
+        if matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
             return Err(format!(
-                "实例名不能包含「{ch}」，只能用英文字母、数字、空格、- 和 _"
+                "实例名不能包含「{ch}」，这些字符不能用在文件夹名里"
             ));
         }
-        return Err("实例名必须是英文，不能用中文或其他语言".into());
     }
     let first = name.chars().next().unwrap_or(' ');
     let last = name.chars().last().unwrap_or(' ');
     if !first.is_ascii_alphanumeric() {
-        return Err("实例名开头必须是英文字母或数字，不能是空格、- 或 _".into());
+        return Err("实例名开头必须是英文字母或数字，不能是空格或特殊符号".into());
     }
     if !last.is_ascii_alphanumeric() {
-        return Err("实例名结尾必须是英文字母或数字，不能是空格、- 或 _".into());
+        return Err("实例名结尾必须是英文字母或数字，不能是空格或特殊符号".into());
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim()
+        .to_ascii_uppercase();
+    if WINDOWS_RESERVED_NAMES.contains(&stem.as_str()) {
+        return Err(format!("「{name}」是 Windows 保留名称，不能用作实例名"));
     }
     Ok(name.to_string())
 }
@@ -752,5 +773,48 @@ mod tests {
             meta.run_dir(),
             PathBuf::from("/tmp/prism/instances/fabric/minecraft")
         );
+    }
+
+    #[test]
+    fn instance_name_allows_symbols_in_middle_but_not_at_ends() {
+        // 中间可以有特殊符号，首尾必须是英文字母或数字
+        for ok in [
+            "My Pack (1.20.1) v2",
+            "1.20.1-Forge+OptiFine",
+            "Create & [Test] v1",
+            "Pack.v2",
+            "A_B-C D",
+            "1.20.1",
+        ] {
+            assert_eq!(validate_instance_name(ok).unwrap(), *ok, "应允许：{ok}");
+        }
+        let too_long = "a".repeat(65);
+        for bad in [
+            "",
+            "   ",
+            "(Pack)",
+            ".Pack",
+            "Pack!",
+            "My Pack (1.20.1)",
+            "Create & [Test]!",
+            "-Pack",
+            "_Pack",
+            "Pack_",
+            "包 (1)",
+            "Pack: 1",
+            "Pack/1",
+            "Pack\\1",
+            "Pack*1",
+            "Pack?1",
+            "Pack\"1",
+            "Pack<1",
+            "Pack>1",
+            "Pack|1",
+            "CON",
+            "nul.txt",
+            too_long.as_str(),
+        ] {
+            assert!(validate_instance_name(bad).is_err(), "应拒绝：{bad:?}");
+        }
     }
 }

@@ -5267,15 +5267,26 @@ const GAME_LOADER_OPTIONS = [
   { value: 'optifine', label: 'OptiFine' },
 ];
 
-/** 实例名规则，与后端 validate_instance_name 保持一致。 */
+/** Windows 下不能用作文件夹名的保留设备名。 */
+const WINDOWS_RESERVED_NAMES = new Set([
+  'CON', 'PRN', 'AUX', 'NUL',
+  ...Array.from({ length: 9 }, (_, i) => `COM${i + 1}`),
+  ...Array.from({ length: 9 }, (_, i) => `LPT${i + 1}`),
+]);
+
+/** 实例名规则，与后端 validate_instance_name 保持一致：中间允许特殊符号，只有开头和结尾必须是英文字母或数字。 */
 function instanceNameError(raw) {
   const v = String(raw || '').trim();
   if (!v) return '实例名不能为空';
   if (v.length > 64) return '实例名最多 64 个字符';
   if (/[^\x20-\x7e]/.test(v)) return '实例名必须是英文，不能用中文或其他语言';
-  if (/[^A-Za-z0-9 _-]/.test(v)) return '只能用英文字母、数字、空格、- 和 _';
-  if (!/^[A-Za-z0-9]/.test(v)) return '开头必须是英文字母或数字，不能是空格或符号';
-  if (!/[A-Za-z0-9]$/.test(v)) return '结尾必须是英文字母或数字，不能是空格或符号';
+  const bad = v.match(/[\\/:*?"<>|]/);
+  if (bad) return `实例名不能包含「${bad[0]}」，这些字符不能用在文件夹名里`;
+  if (!/^[A-Za-z0-9]/.test(v)) return '开头必须是英文字母或数字，不能是空格或特殊符号';
+  if (!/[A-Za-z0-9]$/.test(v)) return '结尾必须是英文字母或数字，不能是空格或特殊符号';
+  if (WINDOWS_RESERVED_NAMES.has(v.split('.')[0].trim().toUpperCase())) {
+    return `「${v}」是 Windows 保留名称，不能用作实例名`;
+  }
   return '';
 }
 
@@ -5305,7 +5316,7 @@ async function openGameInstallDialog(versionId, trigger) {
               <input type="text" id="game-install-name" maxlength="64" autocomplete="off" spellcheck="false" style="flex:1;min-width:0;" />
               <button class="btn secondary" id="game-install-name-reset" style="width:auto;flex-shrink:0;" title="恢复默认名称">默认</button>
             </div>
-            <div class="dim" id="game-install-name-hint">只能英文、数字、空格、- 和 _，首尾必须是字母或数字。</div>
+            <div class="dim" id="game-install-name-hint">可包含英文、数字和常见特殊符号，开头和结尾必须是英文字母或数字。</div>
           </div>
         </div>
         <div class="dim" id="game-install-status" style="min-height:20px;"></div>
@@ -5340,7 +5351,7 @@ async function openGameInstallDialog(versionId, trigger) {
   // 校验名称并同步按钮 / 提示；返回错误文案（空串表示通过）。
   const refreshName = () => {
     const err = instanceNameError(nameInput.value);
-    nameHint.textContent = err || '只能英文、数字、空格、- 和 _，首尾必须是字母或数字。';
+    nameHint.textContent = err || '可包含英文、数字和常见特殊符号，开头和结尾必须是英文字母或数字。';
     nameHint.style.color = err ? '#ff8d8d' : '';
     const noLoaderVer = loaderSel.value !== 'vanilla' && !versionSel.value;
     startBtn.disabled = !!err || noLoaderVer || !!status.dataset.blocked;
@@ -8362,7 +8373,7 @@ function setAppMode(mode) {
 }
 
 function updateModeVersion() {
-  const v = String(state.launcherVersion || '0.11.0').replace(/^v/i, '');
+  const v = String(state.launcherVersion || '0.11.1').replace(/^v/i, '');
   const title = document.querySelector('.status-bar .app-title');
   if (title) title.textContent = `MC Weather Launcher v${v}`;
   const el = document.getElementById('mode-version');
