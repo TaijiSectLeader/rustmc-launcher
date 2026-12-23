@@ -8,6 +8,7 @@
 //! - 默认音乐目录：系统音乐文件夹（`dirs::audio_dir()`，找不到时回落到 `~/Music`）；
 //! - 递归扫描音频文件并用 lofty 读取标题 / 歌手 / 专辑 / 时长 / 是否有歌词；
 //! - 读取同目录同名 `.lrc`（支持 UTF-8 / UTF-16 / GBK 编码与多时间戳）或内嵌歌词；
+//! - 本地没有歌词时联网向 LRCLIB 公开歌词库匹配歌词，并缓存到启动器数据目录；
 //! - 懒加载歌曲封面（data URL）。
 
 use std::fs;
@@ -21,7 +22,8 @@ use base64::Engine as _;
 use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::tag::{ItemKey, Tag};
 use rand::Rng as _;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use sha1::{Digest, Sha1};
 
 const AUDIO_EXTS: &[&str] = &["mp3", "flac", "wav", "ogg", "oga", "m4a", "aac", "opus"];
 const MAX_TRACKS: usize = 3000;
@@ -29,6 +31,10 @@ const MAX_DEPTH: usize = 6;
 const MAX_LRC_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_EMBEDDED_LYRICS_BYTES: usize = 2 * 1024 * 1024;
 const MAX_COVER_BYTES: usize = 8 * 1024 * 1024;
+const LRCLIB_SEARCH_URL: &str = "https://lrclib.net/api/search";
+const LRCLIB_USER_AGENT: &str =
+    "MCWeatherLauncher/0.12.1 (https://github.com/TaijiSectLeader/rustmc-launcher)";
+const ONLINE_LYRICS_TIMEOUT: Duration = Duration::from_secs(6);
 
 
 /// 本机音频 HTTP 服务：只监听 127.0.0.1 随机端口，只允许读取已扫描音乐目录内的音频文件。
@@ -289,17 +295,17 @@ pub struct MusicLibrary {
     pub truncated: bool,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LyricLine {
     pub time_ms: Option<u64>,
     pub text: String,
 }
 
-#[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct MusicLyrics {
-    /// lrc / embedded / none
+    /// lrc / embedded / online / none
     pub source: String,
     pub synced: bool,
     pub lines: Vec<LyricLine>,
@@ -583,17 +589,259 @@ fn read_embedded_lyrics(audio: &Path) -> Option<MusicLyrics> {
     None
 }
 
-/// 读取歌曲歌词：优先同目录同名 `.lrc`，其次音频标签里的内嵌歌词。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LrclibItem {
+    #[allow(dead_code)]
+    id: u64,
+    track_name: Option<String>,
+    artist_name: Option<String>,
+    album_name: Option<String>,
+    duration: Option<f64>,
+    #[serde(default)]
+    instrumental: bool,
+    plain_lyrics: Option<String>,
+    synced_lyrics: Option<String>,
+}
+
+/// 在线歌词缓存目录（LRCLIB 搜到的歌词按 文件路径+大小+修改时间 缓存为 JSON）。
+fn online_lyrics_cache_dir() -> PathBuf {
+    let dir = crate::paths::root_dir().join("music_lyrics");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+fn online_lyrics_cache_key(audio: &Path) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(audio.to_string_lossy().as_bytes());
+    if let Ok(meta) = fs::metadata(audio) {
+        hasher.update(meta.len().to_le_bytes());
+        let since = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok());
+        if let Some(since) = since {
+            hasher.update(since.as_nanos().to_le_bytes());
+        }
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn normalize_match_text(value: &str) -> String {
+    let mut out = String::new();
+    for c in value.to_lowercase().chars() {
+        if c.is_alphanumeric() || c > '\u{7f}' {
+            out.push(c);
+        } else if (c.is_whitespace() || c == '-' || c == '_') && !out.ends_with(' ') {
+            out.push(' ');
+        }
+    }
+    out.trim().to_string()
+}
+
+fn artist_matches(track_artist: &str, candidate: &str) -> bool {
+    let track = track_artist.to_lowercase();
+    let cand = candidate.to_lowercase();
+    if track.is_empty() || cand.is_empty() {
+        return false;
+    }
+    if track.contains(&cand) || cand.contains(&track) {
+        return true;
+    }
+    let tokens = |s: &str| -> Vec<String> {
+        s.split([',', '&', ';', '/', '、', '，'])
+            .flat_map(|part| part.split("feat.").map(|p| p.to_string()).collect::<Vec<_>>())
+            .map(|p| p.trim().to_string())
+            .filter(|p| p.len() >= 2)
+            .collect()
+    };
+    let a = tokens(&track);
+    let b = tokens(&cand);
+    a.iter().any(|x| b.iter().any(|y| x == y || x.contains(y) || y.contains(x)))
+}
+
+/// 从 LRCLIB 搜索结果中挑选最匹配当前歌曲的一条，转换为统一歌词结构。
+fn pick_online_lyrics(
+    items: &[LrclibItem],
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_sec: f64,
+) -> Option<MusicLyrics> {
+    let title_norm = normalize_match_text(title);
+    let album_norm = normalize_match_text(album);
+    let mut best: Option<(i32, MusicLyrics)> = None;
+    for item in items {
+        if item.instrumental {
+            continue;
+        }
+        let cand_title_raw = item.track_name.as_deref().unwrap_or("");
+        let cand_title = normalize_match_text(cand_title_raw);
+        let cand_artist = item.artist_name.as_deref().unwrap_or("");
+        let cand_album = item.album_name.as_deref().unwrap_or("");
+        let mut score = 0i32;
+        let title_exact = !title_norm.is_empty() && cand_title == title_norm;
+        let title_related = title_exact
+            || (!title_norm.is_empty()
+                && !cand_title.is_empty()
+                && (cand_title.contains(&title_norm) || title_norm.contains(&cand_title)));
+        if title_exact {
+            score += 24;
+        } else if title_related {
+            score += 12;
+        } else if !title_norm.is_empty() {
+            continue;
+        }
+        if artist_matches(artist, cand_artist) {
+            score += 16;
+        }
+        if !album_norm.is_empty() && normalize_match_text(cand_album) == album_norm {
+            score += 8;
+        }
+        if let Some(d) = item.duration
+            && duration_sec > 0.0
+            && d > 0.0
+        {
+            let diff = (d - duration_sec).abs();
+            if diff <= 2.5 {
+                score += 24;
+            } else if diff <= 5.0 {
+                score += 14;
+            } else if diff <= 10.0 {
+                score += 4;
+            } else if diff > 20.0 {
+                score -= 16;
+            }
+        }
+        let synced_text = item
+            .synced_lyrics
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let plain_text = item
+            .plain_lyrics
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if synced_text.is_some() {
+            score += 10;
+        } else if plain_text.is_none() {
+            continue;
+        }
+        let Some(mut parsed) = synced_text
+            .and_then(|text| {
+                let p = parse_lyrics(text, "online");
+                (!p.lines.is_empty()).then_some(p)
+            })
+            .or_else(|| {
+                plain_text.and_then(|text| {
+                    let p = parse_lyrics(text, "online");
+                    (!p.lines.is_empty()).then_some(p)
+                })
+            })
+        else {
+            continue;
+        };
+        if parsed.title.is_none() {
+            parsed.title = Some(cand_title_raw.trim().to_string());
+        }
+        if parsed.artist.is_none() {
+            parsed.artist = Some(cand_artist.trim().to_string());
+        }
+        if parsed.album.is_none() {
+            parsed.album = Some(cand_album.trim().to_string());
+        }
+        if best.as_ref().is_none_or(|(best_score, _)| score > *best_score) {
+            best = Some((score, parsed));
+        }
+    }
+    best.map(|(_, lyrics)| lyrics)
+}
+
+/// 本地没有歌词时联网搜索 LRCLIB 公开歌词库，并把结果缓存到启动器数据目录。
+async fn fetch_online_lyrics(audio: &Path) -> Option<MusicLyrics> {
+    let cache_file = online_lyrics_cache_dir().join(format!("{}.json", online_lyrics_cache_key(audio)));
+    if let Ok(text) = fs::read_to_string(&cache_file)
+        && let Ok(parsed) = serde_json::from_str::<MusicLyrics>(&text)
+        && parsed.source == "online"
+        && !parsed.lines.is_empty()
+    {
+        return Some(parsed);
+    }
+    let track = read_track_meta(audio);
+    let stem = audio
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let title = track
+        .title
+        .clone()
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| stem.clone());
+    if title.trim().is_empty() {
+        return None;
+    }
+    let artist = track.artist.clone().unwrap_or_default();
+    let album = track.album.clone().unwrap_or_default();
+    let duration_sec = track.duration_ms as f64 / 1000.0;
+    let client = reqwest::Client::builder()
+        .user_agent(LRCLIB_USER_AGENT)
+        .timeout(ONLINE_LYRICS_TIMEOUT)
+        .connect_timeout(Duration::from_secs(4))
+        .build()
+        .ok()?;
+    let mut items: Vec<LrclibItem> = Vec::new();
+    if !artist.trim().is_empty()
+        && let Ok(resp) = client
+            .get(LRCLIB_SEARCH_URL)
+            .query(&[
+                ("track_name", title.as_str()),
+                ("artist_name", artist.as_str()),
+            ])
+            .send()
+            .await
+        && resp.status().is_success()
+    {
+        items = resp.json().await.unwrap_or_default();
+    }
+    if items.is_empty()
+        && let Ok(resp) = client
+            .get(LRCLIB_SEARCH_URL)
+            .query(&[("track_name", title.as_str())])
+            .send()
+            .await
+        && resp.status().is_success()
+    {
+        items = resp.json().await.unwrap_or_default();
+    }
+    let parsed = pick_online_lyrics(&items, &title, &artist, &album, duration_sec)?;
+    if let Ok(json) = serde_json::to_string(&parsed) {
+        let _ = fs::write(&cache_file, json);
+    }
+    Some(parsed)
+}
+
+/// 读取歌曲歌词：优先同目录同名 `.lrc`，其次音频标签里的内嵌歌词，最后联网匹配在线歌词。
 #[tauri::command]
-pub fn music_lyrics(path: String) -> Result<MusicLyrics, String> {
+pub async fn music_lyrics(path: String) -> Result<MusicLyrics, String> {
     let audio = PathBuf::from(&path);
     if !audio.is_file() {
         return Err("歌曲文件不存在".into());
     }
-    if let Some(parsed) = find_lrc(&audio).and_then(|lrc| read_lrc_file(&lrc)) {
+    let audio_local = audio.clone();
+    let local = tauri::async_runtime::spawn_blocking(move || {
+        if let Some(parsed) = find_lrc(&audio_local).and_then(|lrc| read_lrc_file(&lrc)) {
+            return Some(parsed);
+        }
+        read_embedded_lyrics(&audio_local)
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some(parsed) = local {
         return Ok(parsed);
     }
-    if let Some(parsed) = read_embedded_lyrics(&audio) {
+    if let Some(parsed) = fetch_online_lyrics(&audio).await {
         return Ok(parsed);
     }
     Ok(MusicLyrics {
@@ -978,5 +1226,117 @@ mod tests {
         assert!(String::from_utf8_lossy(&bad_resp).starts_with("HTTP/1.1 403"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn sample_item(
+        id: u64,
+        title: &str,
+        artist: &str,
+        album: &str,
+        duration: f64,
+        synced: Option<&str>,
+        plain: Option<&str>,
+    ) -> LrclibItem {
+        LrclibItem {
+            id,
+            track_name: Some(title.into()),
+            artist_name: Some(artist.into()),
+            album_name: Some(album.into()),
+            duration: Some(duration),
+            instrumental: false,
+            plain_lyrics: plain.map(str::to_string),
+            synced_lyrics: synced.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn online_pick_prefers_duration_album_and_synced_lyrics() {
+        let items = vec![
+            sample_item(
+                1,
+                "Bury the Light",
+                "Casey Edwards",
+                "Other Album",
+                900.0,
+                Some("[00:10.00]wrong version"),
+                None,
+            ),
+            sample_item(
+                2,
+                "Bury the Light",
+                "Casey Edwards",
+                "Bury the Light",
+                582.0,
+                Some("[00:56.88] Immortal temptation takes over my mind\n[01:04.64] Condemned\n"),
+                Some("Immortal temptation"),
+            ),
+            sample_item(
+                3,
+                "Bury the Light",
+                "Casey Edwards, Victor Borba",
+                "Bury the Light",
+                581.0,
+                None,
+                Some("Plain only lyric"),
+            ),
+        ];
+        let picked = pick_online_lyrics(
+            &items,
+            "Bury the Light",
+            "Casey Edwards, Victor Borba",
+            "Bury the Light",
+            581.08,
+        )
+        .expect("should pick a match");
+        assert_eq!(picked.source, "online");
+        assert!(picked.synced);
+        assert_eq!(picked.lines.len(), 2);
+        assert_eq!(picked.lines[0].time_ms, Some(56_880));
+        assert_eq!(picked.lines[0].text, "Immortal temptation takes over my mind");
+    }
+
+    #[test]
+    fn online_pick_falls_back_to_plain_and_skips_instrumental() {
+        let mut instr = sample_item(1, "晴天", "周杰伦", "叶惠美", 270.0, None, None);
+        instr.instrumental = true;
+        let plain = sample_item(
+            2,
+            "晴天",
+            "周杰伦",
+            "叶惠美",
+            270.0,
+            None,
+            Some("故事的小黄花\n从出生那年就飘着"),
+        );
+        let picked = pick_online_lyrics(&[instr], "晴天", "周杰伦", "叶惠美", 270.0);
+        assert!(picked.is_none());
+        let picked = pick_online_lyrics(std::slice::from_ref(&plain), "晴天", "周杰伦", "叶惠美", 270.0)
+            .expect("plain lyrics");
+        assert!(!picked.synced);
+        assert_eq!(picked.lines.len(), 2);
+        assert_eq!(picked.lines[0].text, "故事的小黄花");
+    }
+
+    #[test]
+    fn online_pick_rejects_unrelated_title() {
+        let items = vec![sample_item(
+            1,
+            "Completely Different Song",
+            "Nobody",
+            "Nothing",
+            100.0,
+            Some("[00:01.00]hello"),
+            None,
+        )];
+        assert!(pick_online_lyrics(&items, "Bury the Light", "Casey Edwards", "", 581.0).is_none());
+    }
+
+    #[test]
+    fn artist_matching_handles_multi_artist_fields() {
+        assert!(artist_matches("Casey Edwards, Victor Borba", "Casey Edwards"));
+        assert!(artist_matches("Casey Edwards", "Casey Edwards, Victor Borba"));
+        assert!(artist_matches("周杰伦", "周杰伦"));
+        assert!(!artist_matches("Casey Edwards", "Linkin Park"));
+        assert!(!artist_matches("", "Anyone"));
     }
 }

@@ -8401,7 +8401,7 @@ function setAppMode(mode) {
 }
 
 function updateModeVersion() {
-  const v = String(state.launcherVersion || '0.12.0').replace(/^v/i, '');
+  const v = String(state.launcherVersion || '0.12.1').replace(/^v/i, '');
   const title = document.querySelector('.status-bar .app-title');
   if (title) title.textContent = `MC Weather Launcher v${v}`;
   const el = document.getElementById('mode-version');
@@ -8695,7 +8695,7 @@ function renderMusic(view) {
         </div>
         <input id="music-search" class="music-search" type="search" placeholder="搜索歌曲、歌手或专辑…" value="${esc(m.query)}" autocomplete="off" />
         <div id="music-track-list" class="music-track-list"></div>
-        <div class="music-lib-foot">支持 mp3 / flac / wav / ogg / m4a / aac / opus。歌词优先读取歌曲同目录的同名 .lrc 文件，也支持内嵌歌词。</div>
+        <div class="music-lib-foot">支持 mp3 / flac / wav / ogg / m4a / aac / opus。歌词优先读取歌曲同目录的同名 .lrc 文件和内嵌歌词，本地没有时自动联网匹配在线歌词。</div>
       </aside>
       <section class="music-stage">
         <div class="card music-now" id="music-now">
@@ -8891,19 +8891,20 @@ function renderMusicLyricsDom() {
   const badge = document.getElementById('music-lyrics-src');
   if (!box) return;
   if (m.lyricsLoading) {
-    box.innerHTML = '<div class="music-lyrics-empty">正在读取歌词…</div>';
+    box.innerHTML = '<div class="music-lyrics-empty">正在读取歌词（本地没有时会自动联网匹配）…</div>';
     if (badge) badge.textContent = '读取中…';
     return;
   }
   const lyrics = m.lyrics;
   if (!lyrics || !Array.isArray(lyrics.lines) || !lyrics.lines.length) {
-    box.innerHTML = '<div class="music-lyrics-empty">暂无歌词\n将同名 .lrc 文件放在歌曲所在文件夹，或使用带内嵌歌词的音频文件。</div>';
+    box.innerHTML = '<div class="music-lyrics-empty">暂无歌词\n未找到同名 .lrc 或内嵌歌词，在线歌词库也没有匹配到；可以把同名 .lrc 文件放到歌曲所在文件夹。</div>';
     if (badge) badge.textContent = '暂无歌词';
     return;
   }
   if (badge) {
     if (lyrics.source === 'lrc') badge.textContent = '本地 .lrc';
     else if (lyrics.source === 'embedded') badge.textContent = '内嵌歌词';
+    else if (lyrics.source === 'online') badge.textContent = '在线歌词';
     else badge.textContent = lyrics.synced ? '同步歌词' : '纯文本歌词';
   }
   const synced = !!lyrics.synced;
