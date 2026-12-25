@@ -1905,7 +1905,7 @@ fn content_dir(kind: &str, run_dir: &Path) -> Result<PathBuf, String> {
 }
 
 /// 清理平台返回的文件名，禁止路径分隔符和 `..`。
-fn safe_file_name(raw: &str, fallback: &str) -> String {
+pub(crate) fn safe_file_name(raw: &str, fallback: &str) -> String {
     let base = Path::new(raw)
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())

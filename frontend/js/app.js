@@ -68,6 +68,16 @@ const state = {
     seq: 0,
     pendingRestore: '',
     lastErrorToast: 0,
+    // 在线搜歌与下载
+    onlineMode: false,
+    platform: 'netease',
+    onlineQuery: '',
+    onlineResults: [],
+    onlineSearched: false,
+    onlineLoading: false,
+    onlineError: '',
+    onlineSeq: 0,
+    onlineDownloading: {},
   },
   // 启动防抖：避免连续点击拉起多个游戏实例
   launching: false,
@@ -109,6 +119,14 @@ const state = {
     lastRole: '',
   },
 };
+
+// 记住上次选择的在线音乐平台。
+try {
+  const savedMusicPlatform = localStorage.getItem('mcw.music.platform');
+  if (['netease', 'kuwo', 'kugou'].includes(savedMusicPlatform)) {
+    state.music.platform = savedMusicPlatform;
+  }
+} catch (_) { /* 忽略本地存储不可用 */ }
 
 /* ---------------- 账号头像 ---------------- */
 // 后端返回 data URL，按账号 id 缓存在内存里，避免每次重绘都读盘/联网。
@@ -1329,6 +1347,7 @@ async function openInstanceManager() {
       </div>
       <div class="mgr-actions">
         <button class="btn secondary btn-sm" data-manage="${esc(v.id)}">管理内容</button>
+        <button class="btn secondary btn-sm" data-maps="${esc(v.id)}">地图管理</button>
         <button class="btn secondary btn-sm" data-logs="${esc(v.id)}">日志</button>
         <button class="btn secondary btn-sm" data-settings="${esc(v.id)}">实例设置</button>
         <button class="btn secondary btn-sm" data-export="${esc(v.id)}">导出整合包</button>
@@ -1339,7 +1358,7 @@ async function openInstanceManager() {
   mask.id = 'modal-mask';
   mask.className = 'modal-mask';
   mask.innerHTML = `
-    <div class="modal-card" style="width:min(720px,92vw);max-height:86vh;overflow:auto;">
+    <div class="modal-card" style="width:min(780px,94vw);max-height:86vh;overflow:auto;">
       <div class="modal-title">实例管理</div>
       <div class="modal-body">
         <div>
@@ -1371,6 +1390,9 @@ async function openInstanceManager() {
   mask.addEventListener('click', (e) => { if (e.target === mask) close(); });
   mask.querySelectorAll('[data-manage]').forEach((btn) => {
     btn.onclick = () => openContentManager(btn.dataset.manage);
+  });
+  mask.querySelectorAll('[data-maps]').forEach((btn) => {
+    btn.onclick = () => openMapManager(btn.dataset.maps);
   });
   mask.querySelectorAll('[data-logs]').forEach((btn) => {
     btn.onclick = () => openContentManager(btn.dataset.logs, 'log');
@@ -1533,6 +1555,7 @@ async function openContentManager(instanceId, initialKind = 'mod') {
           ${tabs.map(([k, label]) => `<button class="btn secondary btn-sm" data-kind="${k}">${label}</button>`).join('')}
           <button class="btn secondary btn-sm" id="content-diagnose" style="margin-left:auto;">诊断最近日志</button>
           <button class="btn secondary btn-sm" id="content-open-dir">打开文件夹</button>
+          <button class="btn secondary btn-sm hidden" id="content-map-manager">地图管理</button>
         </div>
         <div class="content-tools">
           <button class="btn secondary btn-sm" id="content-import">导入文件</button>
@@ -1697,7 +1720,9 @@ async function openContentManager(instanceId, initialKind = 'mod') {
       ? '可拖拽 .jar 到这里；多选后支持批量启用/禁用/删除'
       : kind === 'resourcepack' || kind === 'shader'
         ? '可拖拽 .zip 到这里；多选后支持批量删除'
-        : '这个分类不支持本地文件导入';
+        : kind === 'world'
+          ? '存档请用右上角「地图管理」导入 / 导出 / 重命名 / 删除'
+          : '这个分类不支持本地文件导入';
 
     const available = isLog() ? [] : updatesForKind();
     const names = new Set(available.map((u) => u.name));
@@ -1728,6 +1753,11 @@ async function openContentManager(instanceId, initialKind = 'mod') {
       b.className = `btn ${b.dataset.kind === kind ? '' : 'secondary'} btn-sm`;
     });
     mask.querySelector('#content-open-dir').onclick = openDir;
+    const mapMgrBtn = mask.querySelector('#content-map-manager');
+    if (mapMgrBtn) {
+      mapMgrBtn.classList.toggle('hidden', kind !== 'world');
+      mapMgrBtn.onclick = () => openMapManager(instanceId);
+    }
     mask.querySelector('#content-diagnose').onclick = async () => {
       try {
         const diagnosis = await call('diagnose_instance', { versionId: instanceId });
@@ -1851,7 +1881,9 @@ async function openContentManager(instanceId, initialKind = 'mod') {
       const items = await call('list_instance_content', { instanceId, kind });
       currentItems = items;
       const enabledCount = items.filter((x) => x.enabled).length;
-      summary.textContent = `${contentKindLabel(kind)}共 ${items.length} 个${kind === 'mod' ? `，已启用 ${enabledCount} 个` : ''}；禁用 / 删除会直接修改实例目录。`;
+      summary.textContent = kind === 'world'
+        ? `存档共 ${items.length} 个；导入 / 导出 / 重命名请用右上角「地图管理」，这里可以直接删除。`
+        : `${contentKindLabel(kind)}共 ${items.length} 个${kind === 'mod' ? `，已启用 ${enabledCount} 个` : ''}；禁用 / 删除会直接修改实例目录。`;
       const rowHtml = (it) => {
         const size = it.is_dir ? '文件夹' : `${(it.size / 1024 / 1024).toFixed(2)} MB`;
         const update = updates.get(`${kind}:${it.name}`);
@@ -1927,7 +1959,9 @@ async function openContentManager(instanceId, initialKind = 'mod') {
         rowHeight: 104,
         threshold: 80,
         render: rowHtml,
-        emptyHtml: `<div class="muted">这个实例还没有${contentKindLabel(kind)}。${importable() ? '把文件拖进来，或点「导入文件」。' : ''}</div>`,
+        emptyHtml: kind === 'world'
+          ? '<div class="muted">这个实例还没有存档。点右上角「地图管理」导入地图压缩包或世界文件夹。</div>'
+          : `<div class="muted">这个实例还没有${contentKindLabel(kind)}。${importable() ? '把文件拖进来，或点「导入文件」。' : ''}</div>`,
         afterRender: bindRows,
       });
       updateSelectionUi();
@@ -2048,6 +2082,257 @@ async function openContentManager(instanceId, initialKind = 'mod') {
 
   load();
 
+}
+
+/* 地图管理：按实例管理 saves/ 下的世界存档，支持导入 zip/mcworld/文件夹、导出 zip、重命名、删除。 */
+async function openMapManager(instanceId) {
+  const inst = state.localVersions.find((v) => v.id === instanceId);
+  if (!inst) {
+    toast('找不到实例，请先刷新实例列表', 5000);
+    return;
+  }
+  if (document.getElementById('modal-mask')) closeModal();
+
+  const mask = document.createElement('div');
+  mask.id = 'modal-mask';
+  mask.className = 'modal-mask';
+  // 让全局拖拽逻辑识别这个窗口并把 zip/mcworld/文件夹交给地图导入。
+  mask.dataset.contentInstance = instanceId;
+  mask.dataset.contentKind = 'world';
+  mask.dataset.mapManager = '1';
+  mask.innerHTML = `
+    <div class="modal-card" style="width:min(820px,94vw);max-height:88vh;overflow:hidden;display:flex;flex-direction:column;">
+      <div class="modal-title">地图管理 · ${esc(inst.name)}</div>
+      <div class="modal-body" style="flex:1;min-height:0;display:flex;flex-direction:column;">
+        <div class="content-tools" style="flex-wrap:wrap;">
+          <button class="btn btn-sm" id="map-import-zip" type="button" style="width:auto;">导入地图压缩包</button>
+          <button class="btn secondary btn-sm" id="map-import-folder" type="button" style="width:auto;">导入世界文件夹</button>
+          <button class="btn secondary btn-sm" id="map-refresh" type="button" style="width:auto;">刷新</button>
+          <button class="btn secondary btn-sm" id="map-open-dir" type="button" style="width:auto;">打开 saves 文件夹</button>
+        </div>
+        <div class="dim" id="map-path" style="margin-top:8px;word-break:break-all;">地图目录：读取中…</div>
+        <div class="dim" id="map-summary" style="margin:8px 0 6px;">正在读取地图列表…</div>
+        <div class="mgr-list" id="map-list" style="overflow:auto;flex:1;min-height:160px;padding-right:2px;"></div>
+        <div class="dim" style="margin-top:8px;line-height:1.6;">支持导入 <code>.zip</code> / <code>.mcworld</code> 压缩包或带 <code>level.dat</code> 的世界文件夹，也可以把压缩包拖进这个窗口。导出会打包成 zip，传给其他人后可直接再导入。</div>
+      </div>
+      <div class="modal-actions"><button class="btn secondary" id="map-close" type="button">关闭</button></div>
+    </div>`;
+  document.body.appendChild(mask);
+
+  const list = mask.querySelector('#map-list');
+  const summary = mask.querySelector('#map-summary');
+  const pathEl = mask.querySelector('#map-path');
+  let maps = [];
+
+  const gameModeLabel = (mode) => (
+    { survival: '生存', creative: '创造', adventure: '冒险', spectator: '旁观' }[mode] || ''
+  );
+  const fmtMapTime = (sec) => {
+    const n = Number(sec);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    try { return new Date(n * 1000).toLocaleString('zh-CN', { hour12: false }); } catch (_) { return ''; }
+  };
+
+  const renderList = () => {
+    if (!maps.length) {
+      list.innerHTML = '<div class="music-empty">这个实例还没有地图存档。<br>点击上方「导入地图压缩包」或「导入世界文件夹」，也可以把 zip / mcworld 拖进这个窗口。</div>';
+      return;
+    }
+    list.innerHTML = maps.map((m) => {
+      const metaParts = [];
+      if (m.mcVersion) metaParts.push(`MC ${m.mcVersion}`);
+      if (m.gameMode) metaParts.push(gameModeLabel(m.gameMode));
+      if (m.hardcore) metaParts.push('硬核');
+      metaParts.push(formatBytes(m.sizeBytes || 0));
+      metaParts.push(`${m.fileCount || 0} 个文件`);
+      const played = fmtMapTime(m.lastPlayed || m.modified);
+      if (played) metaParts.push(`最近游玩 ${played}`);
+      return `
+      <div class="mgr-row">
+        <div class="mgr-info" style="min-width:0;flex:1;">
+          <div class="instance-name" style="font-size:13px;">${esc(m.name)}</div>
+          <div class="muted">${esc(metaParts.join(' · '))}</div>
+        </div>
+        <div class="mgr-actions">
+          <button class="btn secondary btn-sm" type="button" data-map-export="${esc(m.name)}">导出</button>
+          <button class="btn secondary btn-sm" type="button" data-map-rename="${esc(m.name)}">重命名</button>
+          <button class="btn secondary btn-sm" type="button" data-map-delete="${esc(m.name)}">删除</button>
+        </div>
+      </div>`;
+    }).join('');
+
+    list.querySelectorAll('[data-map-export]').forEach((btn) => {
+      btn.onclick = () => exportMap(btn.dataset.mapExport, btn);
+    });
+    list.querySelectorAll('[data-map-rename]').forEach((btn) => {
+      btn.onclick = () => renameMap(btn.dataset.mapRename);
+    });
+    list.querySelectorAll('[data-map-delete]').forEach((btn) => {
+      btn.onclick = () => removeMap(btn.dataset.mapDelete);
+    });
+  };
+
+  const load = async () => {
+    summary.textContent = '正在读取地图列表…';
+    try {
+      const result = await call('list_instance_maps', { instanceId });
+      maps = Array.isArray(result) ? result : [];
+      summary.textContent = maps.length
+        ? `共 ${maps.length} 张地图 · 导入 / 导出 / 重命名 / 删除会直接修改当前实例的 saves 目录`
+        : '还没有地图存档';
+      renderList();
+    } catch (err) {
+      maps = [];
+      summary.textContent = `读取地图列表失败：${typeof err === 'string' ? err : (err && err.message) || '未知错误'}`;
+      list.innerHTML = '';
+    }
+  };
+
+  const importPaths = async (rawPaths) => {
+    const paths = (Array.isArray(rawPaths) ? rawPaths : [rawPaths])
+      .map((p) => String(p || '').trim())
+      .filter(Boolean);
+    if (!paths.length) return;
+    summary.textContent = `正在导入 ${paths.length} 项，请稍候…`;
+    try {
+      const results = await call('import_instance_maps', { instanceId, paths });
+      const listRes = Array.isArray(results) ? results : [];
+      const ok = listRes.filter((r) => r && r.ok);
+      const failed = listRes.filter((r) => !r || !r.ok);
+      if (ok.length) {
+        const names = ok.map((r) => r.name).filter(Boolean).slice(0, 3).join('、');
+        toast(`已导入 ${ok.length} 张地图${names ? `：${names}${ok.length > 3 ? ' 等' : ''}` : ''}`, 5000);
+      }
+      if (failed.length) {
+        const first = failed[0];
+        const msg = first && first.message ? first.message : '未知原因';
+        toast(`有 ${failed.length} 项未能导入：${msg}`, 9000);
+      }
+      if (!ok.length && !failed.length) toast('没有可导入的地图', 5000);
+    } catch (err) {
+      toast(typeof err === 'string' ? err : (err && err.message) || '导入地图失败', 9000);
+    }
+    await load();
+  };
+
+  const pickSavePath = async (defaultName) => {
+    try {
+      const selected = await invoke('plugin:dialog|save', {
+        options: {
+          title: '导出地图',
+          defaultPath: defaultName,
+          filters: [{ name: 'Minecraft 地图存档', extensions: ['zip'] }],
+        },
+      });
+      const picked = normalizeDialogPaths(selected);
+      return picked[0] || '';
+    } catch (_) {
+      const manual = window.prompt('无法打开保存对话框，请填写导出文件的完整路径（以 .zip 结尾）：', defaultName);
+      return manual ? manual.trim() : '';
+    }
+  };
+
+  const exportMap = async (name, btn) => {
+    const dest = await pickSavePath(`${name}.zip`);
+    if (!dest) return;
+    const oldText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '导出中…';
+    try {
+      const saved = await call('export_instance_map', { instanceId, name, dest });
+      toast(`地图「${name}」已导出：${saved}`, 6000);
+    } catch (err) {
+      toast(typeof err === 'string' ? err : (err && err.message) || '导出地图失败', 9000);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = oldText || '导出';
+    }
+  };
+
+  const renameMap = async (oldName) => {
+    const input = window.prompt('输入新的地图名称（不能包含 \\ / : * ? " < > |，首尾不能是点号）：', oldName);
+    if (input === null) return;
+    const name = input.trim();
+    if (!name || name === oldName) return;
+    try {
+      await call('rename_instance_map', { instanceId, oldName, newName: name });
+      toast(`地图已重命名为「${name}」`, 4000);
+      await load();
+    } catch (err) {
+      toast(typeof err === 'string' ? err : (err && err.message) || '重命名地图失败', 8000);
+    }
+  };
+
+  const removeMap = async (name) => {
+    const ok = await askConfirm(
+      '删除地图',
+      `确定删除地图「${name}」吗？地图文件夹和里面的所有区域文件都会被删除，此操作不可恢复。`,
+      '删除',
+    );
+    if (!ok) return;
+    try {
+      await call('delete_instance_map', { instanceId, name });
+      toast(`地图「${name}」已删除`, 4000);
+      await load();
+    } catch (err) {
+      toast(typeof err === 'string' ? err : (err && err.message) || '删除地图失败', 8000);
+    }
+  };
+
+  const pickMapArchives = async () => {
+    try {
+      const picked = await invoke('plugin:dialog|open', {
+        options: {
+          multiple: true,
+          directory: false,
+          title: '选择地图压缩包',
+          filters: [{ name: 'Minecraft 地图存档', extensions: ['zip', 'mcworld'] }],
+        },
+      });
+      await importPaths(normalizeDialogPaths(picked));
+    } catch (_) {
+      const manual = window.prompt('无法打开文件选择器，请填写地图压缩包的完整路径（多个用换行分隔）：');
+      if (manual) await importPaths(manual.split(/\r?\n/));
+    }
+  };
+
+  const pickMapFolder = async () => {
+    try {
+      const picked = await invoke('plugin:dialog|open', {
+        options: {
+          multiple: false,
+          directory: true,
+          title: '选择世界文件夹（需包含 level.dat）',
+        },
+      });
+      await importPaths(normalizeDialogPaths(picked));
+    } catch (_) {
+      const manual = window.prompt('无法打开文件夹选择器，请填写世界文件夹的完整路径：');
+      if (manual && manual.trim()) await importPaths([manual.trim()]);
+    }
+  };
+
+  mask.querySelector('#map-import-zip').onclick = pickMapArchives;
+  mask.querySelector('#map-import-folder').onclick = pickMapFolder;
+  mask.querySelector('#map-refresh').onclick = () => load();
+  mask.querySelector('#map-open-dir').onclick = async () => {
+    try {
+      await call('open_instance_maps_dir', { instanceId });
+    } catch (err) {
+      toast(typeof err === 'string' ? err : (err && err.message) || '打开 saves 文件夹失败', 7000);
+    }
+  };
+  mask.querySelector('#map-close').onclick = () => closeModal();
+  mask.addEventListener('click', (e) => { if (e.target === mask) closeModal(); });
+  mask.__dropHandler = async (paths) => { await importPaths(paths); };
+
+  call('get_instance_dir', { instanceId }).then((info) => {
+    if (info && info.path) pathEl.textContent = `地图目录：${info.path}/saves`;
+  }).catch(() => {
+    pathEl.textContent = '地图目录：实例目录/saves';
+  });
+
+  load();
 }
 
 /* 日志阅读器：独立遮罩，关闭时不影响下面的内容管理窗口。 */
@@ -6830,6 +7115,7 @@ function activeContentDropMask() {
 function dropHintText() {
   const mask = activeContentDropMask();
   if (!mask) return '松开鼠标：安装整合包';
+  if (mask.dataset.mapManager === '1') return '松开鼠标：导入 .zip / .mcworld 地图存档或世界文件夹';
   const kind = mask.dataset.contentKind;
   if (kind === 'mod') return '松开鼠标：把 .jar 模组导入当前实例';
   if (kind === 'resourcepack') return '松开鼠标：把 .zip 资源包导入当前实例';
@@ -6839,7 +7125,7 @@ function dropHintText() {
 
 function showGlobalDropHint() {
   const mask = activeContentDropMask();
-  if (mask && !['mod', 'resourcepack', 'shader'].includes(mask.dataset.contentKind)) return;
+  if (mask && mask.dataset.mapManager !== '1' && !['mod', 'resourcepack', 'shader'].includes(mask.dataset.contentKind)) return;
   let hint = document.getElementById('global-drop-hint');
   if (!hint) {
     hint = document.createElement('div');
@@ -6864,6 +7150,11 @@ async function handleDroppedPaths(paths) {
   }
   const mask = activeContentDropMask();
   if (mask) {
+    // 地图管理窗口：zip / mcworld / 世界文件夹都直接交给地图导入，不当作整合包或模组处理。
+    if (mask.dataset.mapManager === '1') {
+      await mask.__dropHandler(files);
+      return;
+    }
     // 在模组页拖入整合包时直接切到整合包安装，符合 HMCL “拖哪都能装”的习惯。
     if (mask.dataset.contentKind === 'mod') {
       const pack = files.find((p) => /\.(mrpack|zip)$/i.test(p));
@@ -8401,7 +8692,7 @@ function setAppMode(mode) {
 }
 
 function updateModeVersion() {
-  const v = String(state.launcherVersion || '0.12.1').replace(/^v/i, '');
+  const v = String(state.launcherVersion || '0.13.0').replace(/^v/i, '');
   const title = document.querySelector('.status-bar .app-title');
   if (title) title.textContent = `MC Weather Launcher v${v}`;
   const el = document.getElementById('mode-version');
@@ -8423,6 +8714,12 @@ const MUSIC_ICONS = {
   repeatOne: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4zm-4-2V9h-1l-2 1v1h1.5v4H13z"/></svg>',
   volume: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></svg>',
 };
+
+const MUSIC_PLATFORMS = [
+  { id: 'netease', name: '网易云音乐' },
+  { id: 'kuwo', name: '酷我音乐' },
+  { id: 'kugou', name: '酷狗音乐' },
+];
 
 function loadMusicVolume() {
   const raw = Number(localStorage.getItem('mcw.music.volume'));
@@ -8674,9 +8971,36 @@ function renderMusic(view) {
   const lib = m.library || { dir: '', isDefault: true, exists: false, tracks: [], truncated: false };
   const track = musicCurrentTrack();
   const hasTrack = !!track;
+  const isOnline = !!m.onlineMode;
   view.innerHTML = `
     <div class="music-layout">
       <aside class="card music-library">
+        <div class="music-mode-tabs" role="tablist" aria-label="音乐来源">
+          <button type="button" class="music-mode-tab ${isOnline ? '' : 'active'}" data-music-mode="local">本地音乐</button>
+          <button type="button" class="music-mode-tab ${isOnline ? 'active' : ''}" data-music-mode="online">在线搜歌</button>
+        </div>
+        ${isOnline ? `
+        <div class="music-lib-head">
+          <div style="min-width:0;">
+            <h3>在线搜歌</h3>
+            <div class="music-lib-path" title="${esc(lib.dir || '')}">下载到：${esc(lib.dir || '读取音乐文件夹中…')}</div>
+          </div>
+          <div class="music-lib-actions">
+            <button class="btn secondary" id="music-pick-folder" type="button">选择文件夹</button>
+          </div>
+        </div>
+        <div class="music-online-form">
+          <select id="music-platform" class="music-platform-select" title="选择搜索与下载平台">
+            ${MUSIC_PLATFORMS.map((p) => `<option value="${p.id}" ${m.platform === p.id ? 'selected' : ''}>${p.name}</option>`).join('')}
+          </select>
+          <div class="music-online-row">
+            <input id="music-online-input" class="music-search" type="search" placeholder="输入歌名、歌手或专辑…" value="${esc(m.onlineQuery)}" autocomplete="off" />
+            <button class="btn music-online-go" id="music-online-go" type="button">搜索</button>
+          </div>
+        </div>
+        <div id="music-online-list" class="music-track-list music-online-list"></div>
+        <div class="music-lib-foot">支持网易云音乐 / 酷我音乐 / 酷狗音乐。下载会保存到当前音乐文件夹并自动匹配同名歌词；遇到付费或版权受限的歌曲时，换一个平台再试即可。</div>
+        ` : `
         <div class="music-lib-head">
           <div style="min-width:0;">
             <h3>音乐库</h3>
@@ -8696,6 +9020,7 @@ function renderMusic(view) {
         <input id="music-search" class="music-search" type="search" placeholder="搜索歌曲、歌手或专辑…" value="${esc(m.query)}" autocomplete="off" />
         <div id="music-track-list" class="music-track-list"></div>
         <div class="music-lib-foot">支持 mp3 / flac / wav / ogg / m4a / aac / opus。歌词优先读取歌曲同目录的同名 .lrc 文件和内嵌歌词，本地没有时自动联网匹配在线歌词。</div>
+        `}
       </aside>
       <section class="music-stage">
         <div class="card music-now" id="music-now">
@@ -8703,7 +9028,7 @@ function renderMusic(view) {
           <div class="music-now-info">
             <div class="music-now-kicker">正在播放</div>
             <div class="music-now-title" id="music-now-title">${hasTrack ? esc(track.title) : '还没有选择歌曲'}</div>
-            <div class="music-now-sub" id="music-now-sub">${hasTrack ? esc(musicTrackSub(track)) : '从左侧列表选一首歌开始播放'}</div>
+            <div class="music-now-sub" id="music-now-sub">${hasTrack ? esc(musicTrackSub(track)) : (isOnline ? '在线搜歌下载后，切到「本地音乐」即可播放' : '从左侧列表选一首歌开始播放')}</div>
             <div class="music-controls">
               <button class="music-ctrl" id="music-shuffle" type="button" title="随机播放">${MUSIC_ICONS.shuffle}</button>
               <button class="music-ctrl" id="music-prev" type="button" title="上一首" ${hasTrack ? '' : 'disabled'}>${MUSIC_ICONS.prev}</button>
@@ -8745,6 +9070,48 @@ function renderMusic(view) {
     m.repeat = m.repeat === 'all' ? 'one' : m.repeat === 'one' ? 'off' : 'all';
     updateMusicControlButtons();
     toast(`播放模式：${musicRepeatTitle()}`, 2200);
+  });
+  view.querySelectorAll('[data-music-mode]').forEach((tab) => {
+    tab.onclick = () => {
+      const nextOnline = tab.dataset.musicMode === 'online';
+      if (m.onlineMode === nextOnline) return;
+      m.onlineMode = nextOnline;
+      render();
+      if (nextOnline) setTimeout(() => document.getElementById('music-online-input')?.focus(), 0);
+    };
+  });
+  const platformSel = document.getElementById('music-platform');
+  if (platformSel) {
+    platformSel.onchange = () => {
+      m.platform = platformSel.value;
+      try { localStorage.setItem('mcw.music.platform', m.platform); } catch (_) { /* 忽略 */ }
+      // 已经搜过内容时，切换平台直接刷新该平台的结果。
+      if (String(m.onlineQuery || '').trim()) searchOnlineMusic();
+    };
+  }
+  const onlineInput = document.getElementById('music-online-input');
+  if (onlineInput) {
+    onlineInput.oninput = () => {
+      m.onlineQuery = onlineInput.value;
+      if (!m.onlineQuery.trim() && (m.onlineSearched || m.onlineError)) {
+        m.onlineSearched = false;
+        m.onlineError = '';
+        m.onlineResults = [];
+        renderMusicOnlineListDom();
+      }
+    };
+    onlineInput.onkeydown = (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        m.onlineQuery = onlineInput.value;
+        searchOnlineMusic();
+      }
+    };
+  }
+  bindClick('music-online-go', () => {
+    const input = document.getElementById('music-online-input');
+    if (input) m.onlineQuery = input.value;
+    searchOnlineMusic();
   });
   const search = document.getElementById('music-search');
   if (search) search.oninput = () => { m.query = search.value; renderMusicTrackListDom(); };
@@ -8792,12 +9159,137 @@ function renderMusic(view) {
     };
   }
 
-  renderMusicTrackListDom();
+  if (isOnline) renderMusicOnlineListDom();
+  else renderMusicTrackListDom();
   updateMusicCover();
   updateMusicControlButtons();
   renderMusicLyricsDom();
   syncMusicProgressUi();
   syncMusicLyricsUi(true);
+}
+
+function renderMusicOnlineButton() {
+  const m = state.music;
+  const btn = document.getElementById('music-online-go');
+  if (!btn) return;
+  btn.disabled = !!m.onlineLoading;
+  btn.textContent = m.onlineLoading ? '搜索中…' : '搜索';
+}
+
+function renderMusicOnlineListDom() {
+  const list = document.getElementById('music-online-list');
+  if (!list) return;
+  const m = state.music;
+  const scrollTop = list.scrollTop;
+  renderMusicOnlineButton();
+  if (m.onlineLoading) {
+    list.innerHTML = '<div class="music-empty">正在搜索，请稍候…</div>';
+    return;
+  }
+  if (m.onlineError) {
+    list.innerHTML = `<div class="music-empty">搜索失败：${esc(m.onlineError)}<br>请检查网络后重试，或换一个平台。</div>`;
+    return;
+  }
+  if (!m.onlineSearched) {
+    list.innerHTML = '<div class="music-empty">选择平台，输入歌名 / 歌手 / 专辑开始搜索。<br>下载的歌曲会保存到当前音乐文件夹，并自动匹配歌词。</div>';
+    return;
+  }
+  if (!m.onlineResults.length) {
+    list.innerHTML = `<div class="music-empty">没有搜索到「${esc(String(m.onlineQuery || '').trim())}」<br>换个关键词、歌手名，或者换一个平台试试。</div>`;
+    return;
+  }
+  const platformName = (id) => (MUSIC_PLATFORMS.find((p) => p.id === id) || {}).name || id;
+  list.innerHTML = m.onlineResults.map((s, i) => {
+    const key = `${s.platform}:${s.id}`;
+    const busy = !!m.onlineDownloading[key];
+    const sub = [s.artist, s.album].filter(Boolean).join(' · ') || '—';
+    return `<div class="music-online-item">
+      <div class="music-online-info">
+        <div class="music-track-title" title="${esc(s.title)}">${esc(s.title)}</div>
+        <div class="music-track-sub" title="${esc(sub)}">${esc(sub)}</div>
+      </div>
+      <div class="music-online-side">
+        <span class="music-badge dim-badge">${esc(platformName(s.platform))}</span>
+        <span class="music-track-dur">${musicFmtTrackDuration(s.durationMs)}</span>
+        <button class="btn btn-sm music-online-dl" type="button" data-online-index="${i}" ${busy ? 'disabled' : ''}>${busy ? '下载中…' : '下载'}</button>
+      </div>
+    </div>`;
+  }).join('');
+  list.querySelectorAll('[data-online-index]').forEach((btn) => {
+    btn.onclick = () => {
+      const idx = Number(btn.dataset.onlineIndex);
+      const song = m.onlineResults[idx];
+      if (song) downloadOnlineSong(song);
+    };
+  });
+  list.scrollTop = scrollTop;
+}
+
+async function searchOnlineMusic() {
+  const m = state.music;
+  const query = String(m.onlineQuery || '').trim();
+  if (!query) {
+    toast('请先输入歌名、歌手或专辑', 3200);
+    const input = document.getElementById('music-online-input');
+    if (input) input.focus();
+    return;
+  }
+  if (m.onlineLoading) return;
+  const seq = ++m.onlineSeq;
+  m.onlineLoading = true;
+  m.onlineSearched = true;
+  m.onlineError = '';
+  m.onlineResults = [];
+  if (state.view === 'music') renderMusicOnlineListDom();
+  try {
+    const results = await call('music_search_online', { platform: m.platform, query });
+    if (seq !== m.onlineSeq) return;
+    m.onlineResults = Array.isArray(results) ? results : [];
+  } catch (err) {
+    if (seq !== m.onlineSeq) return;
+    m.onlineResults = [];
+    m.onlineError = typeof err === 'string' ? err : (err && err.message) || '搜索失败';
+  } finally {
+    if (seq === m.onlineSeq) {
+      m.onlineLoading = false;
+      if (state.view === 'music') renderMusicOnlineListDom();
+    }
+  }
+}
+
+async function downloadOnlineSong(song) {
+  const m = state.music;
+  const key = `${song.platform}:${song.id}`;
+  if (m.onlineDownloading[key]) return;
+  m.onlineDownloading[key] = true;
+  if (state.view === 'music') renderMusicOnlineListDom();
+  let ok = false;
+  try {
+    const res = await call('music_download_online', {
+      platform: song.platform,
+      id: song.id,
+      title: song.title,
+      artist: song.artist || '',
+      album: song.album || '',
+      durationMs: Number(song.durationMs) || 0,
+    });
+    ok = true;
+    const saved = res && res.fileName ? res.fileName : song.title;
+    const withLyric = res && res.lyricsSaved ? '（已匹配歌词）' : '';
+    toast(`已下载：${saved}${withLyric}`, 5000);
+  } catch (err) {
+    const msg = typeof err === 'string' ? err : (err && err.message) || '下载失败';
+    toast(msg, 9000);
+  } finally {
+    delete m.onlineDownloading[key];
+  }
+  if (ok) {
+    // 下载完成刷新本地音乐库，切回「本地音乐」即可看到并播放。
+    await loadMusicLibrary(true);
+    if (state.view === 'music' && state.music.onlineMode) renderMusicOnlineListDom();
+  } else if (state.view === 'music') {
+    renderMusicOnlineListDom();
+  }
 }
 
 function renderMusicTrackListDom() {
@@ -8855,7 +9347,7 @@ function updateMusicCover() {
   const titleEl = document.getElementById('music-now-title');
   if (titleEl) titleEl.textContent = track ? track.title : '还没有选择歌曲';
   const subEl = document.getElementById('music-now-sub');
-  if (subEl) subEl.textContent = track ? musicTrackSub(track) : '从左侧列表选一首歌开始播放';
+  if (subEl) subEl.textContent = track ? musicTrackSub(track) : (m.onlineMode ? '在线搜歌下载后，切到「本地音乐」即可播放' : '从左侧列表选一首歌开始播放');
   const errEl = document.getElementById('music-error');
   if (errEl) {
     errEl.textContent = m.error || '';

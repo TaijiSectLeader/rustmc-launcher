@@ -1989,6 +1989,42 @@ body[data-mode="studio"] #task-dock { display: none !important; }
 .music-empty { padding: 28px 10px; text-align: center; color: var(--text-dim); font-size: 12px; line-height: 1.8; }
 .music-empty b { color: var(--text); }
 
+/* 本地音乐 / 在线搜歌切换与在线搜索结果 */
+.music-mode-tabs {
+  display: flex; gap: 4px; margin-bottom: 10px; padding: 3px;
+  background: rgba(10, 16, 24, 0.55); border: 1px solid var(--line); border-radius: 9px;
+}
+.music-mode-tab {
+  flex: 1; border: 0; background: transparent; color: var(--text-dim);
+  font-size: 12px; padding: 6px 8px; border-radius: 6px; cursor: pointer; font-family: inherit;
+  transition: background 0.15s, color 0.15s;
+}
+.music-mode-tab:hover { color: var(--text); }
+.music-mode-tab.active { background: rgba(39, 214, 230, 0.16); color: #8ee9f2; font-weight: 600; }
+.music-online-form { display: flex; flex-direction: column; gap: 8px; margin: 10px 0 8px; flex-shrink: 0; }
+.music-platform-select {
+  width: 100%; background-color: rgba(10, 16, 24, 0.66); border: 1px solid var(--line);
+  border-radius: 8px; color: var(--text); padding: 7px 28px 7px 9px; font-size: 12px; outline: none;
+  appearance: none; -webkit-appearance: none; cursor: pointer;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath fill='%2399a7b8' d='M0 0l5 6 5-6z'/%3E%3C/svg%3E");
+  background-repeat: no-repeat; background-position: right 10px center;
+}
+.music-platform-select:focus { border-color: rgba(39, 214, 230, 0.6); }
+.music-platform-select option { background: #101b2a; color: var(--text); }
+.music-online-row { display: flex; gap: 6px; align-items: stretch; }
+.music-online-row .music-search { margin-bottom: 0; flex: 1; min-width: 0; }
+.music-online-go { width: auto; padding: 0 13px; font-size: 12px; white-space: nowrap; flex-shrink: 0; }
+.music-online-list { gap: 6px; }
+.music-online-item {
+  display: flex; align-items: center; gap: 8px; padding: 8px 9px;
+  border-radius: 8px; background: rgba(255, 255, 255, 0.035);
+  border: 1px solid transparent; transition: background 0.15s, border-color 0.15s;
+}
+.music-online-item:hover { background: rgba(39, 214, 230, 0.08); border-color: rgba(39, 214, 230, 0.22); }
+.music-online-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.music-online-side { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
+.music-online-dl { width: auto; padding: 4px 10px; font-size: 11px; white-space: nowrap; }
+
 .music-stage { display: flex; flex-direction: column; gap: 14px; min-height: 0; min-width: 0; }
 .music-now { display: flex; gap: 18px; padding: 18px; align-items: center; flex-shrink: 0; }
 .music-cover {

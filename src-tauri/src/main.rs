@@ -29,6 +29,7 @@ mod lan;
 mod launch;
 mod loaders;
 mod logs;
+mod maps;
 mod mirror;
 mod modcheck;
 mod model;
@@ -164,6 +165,13 @@ pub fn run() {
             content::get_instance_dir,
             content::set_instance_isolation,
             content::import_local,
+            // 地图管理（存档导入 / 导出 / 重命名 / 删除）
+            maps::list_instance_maps,
+            maps::import_instance_maps,
+            maps::export_instance_map,
+            maps::rename_instance_map,
+            maps::delete_instance_map,
+            maps::open_instance_maps_dir,
             // AI
             ai::ai_chat,
             ai::ai_config_status,
@@ -172,6 +180,8 @@ pub fn run() {
             music::music_scan,
             music::music_lyrics,
             music::music_cover,
+            music::music_search_online,
+            music::music_download_online,
             // 联机
             lan::lan_ensure_started,
             lan::lan_runtime,

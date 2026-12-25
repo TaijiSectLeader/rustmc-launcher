@@ -33,8 +33,21 @@ const MAX_EMBEDDED_LYRICS_BYTES: usize = 2 * 1024 * 1024;
 const MAX_COVER_BYTES: usize = 8 * 1024 * 1024;
 const LRCLIB_SEARCH_URL: &str = "https://lrclib.net/api/search";
 const LRCLIB_USER_AGENT: &str =
-    "MCWeatherLauncher/0.12.1 (https://github.com/TaijiSectLeader/rustmc-launcher)";
+    "MCWeatherLauncher/0.13.0 (https://github.com/TaijiSectLeader/rustmc-launcher)";
 const ONLINE_LYRICS_TIMEOUT: Duration = Duration::from_secs(6);
+
+// 在线搜歌（第三方平台公开接口）。各平台返回结构不同，统一整理为 OnlineSong。
+const ONLINE_MUSIC_TIMEOUT: Duration = Duration::from_secs(15);
+const ONLINE_MUSIC_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+const ONLINE_MUSIC_MOBILE_UA: &str =
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148";
+const NETEASE_SEARCH_URL: &str = "https://music.163.com/api/cloudsearch/pc";
+const NETEASE_SONG_URL: &str = "https://music.163.com/api/song/enhance/player/url/v1";
+const KUWO_SEARCH_URL: &str = "https://search.kuwo.cn/r.s";
+const KUWO_SONG_URL: &str = "https://antiserver.kuwo.cn/anti.s";
+const KUGOU_SEARCH_URL: &str = "http://mobilecdn.kugou.com/api/v3/search/song";
+const KUGOU_SONG_URL: &str = "https://m.kugou.com/app/i/getSongInfo.php";
+const MAX_ONLINE_AUDIO_BYTES: u64 = 200 * 1024 * 1024;
 
 
 /// 本机音频 HTTP 服务：只监听 127.0.0.1 随机端口，只允许读取已扫描音乐目录内的音频文件。
@@ -295,6 +308,29 @@ pub struct MusicLibrary {
     pub truncated: bool,
 }
 
+/// 在线搜歌结果条目（网易云 / 酷我 / 酷狗统一结构）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnlineSong {
+    /// netease / kuwo / kugou
+    pub platform: String,
+    /// 平台内歌曲 ID（酷狗为 hash）
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MusicDownloadResult {
+    pub path: String,
+    pub file_name: String,
+    /// 是否顺便保存了同名 .lrc 歌词。
+    pub lyrics_saved: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LyricLine {
@@ -467,6 +503,7 @@ fn scan_dir(dir: &Path, display: &str, is_default: bool) -> Result<MusicLibrary,
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
         let meta = read_track_meta(&path);
+        let (fallback_title, fallback_artist) = split_stem_artist(&stem);
 
         let lrc = find_lrc(&path);
         let (has_lyrics, lyrics_source) = if lrc.is_some() {
@@ -486,8 +523,8 @@ fn scan_dir(dir: &Path, display: &str, is_default: bool) -> Result<MusicLibrary,
         library.tracks.push(MusicTrack {
             path: path.to_string_lossy().to_string(),
             file_name,
-            title: meta.title.unwrap_or(stem),
-            artist: meta.artist.unwrap_or_default(),
+            title: meta.title.unwrap_or(fallback_title),
+            artist: meta.artist.unwrap_or(fallback_artist),
             album: meta.album.unwrap_or(parent_album),
             duration_ms: meta.duration_ms,
             has_lyrics,
@@ -497,6 +534,18 @@ fn scan_dir(dir: &Path, display: &str, is_default: bool) -> Result<MusicLibrary,
         });
     }
     Ok(library)
+}
+
+/// 无标签文件回退：把「歌手 - 歌名」拆成歌手与标题，避免整段都显示成标题。
+fn split_stem_artist(stem: &str) -> (String, String) {
+    if let Some((artist, title)) = stem.split_once(" - ") {
+        let artist = artist.trim();
+        let title = title.trim();
+        if !artist.is_empty() && !title.is_empty() {
+            return (title.to_string(), artist.to_string());
+        }
+    }
+    (stem.to_string(), String::new())
 }
 
 #[derive(Default)]
@@ -758,6 +807,49 @@ fn pick_online_lyrics(
     best.map(|(_, lyrics)| lyrics)
 }
 
+/// 按歌名 / 歌手 / 专辑 / 时长联网搜索 LRCLIB 公开歌词库并挑选最匹配的一条。
+async fn fetch_lyrics_from_lrclib(
+    title: &str,
+    artist: &str,
+    album: &str,
+    duration_sec: f64,
+) -> Option<MusicLyrics> {
+    if title.trim().is_empty() {
+        return None;
+    }
+    let client = reqwest::Client::builder()
+        .user_agent(LRCLIB_USER_AGENT)
+        .timeout(ONLINE_LYRICS_TIMEOUT)
+        .connect_timeout(Duration::from_secs(4))
+        .build()
+        .ok()?;
+    let mut items: Vec<LrclibItem> = Vec::new();
+    if !artist.trim().is_empty()
+        && let Ok(resp) = client
+            .get(LRCLIB_SEARCH_URL)
+            .query(&[
+                ("track_name", title),
+                ("artist_name", artist),
+            ])
+            .send()
+            .await
+        && resp.status().is_success()
+    {
+        items = resp.json().await.unwrap_or_default();
+    }
+    if items.is_empty()
+        && let Ok(resp) = client
+            .get(LRCLIB_SEARCH_URL)
+            .query(&[("track_name", title)])
+            .send()
+            .await
+        && resp.status().is_success()
+    {
+        items = resp.json().await.unwrap_or_default();
+    }
+    pick_online_lyrics(&items, title, artist, album, duration_sec)
+}
+
 /// 本地没有歌词时联网搜索 LRCLIB 公开歌词库，并把结果缓存到启动器数据目录。
 async fn fetch_online_lyrics(audio: &Path) -> Option<MusicLyrics> {
     let cache_file = online_lyrics_cache_dir().join(format!("{}.json", online_lyrics_cache_key(audio)));
@@ -773,52 +865,50 @@ async fn fetch_online_lyrics(audio: &Path) -> Option<MusicLyrics> {
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
+    let (fallback_title, fallback_artist) = split_stem_artist(&stem);
     let title = track
         .title
         .clone()
         .filter(|t| !t.trim().is_empty())
-        .unwrap_or_else(|| stem.clone());
+        .unwrap_or(fallback_title);
     if title.trim().is_empty() {
         return None;
     }
-    let artist = track.artist.clone().unwrap_or_default();
+    let artist = track.artist.clone().unwrap_or(fallback_artist);
     let album = track.album.clone().unwrap_or_default();
     let duration_sec = track.duration_ms as f64 / 1000.0;
-    let client = reqwest::Client::builder()
-        .user_agent(LRCLIB_USER_AGENT)
-        .timeout(ONLINE_LYRICS_TIMEOUT)
-        .connect_timeout(Duration::from_secs(4))
-        .build()
-        .ok()?;
-    let mut items: Vec<LrclibItem> = Vec::new();
-    if !artist.trim().is_empty()
-        && let Ok(resp) = client
-            .get(LRCLIB_SEARCH_URL)
-            .query(&[
-                ("track_name", title.as_str()),
-                ("artist_name", artist.as_str()),
-            ])
-            .send()
-            .await
-        && resp.status().is_success()
-    {
-        items = resp.json().await.unwrap_or_default();
-    }
-    if items.is_empty()
-        && let Ok(resp) = client
-            .get(LRCLIB_SEARCH_URL)
-            .query(&[("track_name", title.as_str())])
-            .send()
-            .await
-        && resp.status().is_success()
-    {
-        items = resp.json().await.unwrap_or_default();
-    }
-    let parsed = pick_online_lyrics(&items, &title, &artist, &album, duration_sec)?;
+    let parsed = fetch_lyrics_from_lrclib(&title, &artist, &album, duration_sec).await?;
     if let Ok(json) = serde_json::to_string(&parsed) {
         let _ = fs::write(&cache_file, json);
     }
     Some(parsed)
+}
+
+/// 把歌词写成与音频同名的 `.lrc`（同步歌词带时间戳，纯文本歌词按行写入）。
+fn write_lrc_for_audio(audio: &Path, lyrics: &MusicLyrics) -> std::io::Result<()> {
+    let mut out = String::new();
+    if lyrics.synced {
+        for line in &lyrics.lines {
+            if let Some(ms) = line.time_ms {
+                let minutes = ms / 60_000;
+                let seconds = (ms % 60_000) / 1000;
+                let centis = (ms % 1000) / 10;
+                out.push_str(&format!(
+                    "[{:02}:{:02}.{:02}]{}\n",
+                    minutes, seconds, centis, line.text
+                ));
+            }
+        }
+    } else {
+        for line in &lyrics.lines {
+            out.push_str(&line.text);
+            out.push('\n');
+        }
+    }
+    if out.trim().is_empty() {
+        return Ok(());
+    }
+    fs::write(audio.with_extension("lrc"), out)
 }
 
 /// 读取歌曲歌词：优先同目录同名 `.lrc`，其次音频标签里的内嵌歌词，最后联网匹配在线歌词。
@@ -880,6 +970,577 @@ pub fn music_cover(path: String) -> Result<Option<String>, String> {
         .unwrap_or_else(|| "image/jpeg".into());
     let encoded = base64::engine::general_purpose::STANDARD.encode(data);
     Ok(Some(format!("data:{mime};base64,{encoded}")))
+}
+
+/* ---------------- 在线搜歌与下载 ---------------- */
+
+fn online_music_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .user_agent(ONLINE_MUSIC_USER_AGENT)
+        .timeout(ONLINE_MUSIC_TIMEOUT)
+        .connect_timeout(Duration::from_secs(6))
+        .build()
+        .map_err(|e| format!("初始化网络客户端失败：{e}"))
+}
+
+fn online_error_text(err: &reqwest::Error) -> String {
+    if err.is_timeout() {
+        "请求超时".into()
+    } else if err.is_connect() {
+        "网络连接失败".into()
+    } else {
+        err.to_string()
+    }
+}
+
+fn normalize_platform(platform: &str) -> Result<&'static str, String> {
+    match platform.trim().to_ascii_lowercase().as_str() {
+        "netease" | "163" | "wangyiyun" => Ok("netease"),
+        "kuwo" => Ok("kuwo"),
+        "kugou" => Ok("kugou"),
+        _ => Err("不支持的平台，请选择网易云音乐、酷我音乐或酷狗音乐".into()),
+    }
+}
+
+fn clean_online_text(raw: &str) -> String {
+    raw.replace("\\\\u0026", "&")
+        .replace("\\u0026", "&")
+        .replace("&nbsp;", " ")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn value_id(v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::String(s) => {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        }
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn value_string(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => clean_online_text(s),
+        serde_json::Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+async fn search_netease_music(
+    client: &reqwest::Client,
+    query: &str,
+) -> Result<Vec<OnlineSong>, String> {
+    let resp = client
+        .post(NETEASE_SEARCH_URL)
+        .header("Referer", "https://music.163.com/")
+        .header("Cookie", "os=pc")
+        .form(&[
+            ("s", query),
+            ("type", "1"),
+            ("limit", "20"),
+            ("offset", "0"),
+        ])
+        .send()
+        .await
+        .map_err(|e| format!("网易云音乐搜索失败：{}", online_error_text(&e)))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "网易云音乐搜索失败（HTTP {}）",
+            resp.status().as_u16()
+        ));
+    }
+    let value: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("网易云音乐返回数据无法解析：{e}"))?;
+    let Some(songs) = value
+        .pointer("/result/songs")
+        .and_then(|v| v.as_array())
+    else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for song in songs {
+        let Some(id) = song.get("id").and_then(value_id) else {
+            continue;
+        };
+        let title = song
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(clean_online_text)
+            .unwrap_or_default();
+        if title.is_empty() {
+            continue;
+        }
+        let artist = song
+            .get("ar")
+            .or_else(|| song.get("artists"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|a| a.get("name").and_then(|n| n.as_str()))
+                    .map(clean_online_text)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            })
+            .unwrap_or_default();
+        let album = song
+            .pointer("/al/name")
+            .or_else(|| song.pointer("/album/name"))
+            .and_then(|v| v.as_str())
+            .map(clean_online_text)
+            .unwrap_or_default();
+        let duration_ms = song
+            .get("dt")
+            .or_else(|| song.get("duration"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        out.push(OnlineSong {
+            platform: "netease".into(),
+            id,
+            title,
+            artist,
+            album,
+            duration_ms,
+        });
+    }
+    Ok(out)
+}
+
+async fn search_kuwo_music(
+    client: &reqwest::Client,
+    query: &str,
+) -> Result<Vec<OnlineSong>, String> {
+    let resp = client
+        .get(KUWO_SEARCH_URL)
+        .header("Referer", "https://www.kuwo.cn/")
+        .query(&[
+            ("all", query),
+            ("ft", "music"),
+            ("itemset", "web_2013"),
+            ("client", "kt"),
+            ("pn", "0"),
+            ("rn", "20"),
+            ("rformat", "json"),
+            ("encoding", "utf8"),
+        ])
+        .send()
+        .await
+        .map_err(|e| format!("酷我音乐搜索失败：{}", online_error_text(&e)))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "酷我音乐搜索失败（HTTP {}）",
+            resp.status().as_u16()
+        ));
+    }
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("读取酷我音乐结果失败：{e}"))?;
+    // 酷我旧接口返回的是单引号“类 JSON”，键和值里没有未转义的引号，替换后即可按 JSON 解析。
+    let normalized = text.replace('\'', "\"");
+    let value: serde_json::Value = serde_json::from_str(&normalized)
+        .map_err(|_| "酷我音乐返回数据无法解析".to_string())?;
+    let Some(list) = value.get("abslist").and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for item in list {
+        let id = item
+            .get("MUSICRID")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().trim_start_matches("MUSIC_").to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| item.get("DC_TARGETID").and_then(value_id));
+        let Some(id) = id else {
+            continue;
+        };
+        let title = item
+            .get("NAME")
+            .or_else(|| item.get("SONGNAME"))
+            .map(value_string)
+            .unwrap_or_default();
+        if title.is_empty() {
+            continue;
+        }
+        let artist = item
+            .get("ARTIST")
+            .map(value_string)
+            .unwrap_or_default();
+        let album = item
+            .get("ALBUM")
+            .map(value_string)
+            .unwrap_or_default();
+        let duration_sec = item
+            .get("DURATION")
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            })
+            .unwrap_or(0);
+        out.push(OnlineSong {
+            platform: "kuwo".into(),
+            id,
+            title,
+            artist,
+            album,
+            duration_ms: duration_sec.saturating_mul(1000),
+        });
+    }
+    Ok(out)
+}
+
+async fn search_kugou_music(
+    client: &reqwest::Client,
+    query: &str,
+) -> Result<Vec<OnlineSong>, String> {
+    let resp = client
+        .get(KUGOU_SEARCH_URL)
+        .query(&[
+            ("format", "json"),
+            ("keyword", query),
+            ("page", "1"),
+            ("pagesize", "20"),
+            ("showtype", "1"),
+        ])
+        .send()
+        .await
+        .map_err(|e| format!("酷狗音乐搜索失败：{}", online_error_text(&e)))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "酷狗音乐搜索失败（HTTP {}）",
+            resp.status().as_u16()
+        ));
+    }
+    let value: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("酷狗音乐返回数据无法解析：{e}"))?;
+    let Some(list) = value.pointer("/data/info").and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for item in list {
+        let Some(id) = item.get("hash").and_then(value_id) else {
+            continue;
+        };
+        let mut title = item
+            .get("songname")
+            .map(value_string)
+            .unwrap_or_default();
+        let mut artist = item
+            .get("singername")
+            .map(value_string)
+            .unwrap_or_default();
+        if title.is_empty() {
+            let filename = item
+                .get("filename")
+                .map(value_string)
+                .unwrap_or_default();
+            let (t, a) = split_stem_artist(&filename);
+            title = t;
+            if artist.is_empty() {
+                artist = a;
+            }
+        }
+        if title.is_empty() {
+            continue;
+        }
+        let album = item
+            .get("album_name")
+            .map(value_string)
+            .unwrap_or_default();
+        let duration_sec = item
+            .get("duration")
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            })
+            .unwrap_or(0);
+        out.push(OnlineSong {
+            platform: "kugou".into(),
+            id,
+            title,
+            artist,
+            album,
+            duration_ms: duration_sec.saturating_mul(1000),
+        });
+    }
+    Ok(out)
+}
+
+/// 在线搜索歌曲。`platform` 可选 `netease`（网易云）/ `kuwo`（酷我）/ `kugou`（酷狗）。
+#[tauri::command]
+pub async fn music_search_online(
+    platform: String,
+    query: String,
+) -> Result<Vec<OnlineSong>, String> {
+    let platform = normalize_platform(&platform)?;
+    let query = query.trim();
+    if query.is_empty() {
+        return Err("请先输入歌曲名、歌手或专辑".into());
+    }
+    let client = online_music_client()?;
+    match platform {
+        "netease" => search_netease_music(&client, query).await,
+        "kuwo" => search_kuwo_music(&client, query).await,
+        "kugou" => search_kugou_music(&client, query).await,
+        _ => Err("不支持的平台".into()),
+    }
+}
+
+/// 解析某个平台歌曲的实际可下载音频地址与下载时需要携带的 Referer。
+async fn resolve_online_music_url(
+    client: &reqwest::Client,
+    platform: &str,
+    id: &str,
+) -> Result<(String, &'static str), String> {
+    if id.trim().is_empty() {
+        return Err("歌曲 ID 为空".into());
+    }
+    match platform {
+        "netease" => {
+            let ids = format!("[{}]", id.trim());
+            let resp = client
+                .get(NETEASE_SONG_URL)
+                .header("Referer", "https://music.163.com/")
+                .header("Cookie", "os=pc")
+                .query(&[
+                    ("id", id.trim()),
+                    ("ids", ids.as_str()),
+                    ("level", "standard"),
+                    ("encodeType", "mp3"),
+                ])
+                .send()
+                .await
+                .map_err(|e| format!("网易云音乐获取下载地址失败：{}", online_error_text(&e)))?;
+            if !resp.status().is_success() {
+                return Err(format!(
+                    "网易云音乐获取下载地址失败（HTTP {}）",
+                    resp.status().as_u16()
+                ));
+            }
+            let value: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|e| format!("网易云音乐返回数据无法解析：{e}"))?;
+            let url = value
+                .pointer("/data/0/url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if url.starts_with("http") {
+                Ok((url, "https://music.163.com/"))
+            } else {
+                Err("网易云音乐未返回可下载地址（可能是会员/版权受限歌曲），可以换其他平台搜索".into())
+            }
+        }
+        "kuwo" => {
+            let rid = format!("MUSIC_{}", id.trim());
+            let resp = client
+                .get(KUWO_SONG_URL)
+                .header("Referer", "https://www.kuwo.cn/")
+                .query(&[
+                    ("type", "convert_url"),
+                    ("format", "mp3"),
+                    ("response", "url"),
+                    ("rid", rid.as_str()),
+                ])
+                .send()
+                .await
+                .map_err(|e| format!("酷我音乐获取下载地址失败：{}", online_error_text(&e)))?;
+            if !resp.status().is_success() {
+                return Err(format!(
+                    "酷我音乐获取下载地址失败（HTTP {}）",
+                    resp.status().as_u16()
+                ));
+            }
+            let text = resp
+                .text()
+                .await
+                .map_err(|e| format!("读取酷我音乐下载地址失败：{e}"))?;
+            let url = text.trim().to_string();
+            if url.starts_with("http") {
+                Ok((url, "https://www.kuwo.cn/"))
+            } else {
+                Err("酷我音乐未返回可下载地址（可能是付费/版权受限歌曲），可以换其他平台搜索".into())
+            }
+        }
+        "kugou" => {
+            let resp = client
+                .get(KUGOU_SONG_URL)
+                .header("Referer", "https://m.kugou.com/")
+                .header("User-Agent", ONLINE_MUSIC_MOBILE_UA)
+                .query(&[("cmd", "playInfo"), ("hash", id.trim())])
+                .send()
+                .await
+                .map_err(|e| format!("酷狗音乐获取下载地址失败：{}", online_error_text(&e)))?;
+            if !resp.status().is_success() {
+                return Err(format!(
+                    "酷狗音乐获取下载地址失败（HTTP {}）",
+                    resp.status().as_u16()
+                ));
+            }
+            let value: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|e| format!("酷狗音乐返回数据无法解析：{e}"))?;
+            let mut url = value
+                .get("url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !url.starts_with("http") {
+                url = value
+                    .get("backup_url")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+            }
+            if url.starts_with("http") {
+                Ok((url, "https://www.kugou.com/"))
+            } else {
+                Err("酷狗音乐未返回可下载地址（可能是付费/版权受限歌曲），可以换其他平台搜索".into())
+            }
+        }
+        _ => Err("不支持的平台".into()),
+    }
+}
+
+fn unique_song_path(dir: &Path, base: &str) -> PathBuf {
+    let mut dest = dir.join(format!("{base}.mp3"));
+    let mut suffix = 2;
+    while dest.exists() {
+        dest = dir.join(format!("{base} ({suffix}).mp3"));
+        suffix += 1;
+    }
+    dest
+}
+
+/// 下载在线搜到的歌曲到当前音乐文件夹（与本地音乐同一个目录）。
+///
+/// 下载完成后会尝试按歌名 / 歌手联网匹配歌词并写入同名 `.lrc`，
+/// 这样扫描本地音乐时可以直接显示同步歌词。部分平台的付费 / 版权受限歌曲
+/// 拿不到音频地址时会返回明确错误，提示用户换平台搜索。
+#[tauri::command]
+pub async fn music_download_online(
+    platform: String,
+    id: String,
+    title: String,
+    artist: String,
+    album: String,
+    duration_ms: u64,
+) -> Result<MusicDownloadResult, String> {
+    let platform = normalize_platform(&platform)?;
+    let title = title.trim().to_string();
+    if title.is_empty() {
+        return Err("歌曲名称为空".into());
+    }
+    let artist = artist.trim().to_string();
+    let album = album.trim().to_string();
+    let dir = resolve_music_dir(None);
+    fs::create_dir_all(&dir).map_err(|e| format!("创建音乐文件夹失败：{e}"))?;
+    let client = online_music_client()?;
+    let (url, referer) = resolve_online_music_url(&client, platform, &id).await?;
+
+    let raw_base = if artist.is_empty() {
+        title.clone()
+    } else {
+        format!("{artist} - {title}")
+    };
+    let base = crate::content::safe_file_name(&raw_base, "song");
+    let dest = unique_song_path(&dir, &base);
+    let tmp = dest.with_extension("mp3.part");
+
+    let download_result = async {
+        let mut resp = client
+            .get(&url)
+            .header("Referer", referer)
+            .send()
+            .await
+            .map_err(|e| format!("下载音频失败：{}", online_error_text(&e)))?;
+        if !resp.status().is_success() {
+            return Err(format!("下载音频失败（HTTP {}）", resp.status().as_u16()));
+        }
+        if let Some(content_type) = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+        {
+            let ct = content_type.to_ascii_lowercase();
+            if ct.starts_with("text/") || ct.contains("json") || ct.contains("html") {
+                return Err("平台返回的不是音频文件（可能该歌曲暂无版权），可以换其他平台搜索".into());
+            }
+        }
+        let mut file = fs::File::create(&tmp).map_err(|e| format!("创建下载文件失败：{e}"))?;
+        let mut total = 0u64;
+        loop {
+            let chunk = resp
+                .chunk()
+                .await
+                .map_err(|e| format!("下载音频中断：{}", online_error_text(&e)))?;
+            let Some(chunk) = chunk else {
+                break;
+            };
+            total = total.saturating_add(chunk.len() as u64);
+            if total > MAX_ONLINE_AUDIO_BYTES {
+                return Err("音频文件过大（超过 200 MB），已停止下载".into());
+            }
+            file.write_all(&chunk)
+                .map_err(|e| format!("写入音乐文件失败：{e}"))?;
+        }
+        file.flush().map_err(|e| format!("写入音乐文件失败：{e}"))?;
+        if total < 1024 {
+            return Err("平台返回的音频文件为空或无效".into());
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(err) = download_result {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    fs::rename(&tmp, &dest).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("保存音乐文件失败：{e}")
+    })?;
+
+    let lyrics = fetch_lyrics_from_lrclib(
+        &title,
+        &artist,
+        &album,
+        duration_ms as f64 / 1000.0,
+    )
+    .await;
+    let lyrics_saved = lyrics
+        .as_ref()
+        .map(|l| write_lrc_for_audio(&dest, l).is_ok())
+        .unwrap_or(false);
+    let file_name = dest
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Ok(MusicDownloadResult {
+        path: dest.to_string_lossy().to_string(),
+        file_name,
+        lyrics_saved,
+    })
 }
 
 fn sniff_image_mime(data: &[u8]) -> Option<String> {
@@ -1338,5 +1999,114 @@ mod tests {
         assert!(artist_matches("周杰伦", "周杰伦"));
         assert!(!artist_matches("Casey Edwards", "Linkin Park"));
         assert!(!artist_matches("", "Anyone"));
+    }
+
+    #[test]
+    fn split_stem_artist_handles_artist_title_file_names() {
+        assert_eq!(
+            split_stem_artist("周杰伦 - 晴天"),
+            ("晴天".to_string(), "周杰伦".to_string())
+        );
+        assert_eq!(
+            split_stem_artist("Bury the Light"),
+            ("Bury the Light".to_string(), String::new())
+        );
+        assert_eq!(
+            split_stem_artist(" - broken"),
+            (" - broken".to_string(), String::new())
+        );
+    }
+
+    #[test]
+    fn online_platform_aliases_and_text_cleaning() {
+        assert_eq!(normalize_platform("netease").unwrap(), "netease");
+        assert_eq!(normalize_platform("163").unwrap(), "netease");
+        assert_eq!(normalize_platform("kuwo").unwrap(), "kuwo");
+        assert_eq!(normalize_platform("kugou").unwrap(), "kugou");
+        assert!(normalize_platform("unknown").is_err());
+        assert_eq!(
+            clean_online_text("晴天&nbsp;(原唱)&apos;s&nbsp; demo"),
+            "晴天 (原唱)'s demo"
+        );
+    }
+
+    #[test]
+    fn writes_lrc_for_downloaded_song() {
+        let dir = std::env::temp_dir().join(format!("mc-music-lrc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let audio = dir.join("周杰伦 - 晴天.mp3");
+        fs::write(&audio, b"mp3").unwrap();
+        let lyrics = MusicLyrics {
+            source: "online".into(),
+            synced: true,
+            lines: vec![
+                LyricLine {
+                    time_ms: Some(56_880),
+                    text: "故事的小黄花".into(),
+                },
+                LyricLine {
+                    time_ms: Some(65_000),
+                    text: "从出生那年就飘着".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        write_lrc_for_audio(&audio, &lyrics).unwrap();
+        let lrc = fs::read_to_string(dir.join("周杰伦 - 晴天.lrc")).unwrap();
+        assert_eq!(lrc, "[00:56.88]故事的小黄花\n[01:05.00]从出生那年就飘着\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn e2e_online_music_search_platforms() {
+        let client = online_music_client().expect("client");
+        let wy = search_netease_music(&client, "起风了").await.expect("netease");
+        let kw = search_kuwo_music(&client, "晴天").await.expect("kuwo");
+        let kg = search_kugou_music(&client, "晴天").await.expect("kugou");
+        println!(
+            "netease={} kuwo={} kugou={}",
+            wy.len(),
+            kw.len(),
+            kg.len()
+        );
+        assert!(!wy.is_empty());
+        assert!(!kw.is_empty());
+        assert!(!kg.is_empty());
+        for song in wy.iter().take(2).chain(kw.iter().take(2)).chain(kg.iter().take(2)) {
+            println!("{} | {} | {} | {} | {}", song.platform, song.id, song.title, song.artist, song.duration_ms);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn e2e_online_music_resolves_urls() {
+        let client = online_music_client().expect("client");
+        let cases: [(&str, &str); 3] = [("netease", "起风了"), ("kuwo", "晴天"), ("kugou", "晴天")];
+        for (platform, query) in cases {
+            let songs = match platform {
+                "netease" => search_netease_music(&client, query).await.unwrap(),
+                "kuwo" => search_kuwo_music(&client, query).await.unwrap(),
+                _ => search_kugou_music(&client, query).await.unwrap(),
+            };
+            assert!(!songs.is_empty());
+            let mut resolved = None;
+            let mut last_err = String::new();
+            for song in songs.iter().take(8) {
+                match resolve_online_music_url(&client, platform, &song.id).await {
+                    Ok(pair) => {
+                        resolved = Some((song.title.clone(), pair.0));
+                        break;
+                    }
+                    Err(err) => last_err = err,
+                }
+            }
+            if let Some((title, url)) = resolved {
+                println!("{platform} -> {title} -> {}...", &url[..url.len().min(80)]);
+            } else {
+                panic!("{platform} 没有解析到可下载地址：{last_err}");
+            }
+        }
     }
 }
