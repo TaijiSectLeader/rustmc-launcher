@@ -11,6 +11,7 @@
 //! - 本地没有歌词时联网向 LRCLIB 公开歌词库匹配歌词，并缓存到启动器数据目录；
 //! - 懒加载歌曲封面（data URL）。
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
@@ -33,7 +34,7 @@ const MAX_EMBEDDED_LYRICS_BYTES: usize = 2 * 1024 * 1024;
 const MAX_COVER_BYTES: usize = 8 * 1024 * 1024;
 const LRCLIB_SEARCH_URL: &str = "https://lrclib.net/api/search";
 const LRCLIB_USER_AGENT: &str =
-    "MCWeatherLauncher/0.13.0 (https://github.com/TaijiSectLeader/rustmc-launcher)";
+    "MCWeatherLauncher/0.14.0 (https://github.com/TaijiSectLeader/rustmc-launcher)";
 const ONLINE_LYRICS_TIMEOUT: Duration = Duration::from_secs(6);
 
 // 在线搜歌（第三方平台公开接口）。各平台返回结构不同，统一整理为 OnlineSong。
@@ -50,11 +51,23 @@ const KUGOU_SONG_URL: &str = "https://m.kugou.com/app/i/getSongInfo.php";
 const MAX_ONLINE_AUDIO_BYTES: u64 = 200 * 1024 * 1024;
 
 
-/// 本机音频 HTTP 服务：只监听 127.0.0.1 随机端口，只允许读取已扫描音乐目录内的音频文件。
+/// 在线流媒体上游来源：只允许通过 `music_stream_url` 注册，前端拿到的是带随机 key 的本机地址。
+#[derive(Debug, Clone)]
+struct StreamSource {
+    url: String,
+    referer: String,
+}
+
+/// 本机音频 HTTP 服务：只监听 127.0.0.1 随机端口。
+/// - `/audio/<token>/<hex path>`：只允许读取已扫描音乐目录内的本地音频文件；
+/// - `/stream/<token>/<key>`：把已注册的在线歌曲上游音频代理给 `<audio>`，支持 Range 拖动；
+/// - `/cover/<token>/<key>`：代理在线歌曲封面图，避免 WebView 跨域/防盗链导致封面裂图。
 struct AudioServer {
     port: u16,
     token: String,
     roots: RwLock<Vec<PathBuf>>,
+    streams: RwLock<HashMap<String, StreamSource>>,
+    covers: RwLock<HashMap<String, StreamSource>>,
 }
 
 static AUDIO_SERVER: OnceLock<Option<AudioServer>> = OnceLock::new();
@@ -81,6 +94,8 @@ fn audio_server() -> Option<&'static AudioServer> {
                 port,
                 token,
                 roots: RwLock::new(Vec::new()),
+                streams: RwLock::new(HashMap::new()),
+                covers: RwLock::new(HashMap::new()),
             })
         })
         .as_ref()
@@ -90,6 +105,61 @@ impl AudioServer {
     fn track_url(&self, canonical: &Path) -> String {
         let hex_path = hex::encode(canonical.to_string_lossy().as_bytes());
         format!("http://127.0.0.1:{}/audio/{}/{}", self.port, self.token, hex_path)
+    }
+
+    /// 注册一条在线音频流，返回前端可访问的本机代理地址。
+    /// 只保留最近约 128 条记录，避免长时间使用后无限增长。
+    fn register_stream(&self, url: String, referer: &str) -> String {
+        let mut key_bytes = [0u8; 12];
+        rand::rng().fill_bytes(&mut key_bytes);
+        let key = hex::encode(key_bytes);
+        let mut streams = self.streams.write().unwrap_or_else(|e| e.into_inner());
+        if streams.len() >= 256 {
+            streams.clear();
+        }
+        streams.insert(
+            key.clone(),
+            StreamSource {
+                url,
+                referer: referer.to_string(),
+            },
+        );
+        format!("http://127.0.0.1:{}/stream/{}/{}", self.port, self.token, key)
+    }
+
+    fn stream_source(&self, key: &str) -> Option<StreamSource> {
+        self.streams
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .cloned()
+    }
+
+    /// 注册一张在线封面图，返回本机代理地址；与音频流分开存放，避免互相挤掉。
+    fn register_cover(&self, url: String, referer: &str) -> String {
+        let mut key_bytes = [0u8; 12];
+        rand::rng().fill_bytes(&mut key_bytes);
+        let key = hex::encode(key_bytes);
+        let mut covers = self.covers.write().unwrap_or_else(|e| e.into_inner());
+        if covers.len() >= 512 {
+            covers.clear();
+        }
+        covers.insert(
+            key.clone(),
+            StreamSource {
+                url,
+                referer: referer.to_string(),
+            },
+        );
+        format!("http://127.0.0.1:{}/cover/{}/{}", self.port, self.token, key)
+    }
+
+    fn cover_source(&self, key: &str) -> Option<StreamSource> {
+        self.covers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .cloned()
     }
 
     fn allow_root(&self, dir: &Path) {
@@ -165,6 +235,7 @@ fn respond_text(stream: &mut TcpStream, status: u16, body: &str) -> std::io::Res
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        502 => "Bad Gateway",
         503 => "Service Unavailable",
         _ => "Error",
     };
@@ -173,6 +244,112 @@ fn respond_text(stream: &mut TcpStream, status: u16, body: &str) -> std::io::Res
         body.len()
     );
     stream.write_all(resp.as_bytes())
+}
+
+fn header_value<'a>(headers: &'a [&str], name: &str) -> Option<&'a str> {
+    let prefix = format!("{name}:");
+    headers.iter().find_map(|line| {
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with(&prefix) {
+            line.split_once(':').map(|(_, v)| v.trim())
+        } else {
+            None
+        }
+    })
+}
+
+/// 把已注册的在线音频上游代理给本机 `<audio>`。
+///
+/// 在线平台 CDN 往往检查 Referer / UA，且浏览器直接跨域播放容易被 WebView 拦截；
+/// 这里在启动器后端带正确请求头转发，支持 Range，因此在线歌曲无需下载就能播放和拖动进度。
+fn handle_stream_proxy(
+    stream: &mut TcpStream,
+    source: &StreamSource,
+    method: &str,
+    range_header: Option<&str>,
+    fallback_content_type: &str,
+) -> std::io::Result<()> {
+    let client = match reqwest::blocking::Client::builder()
+        .user_agent(ONLINE_MUSIC_USER_AGENT)
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(600))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return respond_text(stream, 503, "Service Unavailable"),
+    };
+    let is_head = method == "HEAD";
+    let method = if is_head {
+        reqwest::Method::HEAD
+    } else {
+        reqwest::Method::GET
+    };
+    let mut req = client
+        .request(method, &source.url)
+        .header("Referer", &source.referer)
+        .header("Accept", "*/*")
+        .header("Accept-Encoding", "identity");
+    if !source.referer.is_empty() {
+        req = req.header("Origin", source.referer.trim_end_matches('/'));
+    }
+    if let Some(range) = range_header {
+        req = req.header("Range", range);
+    }
+    let mut resp = match req.send() {
+        Ok(r) => r,
+        Err(_) => return respond_text(stream, 502, "Bad Gateway"),
+    };
+    let status = resp.status().as_u16();
+    if !(status == 200 || status == 206 || status == 416) {
+        return respond_text(stream, 502, "Bad Gateway");
+    }
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or(fallback_content_type)
+        .to_string();
+    let content_length = resp
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let content_range = resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let reason = match status {
+        200 => "OK",
+        206 => "Partial Content",
+        416 => "Range Not Satisfiable",
+        _ => "OK",
+    };
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nConnection: close\r\nCache-Control: no-store\r\n"
+    );
+    if let Some(len) = &content_length {
+        head.push_str(&format!("Content-Length: {len}\r\n"));
+    }
+    if let Some(cr) = &content_range {
+        head.push_str(&format!("Content-Range: {cr}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes())?;
+    if is_head || status == 416 {
+        return Ok(());
+    }
+    let mut io_buf = vec![0u8; 64 * 1024];
+    loop {
+        match resp.read(&mut io_buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                stream.write_all(&io_buf[..n])?;
+            }
+            Err(_) => break,
+        }
+    }
+    Ok(())
 }
 
 fn handle_audio_client(mut stream: TcpStream) -> std::io::Result<()> {
@@ -193,6 +370,7 @@ fn handle_audio_client(mut stream: TcpStream) -> std::io::Result<()> {
     let req = String::from_utf8_lossy(&buf);
     let mut lines = req.split("\r\n");
     let first = lines.next().unwrap_or("");
+    let header_lines: Vec<&str> = lines.collect();
     let mut parts = first.split_whitespace();
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
@@ -202,6 +380,38 @@ fn handle_audio_client(mut stream: TcpStream) -> std::io::Result<()> {
     let Some(server) = audio_server() else {
         return respond_text(&mut stream, 503, "Service Unavailable");
     };
+    let range_header = header_value(&header_lines, "range").map(str::to_string);
+
+    // 在线封面代理：/cover/<token>/<随机 key>。
+    if let Some(rest) = target.strip_prefix("/cover/") {
+        let (token, key) = rest.split_once('/').unwrap_or(("", ""));
+        if token.is_empty() || token != server.token {
+            return respond_text(&mut stream, 403, "Forbidden");
+        }
+        let Some(source) = server.cover_source(key) else {
+            return respond_text(&mut stream, 404, "Not Found");
+        };
+        return handle_stream_proxy(&mut stream, &source, method, None, "image/jpeg");
+    }
+
+    // 在线音频代理：/stream/<token>/<随机 key>，只能访问后端注册过的上游地址。
+    if let Some(rest) = target.strip_prefix("/stream/") {
+        let (token, key) = rest.split_once('/').unwrap_or(("", ""));
+        if token.is_empty() || token != server.token {
+            return respond_text(&mut stream, 403, "Forbidden");
+        }
+        let Some(source) = server.stream_source(key) else {
+            return respond_text(&mut stream, 404, "Not Found");
+        };
+        return handle_stream_proxy(
+            &mut stream,
+            &source,
+            method,
+            range_header.as_deref(),
+            "audio/mpeg",
+        );
+    }
+
     let Some(rest) = target.strip_prefix("/audio/") else {
         return respond_text(&mut stream, 404, "Not Found");
     };
@@ -229,10 +439,6 @@ fn handle_audio_client(mut stream: TcpStream) -> std::io::Result<()> {
     if total == 0 {
         return respond_text(&mut stream, 404, "Not Found");
     }
-    let range_header = lines
-        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
-        .and_then(|l| l.split_once(':'))
-        .map(|(_, v)| v.trim().to_string());
     let (start, end, partial) = match parse_range(range_header.as_deref(), total) {
         Some((s, e)) => (s, e, true),
         None if range_header.is_some() => {
@@ -320,6 +526,9 @@ pub struct OnlineSong {
     pub artist: String,
     pub album: String,
     pub duration_ms: u64,
+    /// 专辑封面地址（网易云/酷我提供；没有时为空字符串）。
+    #[serde(default)]
+    pub cover: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1040,10 +1249,13 @@ async fn search_netease_music(
     client: &reqwest::Client,
     query: &str,
 ) -> Result<Vec<OnlineSong>, String> {
-    let resp = client
+    let mut request = client
         .post(NETEASE_SEARCH_URL)
-        .header("Referer", "https://music.163.com/")
-        .header("Cookie", "os=pc")
+        .header("Referer", "https://music.163.com/");
+    if let Some(cookie) = netease_cookie_header() {
+        request = request.header("Cookie", cookie);
+    }
+    let resp = request
         .form(&[
             ("s", query),
             ("type", "1"),
@@ -1106,6 +1318,12 @@ async fn search_netease_music(
             .or_else(|| song.get("duration"))
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
+        let cover = song
+            .pointer("/al/picUrl")
+            .or_else(|| song.pointer("/album/picUrl"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .replace("http://", "https://");
         out.push(OnlineSong {
             platform: "netease".into(),
             id,
@@ -1113,6 +1331,7 @@ async fn search_netease_music(
             artist,
             album,
             duration_ms,
+            cover,
         });
     }
     Ok(out)
@@ -1189,6 +1408,17 @@ async fn search_kuwo_music(
                     .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
             })
             .unwrap_or(0);
+        let pic_path = item
+            .get("web_albumpic_short")
+            .map(value_string)
+            .unwrap_or_default();
+        let cover = if pic_path.starts_with("http") {
+            pic_path
+        } else if pic_path.is_empty() {
+            String::new()
+        } else {
+            format!("https://img4.kuwo.cn/star/albumcover/{}", pic_path.trim_start_matches('/'))
+        };
         out.push(OnlineSong {
             platform: "kuwo".into(),
             id,
@@ -1196,6 +1426,7 @@ async fn search_kuwo_music(
             artist,
             album,
             duration_ms: duration_sec.saturating_mul(1000),
+            cover,
         });
     }
     Ok(out)
@@ -1268,6 +1499,12 @@ async fn search_kugou_music(
                     .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
             })
             .unwrap_or(0);
+        let cover = item
+            .get("Image")
+            .or_else(|| item.get("image"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .replace("http://", "https://");
         out.push(OnlineSong {
             platform: "kugou".into(),
             id,
@@ -1275,6 +1512,7 @@ async fn search_kugou_music(
             artist,
             album,
             duration_ms: duration_sec.saturating_mul(1000),
+            cover,
         });
     }
     Ok(out)
@@ -1292,12 +1530,495 @@ pub async fn music_search_online(
         return Err("请先输入歌曲名、歌手或专辑".into());
     }
     let client = online_music_client()?;
-    match platform {
-        "netease" => search_netease_music(&client, query).await,
-        "kuwo" => search_kuwo_music(&client, query).await,
-        "kugou" => search_kugou_music(&client, query).await,
-        _ => Err("不支持的平台".into()),
+    let mut songs = match platform {
+        "netease" => search_netease_music(&client, query).await?,
+        "kuwo" => search_kuwo_music(&client, query).await?,
+        "kugou" => search_kugou_music(&client, query).await?,
+        _ => return Err("不支持的平台".into()),
+    };
+    // 封面也走本机代理：WebView 直接加载 CDN 图片可能因防盗链/TLS/跨域裂图。
+    if let Some(server) = audio_server() {
+        let referer = match platform {
+            "netease" => "https://music.163.com/",
+            "kuwo" => "https://www.kuwo.cn/",
+            _ => "https://www.kugou.com/",
+        };
+        for song in &mut songs {
+            let cover = song.cover.trim();
+            if cover.starts_with("http://") || cover.starts_with("https://") {
+                song.cover = server.register_cover(cover.to_string(), referer);
+            }
+        }
     }
+    Ok(songs)
+}
+
+/* ---------------- 在线播放流、音乐账号与在线歌词 ---------------- */
+
+const NETEASE_QR_KEY_URL: &str = "https://music.163.com/api/login/qrcode/unikey";
+const NETEASE_QR_POLL_URL: &str = "https://music.163.com/api/login/qrcode/client/login";
+const NETEASE_ACCOUNT_URL: &str = "https://music.163.com/api/w/nuser/account/get";
+const NETEASE_LYRIC_URL: &str = "https://music.163.com/api/song/lyric";
+const KUWO_LYRIC_URL: &str = "https://m.kuwo.cn/newh5/singles/songinfoandlrc";
+const ACCOUNT_FILE_NAME: &str = "music_account.json";
+
+/// 本机保存的音乐账号（目前支持网易云音乐扫码登录）。
+/// Cookie 使用启动器统一的 AES-256-GCM 本机加密保存，不写明文。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct StoredMusicAccount {
+    #[serde(default)]
+    platform: String,
+    #[serde(default)]
+    cookie_enc: String,
+    #[serde(default)]
+    user_id: u64,
+    #[serde(default)]
+    nickname: String,
+    #[serde(default)]
+    avatar_url: String,
+    #[serde(default)]
+    vip_type: u32,
+}
+
+/// 返回给前端的音乐账号状态（不含 Cookie）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MusicAccountStatus {
+    pub logged_in: bool,
+    pub platform: String,
+    pub user_id: u64,
+    pub nickname: String,
+    pub avatar_url: String,
+    pub vip_type: u32,
+}
+
+impl MusicAccountStatus {
+    fn logged_out() -> Self {
+        Self {
+            logged_in: false,
+            platform: "netease".into(),
+            user_id: 0,
+            nickname: String::new(),
+            avatar_url: String::new(),
+            vip_type: 0,
+        }
+    }
+}
+
+/// 发起扫码登录时返回的二维码信息。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MusicQrLogin {
+    /// 当前二维码会话 key，轮询时需要带回。
+    pub key: String,
+    /// 二维码里的登录地址（排查问题用）。
+    pub url: String,
+    /// `data:image/svg+xml;base64,...`，可直接放进 `<img src>`。
+    pub qr_data_url: String,
+}
+
+/// 扫码轮询结果：status 为 waiting / scanned / confirmed / expired / error。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MusicQrPoll {
+    pub status: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<MusicAccountStatus>,
+}
+
+fn account_file_path() -> PathBuf {
+    crate::paths::root_dir().join(ACCOUNT_FILE_NAME)
+}
+
+fn load_stored_account() -> Option<StoredMusicAccount> {
+    let text = fs::read_to_string(account_file_path()).ok()?;
+    let account: StoredMusicAccount = serde_json::from_str(&text).ok()?;
+    if account.platform != "netease" || account.cookie_enc.trim().is_empty() {
+        return None;
+    }
+    Some(account)
+}
+
+fn stored_account_cookie(account: &StoredMusicAccount) -> Option<String> {
+    crate::secret::decrypt(&account.cookie_enc)
+        .ok()
+        .map(|c| c.replace(['\r', '\n'], ""))
+        .filter(|c| !c.trim().is_empty())
+}
+
+fn save_stored_account(account: &StoredMusicAccount) -> Result<(), String> {
+    let path = account_file_path();
+    let text = serde_json::to_string_pretty(account).map_err(|e| format!("保存音乐账号失败：{e}"))?;
+    fs::write(&path, text).map_err(|e| format!("保存音乐账号失败：{e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn account_status_from_stored(account: &StoredMusicAccount) -> MusicAccountStatus {
+    MusicAccountStatus {
+        logged_in: stored_account_cookie(account).is_some(),
+        platform: "netease".into(),
+        user_id: account.user_id,
+        nickname: account.nickname.clone(),
+        avatar_url: account.avatar_url.clone(),
+        vip_type: account.vip_type,
+    }
+}
+
+/// 请求网易云接口时统一附带的账号 Cookie：未登录时返回 None。
+///
+/// 注意：不能凭空塞 `Cookie: os=pc`，否则网易云风控会返回 code -462
+/// 「检测到您的网络环境存在风险」；平台参数只通过 query 里的 `os=pc` 传递。
+fn netease_cookie_header() -> Option<String> {
+    load_stored_account().and_then(|a| stored_account_cookie(&a))
+}
+
+fn httpsify(url: &str) -> String {
+    let url = url.trim();
+    if let Some(rest) = url.strip_prefix("http://") {
+        format!("https://{rest}")
+    } else {
+        url.to_string()
+    }
+}
+
+fn json_u64(value: Option<&serde_json::Value>) -> u64 {
+    value
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        })
+        .unwrap_or(0)
+}
+
+fn parse_netease_profile(
+    value: &serde_json::Value,
+    cookie_enc: String,
+    prev: &StoredMusicAccount,
+) -> StoredMusicAccount {
+    let account = value.get("account");
+    let profile = value.get("profile");
+    let user_id = json_u64(profile.and_then(|p| p.get("userId")))
+        .max(json_u64(account.and_then(|a| a.get("id"))));
+    let nickname = profile
+        .and_then(|p| p.get("nickname"))
+        .or_else(|| account.and_then(|a| a.get("userName")))
+        .and_then(|v| v.as_str())
+        .map(clean_online_text)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "网易云用户".to_string());
+    let avatar_url = profile
+        .and_then(|p| p.get("avatarUrl"))
+        .and_then(|v| v.as_str())
+        .map(httpsify)
+        .unwrap_or_default();
+    let vip_type = json_u64(profile.and_then(|p| p.get("vipType")))
+        .max(json_u64(account.and_then(|a| a.get("vipType")))) as u32;
+    StoredMusicAccount {
+        platform: "netease".into(),
+        cookie_enc,
+        user_id,
+        nickname,
+        avatar_url,
+        vip_type: vip_type.max(prev.vip_type),
+    }
+}
+
+/// 读取当前音乐账号登录状态。
+#[tauri::command]
+pub fn music_account_status() -> MusicAccountStatus {
+    match load_stored_account() {
+        Some(account) if stored_account_cookie(&account).is_some() => account_status_from_stored(&account),
+        _ => MusicAccountStatus::logged_out(),
+    }
+}
+
+/// 退出当前音乐账号（清除本机保存的 Cookie）。
+#[tauri::command]
+pub fn music_account_logout() -> Result<(), String> {
+    let path = account_file_path();
+    if path.exists() {
+        fs::remove_file(path).map_err(|e| format!("退出音乐账号失败：{e}"))?;
+    }
+    Ok(())
+}
+
+/// 生成网易云音乐扫码登录二维码。
+#[tauri::command]
+pub async fn music_account_qr_start() -> Result<MusicQrLogin, String> {
+    let client = online_music_client()?;
+    let resp = client
+        .get(NETEASE_QR_KEY_URL)
+        .header("Referer", "https://music.163.com/")
+        .query(&[("type", "1"), ("os", "pc")])
+        .send()
+        .await
+        .map_err(|e| format!("获取登录二维码失败：{}", online_error_text(&e)))?;
+    if !resp.status().is_success() {
+        return Err(format!("获取登录二维码失败（HTTP {}）", resp.status().as_u16()));
+    }
+    let value: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("登录二维码返回数据无法解析：{e}"))?;
+    let key = value
+        .get("unikey")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            let msg = value
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("没有返回二维码 key");
+            format!("获取登录二维码失败：{msg}")
+        })?;
+    let url = format!("https://music.163.com/login?codekey={key}");
+    let code = qrcode::QrCode::new(url.as_bytes())
+        .map_err(|e| format!("生成登录二维码失败：{e}"))?;
+    use qrcode::render::svg;
+    let svg = code
+        .render::<svg::Color>()
+        .min_dimensions(220, 220)
+        .quiet_zone(true)
+        .dark_color(svg::Color("#111827"))
+        .light_color(svg::Color("#ffffff"))
+        .build();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(svg.as_bytes());
+    Ok(MusicQrLogin {
+        key,
+        url,
+        qr_data_url: format!("data:image/svg+xml;base64,{encoded}"),
+    })
+}
+
+/// 轮询扫码状态：等待扫码(801) → 已扫码待确认(802) → 登录成功(803) → 过期(800)。
+#[tauri::command]
+pub async fn music_account_qr_poll(key: String) -> Result<MusicQrPoll, String> {
+    let key = key.trim();
+    if key.is_empty() {
+        return Err("二维码 key 为空".into());
+    }
+    let client = online_music_client()?;
+    let resp = client
+        .get(NETEASE_QR_POLL_URL)
+        .header("Referer", "https://music.163.com/")
+        .query(&[("type", "1"), ("key", key), ("os", "pc")])
+        .send()
+        .await
+        .map_err(|e| format!("查询扫码状态失败：{}", online_error_text(&e)))?;
+    if !resp.status().is_success() {
+        return Err(format!("查询扫码状态失败（HTTP {}）", resp.status().as_u16()));
+    }
+    let value: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("扫码状态返回数据无法解析：{e}"))?;
+    let code = json_u64(value.get("code")) as u32;
+    let message = value
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let waiting = |msg: &str| MusicQrPoll {
+        status: "waiting".into(),
+        message: msg.to_string(),
+        account: None,
+    };
+    match code {
+        800 => Ok(MusicQrPoll {
+            status: "expired".into(),
+            message: if message.is_empty() { "二维码已过期，请刷新".into() } else { message },
+            account: None,
+        }),
+        801 => Ok(waiting("等待使用网易云音乐 App 扫码")),
+        802 => Ok(MusicQrPoll {
+            status: "scanned".into(),
+            message: "已扫码，请在手机上点击确认登录".into(),
+            account: None,
+        }),
+        803 => {
+            let cookie = value
+                .get("cookie")
+                .and_then(|v| v.as_str())
+                .map(|c| c.replace(['\r', '\n'], ""))
+                .unwrap_or_default();
+            if cookie.trim().is_empty() {
+                return Ok(MusicQrPoll {
+                    status: "error".into(),
+                    message: "网易云没有返回登录凭据，请刷新二维码重试".into(),
+                    account: None,
+                });
+            }
+            let cookie_enc = crate::secret::encrypt(&cookie)
+                .map_err(|e| format!("保存音乐账号失败：{e}"))?;
+            let prev = load_stored_account().unwrap_or_default();
+            let mut account = StoredMusicAccount {
+                platform: "netease".into(),
+                cookie_enc: cookie_enc.clone(),
+                ..Default::default()
+            };
+            // 拉取昵称 / 头像；失败也保留登录状态，避免扫码成功后因资料接口临时异常而白扫。
+            if let Ok(profile_resp) = client
+                .get(NETEASE_ACCOUNT_URL)
+                .header("Referer", "https://music.163.com/")
+                .header("Cookie", cookie.as_str())
+                .query(&[("os", "pc")])
+                .send()
+                .await
+                && profile_resp.status().is_success()
+                && let Ok(profile_value) = profile_resp.json::<serde_json::Value>().await
+                && profile_value.get("code").and_then(|v| v.as_u64()) == Some(200)
+            {
+                account = parse_netease_profile(&profile_value, cookie_enc, &prev);
+            }
+            save_stored_account(&account)?;
+            let status = account_status_from_stored(&account);
+            Ok(MusicQrPoll {
+                status: "confirmed".into(),
+                message: "登录成功".into(),
+                account: Some(status),
+            })
+        }
+        _ => Ok(MusicQrPoll {
+            status: "error".into(),
+            message: if message.is_empty() { format!("扫码登录失败（code {code}）") } else { message },
+            account: None,
+        }),
+    }
+}
+
+/// 在线歌曲可播放地址：返回带随机 key 的本机代理 URL（不需要先下载）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnlineStreamInfo {
+    pub url: String,
+    pub platform: String,
+    pub id: String,
+}
+
+/// 解析在线歌曲流并注册到本机代理，`<audio>` 直接播放这个本机地址即可。
+///
+/// 在线歌曲不会写入音乐文件夹；只有用户点「下载」时才落盘。
+#[tauri::command]
+pub async fn music_stream_url(platform: String, id: String) -> Result<OnlineStreamInfo, String> {
+    let platform = normalize_platform(&platform)?;
+    let id = id.trim().to_string();
+    if id.is_empty() {
+        return Err("歌曲 ID 为空".into());
+    }
+    let client = online_music_client()?;
+    let (url, referer) = resolve_online_music_url(&client, platform, &id).await?;
+    let server = audio_server().ok_or_else(|| "初始化本地音频服务失败".to_string())?;
+    let local_url = server.register_stream(url, referer);
+    Ok(OnlineStreamInfo {
+        url: local_url,
+        platform: platform.into(),
+        id,
+    })
+}
+
+async fn fetch_netease_lyric(client: &reqwest::Client, id: &str) -> Option<MusicLyrics> {
+    let mut request = client
+        .get(NETEASE_LYRIC_URL)
+        .header("Referer", "https://music.163.com/");
+    if let Some(cookie) = netease_cookie_header() {
+        request = request.header("Cookie", cookie);
+    }
+    let resp = request
+        .query(&[("id", id.trim()), ("lv", "1"), ("kv", "1"), ("tv", "-1"), ("os", "pc")])
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let value: serde_json::Value = resp.json().await.ok()?;
+    let text = value.pointer("/lrc/lyric").and_then(|v| v.as_str())?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    let parsed = parse_lyrics(text, "online");
+    (!parsed.lines.is_empty()).then_some(parsed)
+}
+
+async fn fetch_kuwo_lyric(client: &reqwest::Client, id: &str) -> Option<MusicLyrics> {
+    let resp = client
+        .get(KUWO_LYRIC_URL)
+        .header("Referer", "https://www.kuwo.cn/")
+        .query(&[("musicId", id.trim())])
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let value: serde_json::Value = resp.json().await.ok()?;
+    let list = value.pointer("/data/lrclist").and_then(|v| v.as_array())?;
+    let mut lrc = String::new();
+    for item in list {
+        let text = item
+            .get("lineLyric")
+            .map(value_string)
+            .unwrap_or_default();
+        if text.trim().is_empty() {
+            continue;
+        }
+        let sec = item
+            .get("time")
+            .and_then(|v| {
+                v.as_f64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+            })
+            .unwrap_or(0.0)
+            .max(0.0);
+        let minutes = (sec / 60.0).floor() as u64;
+        let seconds = sec - (minutes as f64) * 60.0;
+        lrc.push_str(&format!("[{:02}:{:05.2}]{}\n", minutes, seconds, text));
+    }
+    if lrc.trim().is_empty() {
+        return None;
+    }
+    let parsed = parse_lyrics(&lrc, "online");
+    (!parsed.lines.is_empty()).then_some(parsed)
+}
+
+/// 在线歌曲歌词：优先使用平台自己的同步歌词，没有时回退 LRCLIB。
+#[tauri::command]
+pub async fn music_online_lyrics(
+    platform: String,
+    id: String,
+    title: String,
+    artist: String,
+    album: String,
+    duration_ms: u64,
+) -> Result<MusicLyrics, String> {
+    let platform = normalize_platform(&platform)?;
+    let client = online_music_client()?;
+    let mut parsed = match platform {
+        "netease" => fetch_netease_lyric(&client, &id).await,
+        "kuwo" => fetch_kuwo_lyric(&client, &id).await,
+        _ => None,
+    };
+    if parsed.is_none() {
+        parsed = fetch_lyrics_from_lrclib(
+            title.trim(),
+            artist.trim(),
+            album.trim(),
+            duration_ms as f64 / 1000.0,
+        )
+        .await;
+    }
+    Ok(parsed.unwrap_or(MusicLyrics {
+        source: "none".into(),
+        ..Default::default()
+    }))
 }
 
 /// 解析某个平台歌曲的实际可下载音频地址与下载时需要携带的 Referer。
@@ -1312,15 +2033,19 @@ async fn resolve_online_music_url(
     match platform {
         "netease" => {
             let ids = format!("[{}]", id.trim());
-            let resp = client
+            let mut request = client
                 .get(NETEASE_SONG_URL)
-                .header("Referer", "https://music.163.com/")
-                .header("Cookie", "os=pc")
+                .header("Referer", "https://music.163.com/");
+            if let Some(cookie) = netease_cookie_header() {
+                request = request.header("Cookie", cookie);
+            }
+            let resp = request
                 .query(&[
                     ("id", id.trim()),
                     ("ids", ids.as_str()),
                     ("level", "standard"),
                     ("encodeType", "mp3"),
+                    ("os", "pc"),
                 ])
                 .send()
                 .await
@@ -2108,5 +2833,65 @@ mod tests {
                 panic!("{platform} 没有解析到可下载地址：{last_err}");
             }
         }
+    }
+
+    #[test]
+    fn parses_netease_account_profile() {
+        let value: serde_json::Value = serde_json::from_str(
+            r#"{"code":200,"account":{"id":42,"userName":"demo","vipType":11},"profile":{"userId":42,"nickname":"测试用户","avatarUrl":"http://p1.music.126.net/a.jpg","vipType":11}}"#,
+        )
+        .unwrap();
+        let prev = StoredMusicAccount::default();
+        let account = parse_netease_profile(&value, "enc".into(), &prev);
+        assert_eq!(account.platform, "netease");
+        assert_eq!(account.user_id, 42);
+        assert_eq!(account.nickname, "测试用户");
+        assert_eq!(account.avatar_url, "https://p1.music.126.net/a.jpg");
+        assert_eq!(account.vip_type, 11);
+    }
+
+    #[test]
+    fn stored_account_status_requires_decryptable_cookie() {
+        let encrypted = crate::secret::encrypt("MUSIC_U=abc; __csrf=def").unwrap();
+        let account = StoredMusicAccount {
+            platform: "netease".into(),
+            cookie_enc: encrypted,
+            user_id: 7,
+            nickname: "用户".into(),
+            ..Default::default()
+        };
+        let status = account_status_from_stored(&account);
+        assert!(status.logged_in);
+        assert_eq!(status.nickname, "用户");
+        assert_eq!(stored_account_cookie(&account).as_deref(), Some("MUSIC_U=abc; __csrf=def"));
+        let broken = StoredMusicAccount {
+            cookie_enc: "enc:v1:broken".into(),
+            ..account
+        };
+        assert!(stored_account_cookie(&broken).is_none());
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn e2e_online_music_stream_and_lyrics() {
+        let client = online_music_client().expect("client");
+        let songs = search_netease_music(&client, "Bury the Light").await.unwrap();
+        assert!(!songs.is_empty());
+        let song = &songs[0];
+        let (url, referer) = resolve_online_music_url(&client, "netease", &song.id).await.unwrap();
+        println!("stream url {} referer={referer}", &url[..url.len().min(90)]);
+        let resp = client
+            .get(&url)
+            .header("Referer", referer)
+            .header("Range", "bytes=0-1023")
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success());
+        let bytes = resp.bytes().await.unwrap();
+        assert!(bytes.len() >= 512);
+        let lyrics = fetch_netease_lyric(&client, &song.id).await;
+        println!("lyrics lines={:?}", lyrics.as_ref().map(|l| l.lines.len()));
+        assert!(lyrics.is_some());
     }
 }

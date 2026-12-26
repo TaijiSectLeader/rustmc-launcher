@@ -1,6 +1,6 @@
 [package]
 name = "mc-weather-launcher"
-version = "0.13.0"
+version = "0.14.0"
 description = "MC 天气启动器 —— Tauri 2 桌面端（Rust 后端 + 原生 Web 前端，全新重写）"
 edition = "2024"
 
@@ -17,7 +17,7 @@ anyhow = "1"
 thiserror = "1"
 futures = "0.3"
 tokio = { version = "1", features = ["full"] }
-reqwest = { version = "0.13", default-features = false, features = ["form", "json", "query", "rustls", "stream", "multipart"] }
+reqwest = { version = "0.13", default-features = false, features = ["form", "json", "query", "rustls", "stream", "multipart", "blocking"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 tar = "0.4"
 flate2 = "1.0"
@@ -33,6 +33,7 @@ rand = "0.10"
 aes-gcm = "0.10"
 encoding_rs = "0.8"
 lofty = "0.26"
+qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
 
 [features]
 # 正式发布启用；开发期关闭以保留控制台输出。

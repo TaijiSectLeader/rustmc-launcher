@@ -16,6 +16,7 @@
 
 mod accounts;
 mod ai;
+mod server_ai;
 mod authlib;
 mod avatar;
 mod cancel;
@@ -182,6 +183,12 @@ pub fn run() {
             music::music_cover,
             music::music_search_online,
             music::music_download_online,
+            music::music_stream_url,
+            music::music_online_lyrics,
+            music::music_account_status,
+            music::music_account_logout,
+            music::music_account_qr_start,
+            music::music_account_qr_poll,
             // 联机
             lan::lan_ensure_started,
             lan::lan_runtime,
@@ -222,6 +229,8 @@ pub fn run() {
             server::delete_server_file,
             server::import_server_files,
             server::open_server_folder,
+            server_ai::server_ai_context,
+            server_ai::server_ai_chat,
         ])
         .build(tauri::generate_context!())
         .expect("启动器初始化失败");

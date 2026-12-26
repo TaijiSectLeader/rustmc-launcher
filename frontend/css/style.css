@@ -2024,6 +2024,48 @@ body[data-mode="studio"] #task-dock { display: none !important; }
 .music-online-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .music-online-side { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
 .music-online-dl { width: auto; padding: 4px 10px; font-size: 11px; white-space: nowrap; }
+.music-online-play { width: auto; padding: 4px 11px; font-size: 11px; white-space: nowrap; background: rgba(39, 214, 230, 0.16); border: 1px solid rgba(39, 214, 230, 0.35); color: #9aeef5; }
+.music-online-play:hover { background: rgba(39, 214, 230, 0.28); }
+.music-online-play.active { background: var(--accent, #27d6e6); color: #07131a; border-color: transparent; font-weight: 600; }
+.music-online-item.active { background: rgba(39, 214, 230, 0.12); border-color: rgba(39, 214, 230, 0.4); }
+.music-online-cover {
+  width: 38px; height: 38px; border-radius: 7px; flex-shrink: 0; overflow: hidden;
+  background: linear-gradient(145deg, #223a70, #101d33); border: 1px solid rgba(255, 255, 255, 0.12);
+  display: flex; align-items: center; justify-content: center; color: rgba(142, 233, 242, 0.6); font-size: 18px;
+}
+.music-online-cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.music-online-info .music-eq { display: inline-flex; vertical-align: middle; margin-right: 5px; }
+
+/* 音乐账号栏与扫码登录弹窗 */
+.music-account-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 7px 9px; margin-top: 8px; border-radius: 8px;
+  background: rgba(10, 16, 24, 0.45); border: 1px solid var(--line);
+}
+.music-account-hint { font-size: 11px; color: var(--text-dim); }
+.music-account-bar .btn-sm { padding: 4px 9px; font-size: 11px; white-space: nowrap; }
+.music-account-user { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.music-account-avatar {
+  width: 28px; height: 28px; border-radius: 50%; overflow: hidden; flex-shrink: 0;
+  display: flex; align-items: center; justify-content: center;
+  background: linear-gradient(145deg, #2b4c8c, #12233d); color: #9aeef5; font-size: 13px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+.music-account-avatar img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.music-account-meta { display: flex; flex-direction: column; min-width: 0; gap: 1px; }
+.music-account-name { font-size: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.music-account-name .music-badge { margin-left: 5px; padding: 1px 5px; font-size: 9px; vertical-align: middle; }
+.music-account-sub { font-size: 10px; color: var(--text-dim); }
+.music-login-card .modal-body { align-items: center; text-align: center; gap: 12px; }
+.music-qr-box {
+  width: 236px; height: 236px; padding: 8px; border-radius: 14px; background: #fff;
+  display: flex; align-items: center; justify-content: center; overflow: hidden;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+}
+.music-qr-box img { width: 220px; height: 220px; display: block; }
+.music-qr-box .loading-text, .music-qr-box .music-empty { color: #243244; font-size: 12px; }
+.music-qr-box.expired img { opacity: 0.25; filter: grayscale(1); }
+.music-qr-status { font-size: 13px; color: var(--text); min-height: 20px; }
 
 .music-stage { display: flex; flex-direction: column; gap: 14px; min-height: 0; min-width: 0; }
 .music-now { display: flex; gap: 18px; padding: 18px; align-items: center; flex-shrink: 0; }
@@ -2130,3 +2172,103 @@ body[data-mode="studio"] #task-dock { display: none !important; }
 body[data-mode="studio"] #music-mini { display: none !important; }
 /* 迷你播放条出现时，启动页左侧账号/实例栏底部留出滚动空间，避免遮住最下面的按钮 */
 body.has-music-mini .play-layout .account-col { padding-bottom: 92px; }
+
+/* ---------------- 服务器 AI 修复 ---------------- */
+.server-ai-layout { display: flex; flex-direction: column; gap: 12px; min-height: 0; padding-bottom: 8px; }
+.server-ai-context {
+  border: 1px solid var(--line); border-radius: 10px; padding: 12px;
+  background: rgba(10, 16, 24, 0.38); display: flex; flex-direction: column; gap: 10px;
+}
+.server-ai-head { display: flex; justify-content: space-between; gap: 10px; align-items: flex-start; flex-wrap: wrap; }
+.server-ai-title { font-size: 14px; font-weight: 600; margin-bottom: 3px; }
+.server-ai-config-line { font-size: 11px; line-height: 1.6; word-break: break-all; }
+.server-ai-config-line b { color: var(--text); font-weight: 600; }
+.server-ai-head-actions { display: flex; gap: 6px; flex-shrink: 0; flex-wrap: wrap; }
+.server-ai-head-actions .btn-sm, .server-ai-external-actions .btn-sm { width: auto; padding: 5px 10px; font-size: 11px; }
+.server-ai-warn {
+  padding: 8px 10px; border-radius: 8px; font-size: 12px; line-height: 1.7;
+  background: rgba(250, 204, 21, 0.1); border: 1px solid rgba(250, 204, 21, 0.3); color: #f6d97a;
+}
+.server-ai-context-body { display: flex; flex-direction: column; gap: 6px; }
+.server-ai-context-summary { font-size: 11px; color: var(--text-dim); }
+.server-ai-context-items { display: flex; flex-wrap: wrap; gap: 6px; }
+.server-ai-context-chip {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 100%;
+  padding: 4px 8px; border-radius: 7px; font-size: 11px;
+  background: rgba(39, 214, 230, 0.08); border: 1px solid rgba(39, 214, 230, 0.2);
+}
+.server-ai-context-label { color: #9aeef5; font-weight: 600; white-space: nowrap; }
+.server-ai-context-detail { color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 360px; }
+.server-ai-external { border-top: 1px dashed var(--line); padding-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+.server-ai-external-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+.server-ai-external-title { font-size: 12px; font-weight: 600; }
+.server-ai-external-actions { display: flex; gap: 6px; }
+.server-ai-external-hint { font-size: 11px; line-height: 1.65; }
+.server-ai-files { display: flex; flex-direction: column; gap: 4px; }
+.server-ai-file {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 5px 8px; border-radius: 6px; font-size: 11px;
+  background: rgba(255, 255, 255, 0.035); border: 1px solid transparent;
+}
+.server-ai-file.ok { border-color: rgba(52, 211, 153, 0.25); }
+.server-ai-file.bad { border-color: rgba(248, 113, 113, 0.35); }
+.server-ai-file-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.server-ai-file-note { color: var(--text-dim); flex-shrink: 0; }
+.server-ai-file.bad .server-ai-file-note { color: #f8a5a5; }
+
+.server-ai-chat {
+  border: 1px solid var(--line); border-radius: 10px; padding: 12px;
+  background: rgba(10, 16, 24, 0.3); display: flex; flex-direction: column; gap: 10px;
+}
+.server-ai-messages { display: flex; flex-direction: column; gap: 10px; min-height: 160px; max-height: 380px; overflow-y: auto; padding-right: 2px; }
+.server-ai-welcome { text-align: center; padding: 24px 16px; display: flex; flex-direction: column; gap: 8px; align-items: center; }
+.server-ai-welcome-icon { font-size: 26px; color: #8ee9f2; }
+.server-ai-welcome-title { font-size: 14px; font-weight: 600; }
+.server-ai-welcome .muted { font-size: 12px; line-height: 1.8; max-width: 620px; }
+.server-ai-msg { display: flex; flex-direction: column; gap: 4px; max-width: 100%; }
+.server-ai-msg-label { font-size: 10px; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.04em; }
+.server-ai-msg.user .server-ai-bubble {
+  align-self: flex-end; max-width: 86%; background: rgba(39, 214, 230, 0.14);
+  border: 1px solid rgba(39, 214, 230, 0.28);
+}
+.server-ai-bubble {
+  padding: 9px 11px; border-radius: 9px; font-size: 12.5px; line-height: 1.75;
+  white-space: pre-wrap; word-break: break-word; background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+.server-ai-msg.ai .server-ai-bubble.ai-reply { background: rgba(255, 255, 255, 0.05); }
+.server-ai-actions {
+  margin-top: 2px; border: 1px solid rgba(52, 211, 153, 0.26); border-radius: 9px;
+  padding: 9px 10px; background: rgba(52, 211, 153, 0.055); display: flex; flex-direction: column; gap: 7px;
+}
+.server-ai-actions.applied { border-color: rgba(39, 214, 230, 0.25); background: rgba(39, 214, 230, 0.05); }
+.server-ai-actions-title { font-size: 11px; font-weight: 700; color: #8de8c0; }
+.server-ai-actions.applied .server-ai-actions-title { color: #9aeef5; }
+.server-ai-action { display: flex; gap: 7px; align-items: flex-start; }
+.server-ai-action-dot { width: 6px; height: 6px; border-radius: 50%; background: #4ade9f; margin-top: 6px; flex-shrink: 0; }
+.server-ai-actions.applied .server-ai-action-dot { background: #27d6e6; }
+.server-ai-action-body { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.server-ai-action-main { font-size: 12px; line-height: 1.6; word-break: break-word; }
+.server-ai-action-reason { font-size: 11px; color: var(--text-dim); line-height: 1.6; }
+.server-ai-apply-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; border-top: 1px dashed var(--line); padding-top: 8px; }
+.server-ai-check { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--text-dim); cursor: pointer; }
+.server-ai-check input { width: auto; margin: 0; }
+.server-ai-apply { width: auto !important; padding: 5px 12px !important; font-size: 12px; margin-left: auto; }
+.server-ai-applied-note { font-size: 11px; color: var(--text-dim); line-height: 1.65; border-top: 1px dashed var(--line); padding-top: 6px; }
+.server-ai-error {
+  font-size: 12px; line-height: 1.65; padding: 8px 10px; border-radius: 8px;
+  background: rgba(248, 113, 113, 0.1); border: 1px solid rgba(248, 113, 113, 0.32); color: #f8b4b4;
+  white-space: pre-wrap; word-break: break-word;
+}
+.server-ai-quick { display: flex; gap: 6px; flex-wrap: wrap; }
+.server-ai-quick .btn-sm { width: auto; padding: 5px 10px; font-size: 11px; }
+.server-ai-input-row { display: flex; gap: 8px; align-items: stretch; }
+.server-ai-input-row textarea {
+  flex: 1; min-height: 62px; max-height: 140px; resize: vertical;
+  background: rgba(8, 13, 20, 0.65); border: 1px solid var(--line); border-radius: 8px;
+  color: var(--text); padding: 8px 10px; font-size: 12.5px; line-height: 1.65;
+  font-family: inherit; outline: none;
+}
+.server-ai-input-row textarea:focus { border-color: rgba(39, 214, 230, 0.55); }
+.server-ai-input-row .btn { width: auto; padding: 0 18px; flex-shrink: 0; }
+.server-ai-foot { font-size: 11px; line-height: 1.6; }

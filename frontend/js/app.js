@@ -78,6 +78,12 @@ const state = {
     onlineError: '',
     onlineSeq: 0,
     onlineDownloading: {},
+    // 在线直接播放（不下载）：当前播放的在线歌曲与流序号
+    onlineCurrent: null,
+    onlineStreamSeq: 0,
+    // 音乐账号（网易云扫码登录，状态由后端加密保存）
+    account: null,
+    accountLoading: false,
   },
   // 启动防抖：避免连续点击拉起多个游戏实例
   launching: false,
@@ -98,6 +104,8 @@ const state = {
   serverProps: [],
   serverPropsLoaded: false,
   serverFilesLoaded: { mods: false, plugins: false },
+  // 服务器 AI 修复：按服务器保存对话、上下文与附加外部文件
+  serverAi: null,
   serverBackups: [],
   serverBackupsLoaded: false,
   serverPlayers: null,
@@ -7493,6 +7501,7 @@ function renderServer(view) {
       state.serverFilesLoaded = { mods: false, plugins: false };
       state.serverBackupsLoaded = false;
       state.serverPlayersLoaded = false;
+      state.serverAi = null;
       const s = serverById(state.serverSelected);
       state.serverStatus = s ? s.status : null;
       render();
@@ -7523,6 +7532,7 @@ function serverDetailHtml(s) {
       </div>
       <div class="server-tabs" id="server-tabs">
         <button class="server-tab ${state.serverTab === 'console' ? 'active' : ''}" data-srv-tab="console">控制台</button>
+        <button class="server-tab ${state.serverTab === 'ai' ? 'active' : ''}" data-srv-tab="ai">AI 修复</button>
         <button class="server-tab ${state.serverTab === 'config' ? 'active' : ''}" data-srv-tab="config">服务器设置</button>
         <button class="server-tab ${state.serverTab === 'mods' ? 'active' : ''}" data-srv-tab="mods">模组</button>
         <button class="server-tab ${state.serverTab === 'plugins' ? 'active' : ''}" data-srv-tab="plugins">插件</button>
@@ -7671,6 +7681,10 @@ async function renderServerTab() {
     };
     return;
   }
+  if (state.serverTab === 'ai') {
+    renderServerAi(body, s);
+    return;
+  }
   if (state.serverTab === 'lan') {
     body.innerHTML = serverLanHtml(s);
     bindServerLanTab(s);
@@ -7730,6 +7744,426 @@ async function renderServerTab() {
     return renderServerTab();
   }
   renderServerFiles(body, s, folder);
+}
+
+/* ---------------- 服务器 AI 修复 ---------------- */
+function resetServerAi(id) {
+  state.serverAi = {
+    serverId: id || '',
+    messages: [],
+    input: '',
+    loading: false,
+    applying: false,
+    extraFiles: [],
+    context: null,
+    contextTried: false,
+    contextLoading: false,
+    contextError: '',
+    error: '',
+    autoBackup: true,
+    autoRestart: true,
+  };
+  return state.serverAi;
+}
+
+function ensureServerAi(id) {
+  if (!state.serverAi || state.serverAi.serverId !== id) return resetServerAi(id);
+  return state.serverAi;
+}
+
+const SERVER_AI_QUICK = [
+  { label: '全面诊断', text: '请全面诊断这个服务器：检查最新日志、崩溃报告、配置和模组/插件列表，找出当前存在的问题，并给出可以直接应用的修复动作。' },
+  { label: '分析最近崩溃', text: '请分析最近的崩溃报告和日志，找出崩溃的根本原因，并给出可以直接应用的修复动作。' },
+  { label: '排查启动失败', text: '服务器启动失败或一直卡在启动中，请结合日志、配置和模组/插件排查原因，并给出可以直接应用的修复动作。' },
+  { label: '模组 / 插件冲突', text: '请检查模组和插件列表以及日志里的报错，判断是否存在模组/插件冲突、缺少前置或版本不兼容，并给出可以直接应用的修复动作。' },
+];
+
+function serverAiActionText(action) {
+  if (!action || !action.type) return '未知动作';
+  if (action.type === 'set_properties') {
+    const pairs = Object.entries(action.values || {}).map(([k, v]) => `${k}=${v}`);
+    return pairs.length ? `修改 server.properties：${pairs.join('，')}` : '修改 server.properties';
+  }
+  if (action.type === 'set_file_enabled') {
+    return `${action.enabled ? '启用' : '禁用'} ${action.folder || 'mods'}/${action.name || ''}`;
+  }
+  if (action.type === 'send_command') {
+    return `发送控制台命令：${action.command || ''}`;
+  }
+  return `未知动作：${action.type}`;
+}
+
+function renderServerAiMessages() {
+  const box = document.getElementById('srv-ai-messages');
+  if (!box) return;
+  const ai = state.serverAi;
+  if (!ai) return;
+  if (!ai.messages.length) {
+    box.innerHTML = `<div class="server-ai-welcome">
+      <div class="server-ai-welcome-icon">✦</div>
+      <div class="server-ai-welcome-title">让我帮你排查并修复服务器问题</div>
+      <div class="muted">已自动读取服务器目录里的最新日志、崩溃报告、server.properties、模组 / 插件列表和运行状态；也可以附加任意外部日志或崩溃报告。<br>点上方快捷诊断，或直接描述问题（例如：开服就崩溃、玩家进不来、卡顿、某个模组报错）。</div>
+    </div>`;
+    return;
+  }
+  box.innerHTML = ai.messages.map((msg, idx) => {
+    if (msg.role === 'user') {
+      return `<div class="server-ai-msg user">
+        <div class="server-ai-msg-label">你</div>
+        <div class="server-ai-bubble">${esc(msg.content || '')}</div>
+      </div>`;
+    }
+    const actions = Array.isArray(msg.actions) ? msg.actions : [];
+    let actionsHtml = '';
+    if (actions.length) {
+      actionsHtml = `<div class="server-ai-actions ${msg.applied ? 'applied' : ''}">
+        <div class="server-ai-actions-title">${msg.applied ? `已应用 ${actions.length} 项修复` : `建议修复动作（${actions.length} 项）`}</div>
+        ${actions.map((a) => `<div class="server-ai-action">
+          <span class="server-ai-action-dot"></span>
+          <div class="server-ai-action-body">
+            <div class="server-ai-action-main">${esc(serverAiActionText(a))}</div>
+            ${a.reason ? `<div class="server-ai-action-reason">${esc(a.reason)}</div>` : ''}
+          </div>
+        </div>`).join('')}
+        ${msg.applied ? '' : `<div class="server-ai-apply-row">
+          <label class="server-ai-check"><input type="checkbox" id="srv-ai-auto-backup" ${ai.autoBackup ? 'checked' : ''} /> 修复前自动备份</label>
+          <label class="server-ai-check"><input type="checkbox" id="srv-ai-auto-restart" ${ai.autoRestart ? 'checked' : ''} /> 若运行中：停服修改后自动重启</label>
+          <button class="btn btn-sm server-ai-apply" type="button" data-srv-ai-apply="${idx}" ${ai.applying ? 'disabled' : ''}>${ai.applying ? '正在应用…' : '应用修复'}</button>
+        </div>`}
+        ${msg.appliedNote ? `<div class="server-ai-applied-note">${esc(msg.appliedNote)}</div>` : ''}
+      </div>`;
+    }
+    return `<div class="server-ai-msg ai">
+      <div class="server-ai-msg-label">AI</div>
+      <div class="server-ai-bubble ai-reply">${esc(msg.content || '')}</div>
+      ${actionsHtml}
+    </div>`;
+  }).join('');
+  const backup = document.getElementById('srv-ai-auto-backup');
+  if (backup) backup.onchange = () => { ai.autoBackup = !!backup.checked; };
+  const restart = document.getElementById('srv-ai-auto-restart');
+  if (restart) restart.onchange = () => { ai.autoRestart = !!restart.checked; };
+  box.querySelectorAll('[data-srv-ai-apply]').forEach((btn) => {
+    btn.onclick = () => applyServerAiActions(Number(btn.dataset.srvAiApply));
+  });
+  box.scrollTop = box.scrollHeight;
+}
+
+function renderServerAi(body, s) {
+  const ai = ensureServerAi(s.id);
+  const cfg = state.config || {};
+  const configured = !!(String(cfg.ai_endpoint || '').trim() && String(cfg.ai_model || '').trim());
+  const ctx = ai.context;
+  const itemsHtml = ctx && Array.isArray(ctx.items)
+    ? ctx.items.map((it) => `<div class="server-ai-context-chip" title="${esc(it.detail || '')}">
+        <span class="server-ai-context-label">${esc(it.label || '')}</span>
+        <span class="server-ai-context-detail">${esc(it.detail || '')}</span>
+      </div>`).join('')
+    : '';
+  const filesHtml = (ai.extraFiles || []).map((path) => {
+    const found = ctx && Array.isArray(ctx.externalFiles)
+      ? ctx.externalFiles.find((f) => f.path === path) : null;
+    const name = found ? found.name : String(path).split(/[\\/]/).pop();
+    const stateText = found ? (found.readable ? found.note : `无法读取：${found.note}`) : '待读取';
+    const cls = found ? (found.readable ? 'ok' : 'bad') : '';
+    return `<div class="server-ai-file ${cls}"><span class="server-ai-file-name" title="${esc(path)}">${esc(name)}</span><span class="server-ai-file-note">${esc(stateText)}</span></div>`;
+  }).join('');
+  body.innerHTML = `
+    <div class="server-ai-layout">
+      <div class="server-ai-context">
+        <div class="server-ai-head">
+          <div style="min-width:0;">
+            <div class="server-ai-title">AI 服务器修复助手</div>
+            <div class="muted server-ai-config-line">${configured
+              ? `使用启动器 AI 设置：<b>${esc(cfg.ai_model || '')}</b> · ${esc(cfg.ai_endpoint || '')}`
+              : '尚未配置 AI 接口（读取「启动器 AI 设置」）'}</div>
+          </div>
+          <div class="server-ai-head-actions">
+            <button class="btn secondary btn-sm" id="srv-ai-config" type="button">${configured ? '修改 AI 设置' : '去配置 AI'}</button>
+            <button class="btn secondary btn-sm" id="srv-ai-refresh-context" type="button" ${ai.contextLoading ? 'disabled' : ''}>${ai.contextLoading ? '读取中…' : '重新读取上下文'}</button>
+          </div>
+        </div>
+        ${!configured ? `<div class="server-ai-warn">还没有配置 AI 接口。请先到「启动器 AI 设置」填写接口地址和模型名（API Key 可选）；服务器 AI 会直接读取那份配置，不需要重复填写。</div>` : ''}
+        <div class="server-ai-context-body">
+          ${ai.contextLoading && !ctx ? '<div class="loading-text">正在读取服务器日志、崩溃报告与配置…</div><div class="loading-bar"></div>' : ''}
+          ${ai.contextError ? `<div class="server-ai-error">读取上下文失败：${esc(ai.contextError)}</div>` : ''}
+          ${ctx ? `<div class="server-ai-context-summary">已读取 ${ctx.items ? ctx.items.length : 0} 类资料 · 约 ${ctx.totalChars || 0} 字符${ctx.generatedAt ? ' · ' + esc(ctx.generatedAt) : ''}</div>
+            <div class="server-ai-context-items">${itemsHtml}</div>` : ''}
+          ${!ctx && !ai.contextLoading && !ai.contextError ? '<div class="muted">点击「重新读取上下文」查看 AI 将读取哪些服务器资料。</div>' : ''}
+        </div>
+        <div class="server-ai-external">
+          <div class="server-ai-external-head">
+            <span class="server-ai-external-title">附加外部日志 / 崩溃报告（可选）</span>
+            <div class="server-ai-external-actions">
+              <button class="btn secondary btn-sm" id="srv-ai-pick-file" type="button">选择外部文件</button>
+              ${(ai.extraFiles || []).length ? '<button class="btn secondary btn-sm" id="srv-ai-clear-files" type="button">清除</button>' : ''}
+            </div>
+          </div>
+          <div class="muted server-ai-external-hint">自动读取服务器目录中的最新日志与 crash-reports；如果日志在别处（其他服务器目录、启动器外部、.gz 压缩日志），可以附加到这里，最多 4 个文件，每个只读取末尾部分。</div>
+          ${filesHtml ? `<div class="server-ai-files">${filesHtml}</div>` : ''}
+        </div>
+      </div>
+      <div class="server-ai-chat">
+        <div class="server-ai-messages" id="srv-ai-messages"></div>
+        ${ai.error ? `<div class="server-ai-error server-ai-chat-error">${esc(ai.error)}</div>` : ''}
+        <div class="server-ai-quick">
+          ${SERVER_AI_QUICK.map((q) => `<button class="btn secondary btn-sm" type="button" data-srv-ai-quick="${esc(q.text)}" ${ai.loading || !configured ? 'disabled' : ''}>${esc(q.label)}</button>`).join('')}
+        </div>
+        <div class="server-ai-input-row">
+          <textarea id="srv-ai-input" placeholder="描述服务器遇到的问题，例如：开服就崩溃 / 玩家进不来 / 卡顿掉帧 / 模组报错…（Enter 发送，Shift+Enter 换行）" ${ai.loading ? 'disabled' : ''}>${esc(ai.input || '')}</textarea>
+          <button class="btn" id="srv-ai-send" type="button" ${ai.loading || !configured ? 'disabled' : ''}>${ai.loading ? '分析中…' : '发送'}</button>
+        </div>
+        <div class="muted server-ai-foot">AI 只负责分析并给出修复动作；真正修改前会先弹窗确认，并可自动备份、停服修改后重启服务器。</div>
+      </div>
+    </div>`;
+
+  renderServerAiMessages();
+
+  const bind = (id, fn) => {
+    const el = document.getElementById(id);
+    if (el) el.onclick = fn;
+  };
+  bind('srv-ai-config', () => switchView('ai'));
+  bind('srv-ai-refresh-context', () => loadServerAiContext(s.id, true));
+  bind('srv-ai-pick-file', () => pickServerAiExternalFiles(s));
+  bind('srv-ai-clear-files', async () => {
+    ai.extraFiles = [];
+    await loadServerAiContext(s.id, true);
+  });
+  const input = document.getElementById('srv-ai-input');
+  if (input) {
+    input.oninput = () => { ai.input = input.value; };
+    input.onkeydown = (e) => {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        sendServerAi();
+      }
+    };
+  }
+  bind('srv-ai-send', () => sendServerAi());
+  body.querySelectorAll('[data-srv-ai-quick]').forEach((btn) => {
+    btn.onclick = () => sendServerAi(btn.dataset.srvAiQuick);
+  });
+
+  if (!ai.context && !ai.contextTried && !ai.contextLoading) {
+    ai.contextTried = true;
+    setTimeout(() => loadServerAiContext(s.id), 0);
+  }
+}
+
+async function loadServerAiContext(id, force = false) {
+  if (state.serverSelected !== id) return;
+  const ai = ensureServerAi(id);
+  if (ai.contextLoading) return;
+  if (ai.context && !force) return;
+  ai.contextLoading = true;
+  ai.contextTried = true;
+  ai.contextError = '';
+  if (state.view === 'server' && state.serverSelected === id && state.serverTab === 'ai') renderServerTab();
+  try {
+    const ctx = await call('server_ai_context', { id, extraPaths: ai.extraFiles || [] });
+    if (ai.serverId !== id) return;
+    ai.context = ctx || null;
+  } catch (err) {
+    if (ai.serverId !== id) return;
+    ai.contextError = typeof err === 'string' ? err : (err && err.message) || '读取失败';
+  } finally {
+    if (ai.serverId === id) {
+      ai.contextLoading = false;
+      if (state.view === 'server' && state.serverSelected === id && state.serverTab === 'ai') renderServerTab();
+    }
+  }
+}
+
+async function pickServerAiExternalFiles(s) {
+  try {
+    const options = {
+      multiple: true,
+      title: '选择外部日志或崩溃报告（最多 4 个）',
+    };
+    if (s && s.dir) options.defaultPath = s.dir;
+    const picked = await invoke('plugin:dialog|open', { options });
+    const paths = normalizeDialogPaths(picked);
+    if (!paths.length) return;
+    const ai = ensureServerAi(s.id);
+    const merged = [...new Set([...(ai.extraFiles || []), ...paths])];
+    if (merged.length > 4) toast('最多附加 4 个外部文件，只保留前 4 个', 4500);
+    ai.extraFiles = merged.slice(0, 4);
+    await loadServerAiContext(s.id, true);
+  } catch (err) {
+    const msg = typeof err === 'string' ? err : (err && err.message) || '无法打开文件选择器';
+    toast(msg, 6000);
+  }
+}
+
+async function sendServerAi(presetText) {
+  const id = state.serverSelected;
+  const s = serverById(id);
+  if (!s) return;
+  const ai = ensureServerAi(id);
+  if (ai.loading) return;
+  const text = String(presetText != null ? presetText : (ai.input || '')).trim();
+  if (!text) {
+    toast('请先描述服务器遇到的问题，或点击快捷诊断', 3200);
+    return;
+  }
+  const cfg = state.config || {};
+  if (!String(cfg.ai_endpoint || '').trim() || !String(cfg.ai_model || '').trim()) {
+    toast('请先在「启动器 AI 设置」中填写接口地址与模型名', 6000);
+    return;
+  }
+  const history = ai.messages
+    .filter((m) => m.role === 'user' || m.role === 'assistant')
+    .map((m) => ({ role: m.role, content: m.content || '' }));
+  ai.messages.push({ role: 'user', content: text });
+  ai.input = '';
+  ai.error = '';
+  ai.loading = true;
+  if (state.view === 'server' && state.serverSelected === id && state.serverTab === 'ai') renderServerTab();
+  try {
+    const res = await call('server_ai_chat', {
+      id,
+      message: text,
+      history,
+      extraPaths: ai.extraFiles || [],
+    });
+    if (state.serverAi !== ai) return;
+    if (res && res.context) {
+      ai.context = res.context;
+      ai.contextTried = true;
+    }
+    ai.messages.push({
+      role: 'assistant',
+      content: (res && res.reply) || '（AI 没有返回文字说明）',
+      actions: res && Array.isArray(res.actions) ? res.actions : [],
+      applied: false,
+      appliedNote: '',
+    });
+  } catch (err) {
+    if (state.serverAi !== ai) return;
+    // 请求失败时撤回这条用户消息并还原输入框，方便改完配置后直接重发。
+    ai.messages.pop();
+    ai.input = text;
+    ai.error = typeof err === 'string' ? err : (err && err.message) || 'AI 请求失败';
+  } finally {
+    if (state.serverAi === ai) {
+      ai.loading = false;
+      if (state.view === 'server' && state.serverSelected === id && state.serverTab === 'ai') renderServerTab();
+    }
+  }
+}
+
+async function applyServerAiActions(index) {
+  const id = state.serverSelected;
+  const s = serverById(id);
+  const ai = ensureServerAi(id);
+  const msg = ai.messages[index];
+  if (!s || !msg || !Array.isArray(msg.actions) || !msg.actions.length || ai.applying) return;
+  const actions = msg.actions;
+  const summary = actions.map((a, i) => `${i + 1}. ${serverAiActionText(a)}${a.reason ? `（${a.reason}）` : ''}`).join('\n');
+  const extra = [
+    ai.autoBackup ? '• 应用前自动创建服务器备份' : '• 不创建备份',
+    ai.autoRestart
+      ? '• 如果服务器正在运行：先自动停止，应用修改后再自动启动'
+      : '• 如果服务器正在运行：不会自动重启，配置/模组修改需手动重启后生效',
+  ].join('\n');
+  const ok = await askConfirm(
+    '应用 AI 修复？',
+    `即将执行以下修改：\n${summary}\n\n${extra}\n\n确认应用这些修改吗？`,
+    '应用修复',
+  );
+  if (!ok) return;
+  ai.applying = true;
+  ai.error = '';
+  if (state.view === 'server' && state.serverSelected === id && state.serverTab === 'ai') renderServerTab();
+  const steps = [];
+  const statusNow = state.serverStatus || (s && s.status) || {};
+  const wasRunning = !!statusNow.running;
+  const changesConfigOrFiles = actions.some((a) => a.type === 'set_properties' || a.type === 'set_file_enabled');
+  const willStop = wasRunning && ai.autoRestart && changesConfigOrFiles;
+  let stoppedByApply = false;
+  try {
+    if (ai.autoBackup) {
+      try {
+        const backup = await call('create_server_backup', { id });
+        steps.push(backup && backup.name ? `已创建备份 ${backup.name}` : '已创建备份');
+      } catch (err) {
+        const why = typeof err === 'string' ? err : (err && err.message) || '未知错误';
+        throw new Error(`创建备份失败，已中止修复（未做任何修改）：${why}`);
+      }
+    }
+    // 控制台命令：服务器运行中时先执行，再停服改配置。
+    for (const a of actions) {
+      if (a.type !== 'send_command') continue;
+      if (wasRunning) {
+        try {
+          await call('send_server_command', { id, command: a.command });
+          steps.push(`已发送命令：${a.command}`);
+        } catch (err) {
+          const why = typeof err === 'string' ? err : (err && err.message) || '发送失败';
+          steps.push(`命令未执行（${a.command}）：${why}`);
+        }
+      } else {
+        steps.push(`服务器未运行，跳过命令：${a.command}`);
+      }
+    }
+    if (willStop) {
+      await call('stop_server', { id });
+      stoppedByApply = true;
+      state.serverStatus = { ...(state.serverStatus || {}), running: false, ready: false, players: [], player_count: 0 };
+      if (s) s.status = state.serverStatus;
+      steps.push('已停止服务器');
+    }
+    for (const a of actions) {
+      if (a.type === 'set_properties') {
+        const values = a.values || {};
+        if (!Object.keys(values).length) continue;
+        await call('save_server_properties', { id, values });
+        state.serverPropsLoaded = false;
+        state.serverBackupsLoaded = false;
+        steps.push(`已更新配置：${Object.entries(values).map(([k, v]) => `${k}=${v}`).join('，')}`);
+      } else if (a.type === 'set_file_enabled') {
+        await call('set_server_file_enabled', {
+          id,
+          folder: a.folder,
+          name: a.name,
+          enabled: !!a.enabled,
+        });
+        if (state.serverFilesLoaded) state.serverFilesLoaded[a.folder] = false;
+        steps.push(`已${a.enabled ? '启用' : '禁用'} ${a.folder}/${a.name}`);
+      }
+    }
+    if (stoppedByApply) {
+      try {
+        const st = await call('start_server', { id });
+        state.serverStatus = st;
+        if (s) s.status = st;
+        state.serverWasReady = !!(st && st.ready);
+        await loadServerConsole(id).catch(() => {});
+        steps.push('已重新启动服务器');
+        startServerPolling();
+      } catch (err) {
+        const why = typeof err === 'string' ? err : (err && err.message) || '未知错误';
+        steps.push(`自动重启失败：${why}`);
+      }
+    } else if (wasRunning && !ai.autoRestart && changesConfigOrFiles) {
+      steps.push('服务器仍在运行，配置/模组修改需要重启后生效');
+    }
+    msg.applied = true;
+    msg.appliedNote = steps.join('；');
+    await refreshServerStatus().catch(() => {});
+    // 修改后重新读取上下文摘要，让上方“已读取资料”里的模组启用/禁用数量和配置项保持最新。
+    await loadServerAiContext(id, true).catch(() => {});
+    toast('AI 修复已应用', 4500);
+  } catch (err) {
+    const why = typeof err === 'string' ? err : (err && err.message) || '未知错误';
+    ai.error = `应用修复失败：${why}${steps.length ? '（已完成：' + steps.join('；') + '）' : ''}`;
+    toast(ai.error, 9000);
+    await refreshServerStatus().catch(() => {});
+  } finally {
+    ai.applying = false;
+    if (state.view === 'server' && state.serverSelected === id) render();
+  }
 }
 
 async function sendServerCommand(input) {
@@ -8692,7 +9126,7 @@ function setAppMode(mode) {
 }
 
 function updateModeVersion() {
-  const v = String(state.launcherVersion || '0.13.0').replace(/^v/i, '');
+  const v = String(state.launcherVersion || '0.14.0').replace(/^v/i, '');
   const title = document.querySelector('.status-bar .app-title');
   if (title) title.textContent = `MC Weather Launcher v${v}`;
   const el = document.getElementById('mode-version');
@@ -8753,10 +9187,37 @@ function musicFileUrl(path) {
   return path;
 }
 
+function musicOnlineAsTrack(song) {
+  if (!song) return null;
+  const title = song.title || '未知歌曲';
+  const artist = song.artist || '';
+  return {
+    path: `online:${song.platform}:${song.id}`,
+    fileName: [artist, title].filter(Boolean).join(' - '),
+    title,
+    artist,
+    album: song.album || '',
+    durationMs: Number(song.durationMs) || 0,
+    hasLyrics: false,
+    lyricsSource: 'online',
+    ext: 'mp3',
+    online: true,
+    platform: song.platform,
+    id: song.id,
+    cover: song.cover || '',
+  };
+}
+
 function musicCurrentTrack() {
   const m = state.music;
-  if (!m.currentPath) return null;
-  return m.tracks.find((t) => t.path === m.currentPath) || null;
+  if (m.currentPath) return m.tracks.find((t) => t.path === m.currentPath) || null;
+  if (m.onlineCurrent) return musicOnlineAsTrack(m.onlineCurrent);
+  return null;
+}
+
+function musicIsOnlineTrack() {
+  const m = state.music;
+  return !m.currentPath && !!m.onlineCurrent;
 }
 
 function musicFilteredTracks() {
@@ -8785,6 +9246,9 @@ function musicRepeatTitle() {
 }
 
 function musicPlaybackErrorText(track) {
+  if (track && track.online) {
+    return '在线播放失败：当前音频流可能受版权 / 会员限制或平台暂时不可用，可以换其他平台搜索，或点「下载」后再试';
+  }
   const ext = track && track.ext ? String(track.ext).toUpperCase() : '';
   return `无法播放${ext ? ` ${ext} ` : ''}文件：当前系统的媒体组件可能不支持该格式，建议转换为 MP3 / FLAC，或安装对应的音频解码组件`;
 }
@@ -8846,6 +9310,11 @@ function setupMusicAudio() {
     if (m.repeat === 'one') {
       musicAudio.currentTime = 0;
       musicAudio.play().catch((err) => handleMusicAudioError(err));
+      return;
+    }
+    if (musicIsOnlineTrack()) {
+      // 在线单曲播完后按在线结果列表自动续播；没有下一首就停在当前歌。
+      musicNext(true);
       return;
     }
     musicNext(true);
@@ -8972,6 +9441,10 @@ function renderMusic(view) {
   const track = musicCurrentTrack();
   const hasTrack = !!track;
   const isOnline = !!m.onlineMode;
+  const canPlay = hasTrack || (isOnline && m.onlineResults.length > 0);
+  const nowSub = hasTrack
+    ? (track.online ? `在线播放 · ${musicTrackSub(track)}` : musicTrackSub(track))
+    : (isOnline ? '点搜索结果右侧「播放」即可在线听，无需下载' : '从左侧列表选一首歌开始播放');
   view.innerHTML = `
     <div class="music-layout">
       <aside class="card music-library">
@@ -8989,6 +9462,7 @@ function renderMusic(view) {
             <button class="btn secondary" id="music-pick-folder" type="button">选择文件夹</button>
           </div>
         </div>
+        <div id="music-account-bar" class="music-account-bar"></div>
         <div class="music-online-form">
           <select id="music-platform" class="music-platform-select" title="选择搜索与下载平台">
             ${MUSIC_PLATFORMS.map((p) => `<option value="${p.id}" ${m.platform === p.id ? 'selected' : ''}>${p.name}</option>`).join('')}
@@ -8999,7 +9473,7 @@ function renderMusic(view) {
           </div>
         </div>
         <div id="music-online-list" class="music-track-list music-online-list"></div>
-        <div class="music-lib-foot">支持网易云音乐 / 酷我音乐 / 酷狗音乐。下载会保存到当前音乐文件夹并自动匹配同名歌词；遇到付费或版权受限的歌曲时，换一个平台再试即可。</div>
+        <div class="music-lib-foot">支持网易云音乐 / 酷我音乐 / 酷狗音乐。点「播放」可直接在线听（不写入本地），点「下载」才会保存到当前音乐文件夹并匹配歌词；登录网易云账号后可播放会员歌曲。遇到付费或版权受限的歌曲时，换一个平台再试即可。</div>
         ` : `
         <div class="music-lib-head">
           <div style="min-width:0;">
@@ -9028,12 +9502,12 @@ function renderMusic(view) {
           <div class="music-now-info">
             <div class="music-now-kicker">正在播放</div>
             <div class="music-now-title" id="music-now-title">${hasTrack ? esc(track.title) : '还没有选择歌曲'}</div>
-            <div class="music-now-sub" id="music-now-sub">${hasTrack ? esc(musicTrackSub(track)) : (isOnline ? '在线搜歌下载后，切到「本地音乐」即可播放' : '从左侧列表选一首歌开始播放')}</div>
+            <div class="music-now-sub" id="music-now-sub">${esc(nowSub)}</div>
             <div class="music-controls">
               <button class="music-ctrl" id="music-shuffle" type="button" title="随机播放">${MUSIC_ICONS.shuffle}</button>
               <button class="music-ctrl" id="music-prev" type="button" title="上一首" ${hasTrack ? '' : 'disabled'}>${MUSIC_ICONS.prev}</button>
-              <button class="music-ctrl main" id="music-play" type="button" title="播放/暂停" ${m.tracks.length ? '' : 'disabled'}>${m.playing ? MUSIC_ICONS.pause : MUSIC_ICONS.play}</button>
-              <button class="music-ctrl" id="music-next" type="button" title="下一首" ${m.tracks.length ? '' : 'disabled'}>${MUSIC_ICONS.next}</button>
+              <button class="music-ctrl main" id="music-play" type="button" title="播放/暂停" ${canPlay ? '' : 'disabled'}>${m.playing ? MUSIC_ICONS.pause : MUSIC_ICONS.play}</button>
+              <button class="music-ctrl" id="music-next" type="button" title="下一首" ${(m.tracks.length || (isOnline && m.onlineResults.length > 0)) ? '' : 'disabled'}>${MUSIC_ICONS.next}</button>
               <button class="music-ctrl" id="music-repeat" type="button">${m.repeat === 'one' ? MUSIC_ICONS.repeatOne : MUSIC_ICONS.repeat}</button>
             </div>
             <div class="music-progress-row">
@@ -9161,6 +9635,8 @@ function renderMusic(view) {
 
   if (isOnline) renderMusicOnlineListDom();
   else renderMusicTrackListDom();
+  renderMusicAccountBar();
+  if (isOnline) loadMusicAccount();
   updateMusicCover();
   updateMusicControlButtons();
   renderMusicLyricsDom();
@@ -9175,6 +9651,8 @@ function renderMusicOnlineButton() {
   btn.disabled = !!m.onlineLoading;
   btn.textContent = m.onlineLoading ? '搜索中…' : '搜索';
 }
+
+let musicQrPollTimer = null;
 
 function renderMusicOnlineListDom() {
   const list = document.getElementById('music-online-list');
@@ -9191,7 +9669,7 @@ function renderMusicOnlineListDom() {
     return;
   }
   if (!m.onlineSearched) {
-    list.innerHTML = '<div class="music-empty">选择平台，输入歌名 / 歌手 / 专辑开始搜索。<br>下载的歌曲会保存到当前音乐文件夹，并自动匹配歌词。</div>';
+    list.innerHTML = '<div class="music-empty">选择平台，输入歌名 / 歌手 / 专辑开始搜索。<br>点「播放」可直接在线听，无需下载；点「下载」才会保存到本地音乐文件夹。</div>';
     return;
   }
   if (!m.onlineResults.length) {
@@ -9202,27 +9680,191 @@ function renderMusicOnlineListDom() {
   list.innerHTML = m.onlineResults.map((s, i) => {
     const key = `${s.platform}:${s.id}`;
     const busy = !!m.onlineDownloading[key];
+    const active = !m.currentPath && !!m.onlineCurrent
+      && m.onlineCurrent.platform === s.platform && m.onlineCurrent.id === s.id;
     const sub = [s.artist, s.album].filter(Boolean).join(' · ') || '—';
-    return `<div class="music-online-item">
+    const playLabel = active ? (m.playing ? '暂停' : '继续') : '播放';
+    return `<div class="music-online-item ${active ? 'active' : ''}">
+      <div class="music-online-cover">${s.cover ? `<img src="${esc(s.cover)}" alt="" loading="lazy" />` : '<span>♪</span>'}</div>
       <div class="music-online-info">
-        <div class="music-track-title" title="${esc(s.title)}">${esc(s.title)}</div>
+        <div class="music-track-title" title="${esc(s.title)}">${active ? '<span class="music-eq"><i></i><i></i><i></i></span>' : ''}${esc(s.title)}</div>
         <div class="music-track-sub" title="${esc(sub)}">${esc(sub)}</div>
       </div>
       <div class="music-online-side">
         <span class="music-badge dim-badge">${esc(platformName(s.platform))}</span>
         <span class="music-track-dur">${musicFmtTrackDuration(s.durationMs)}</span>
-        <button class="btn btn-sm music-online-dl" type="button" data-online-index="${i}" ${busy ? 'disabled' : ''}>${busy ? '下载中…' : '下载'}</button>
+        <button class="btn btn-sm music-online-play ${active ? 'active' : ''}" type="button" data-online-play="${i}">${playLabel}</button>
+        <button class="btn btn-sm secondary music-online-dl" type="button" data-online-download="${i}" ${busy ? 'disabled' : ''}>${busy ? '下载中…' : '下载'}</button>
       </div>
     </div>`;
   }).join('');
-  list.querySelectorAll('[data-online-index]').forEach((btn) => {
+  list.querySelectorAll('[data-online-play]').forEach((btn) => {
     btn.onclick = () => {
-      const idx = Number(btn.dataset.onlineIndex);
+      const idx = Number(btn.dataset.onlinePlay);
+      const song = m.onlineResults[idx];
+      if (song) playOnlineSong(song);
+    };
+  });
+  list.querySelectorAll('[data-online-download]').forEach((btn) => {
+    btn.onclick = () => {
+      const idx = Number(btn.dataset.onlineDownload);
       const song = m.onlineResults[idx];
       if (song) downloadOnlineSong(song);
     };
   });
   list.scrollTop = scrollTop;
+}
+
+/* ---------------- 音乐账号（网易云扫码登录） ---------------- */
+function closeMusicLogin() {
+  if (musicQrPollTimer) {
+    clearTimeout(musicQrPollTimer);
+    musicQrPollTimer = null;
+  }
+  const el = document.getElementById('music-login-modal');
+  if (el) el.remove();
+}
+
+async function logoutMusicAccount() {
+  const ok = await askConfirm('退出音乐账号？', '退出后会清除本机保存的网易云登录状态，在线播放将恢复为未登录状态。', '退出');
+  if (!ok) return;
+  try {
+    await call('music_account_logout');
+    state.music.account = { loggedIn: false, platform: 'netease', userId: 0, nickname: '', avatarUrl: '', vipType: 0 };
+    renderMusicAccountBar();
+    if (state.view === 'music' && state.music.onlineMode) renderMusicOnlineListDom();
+    toast('已退出音乐账号', 2800);
+  } catch (_) { /* call 已提示 */ }
+}
+
+function renderMusicAccountBar() {
+  const box = document.getElementById('music-account-bar');
+  if (!box) return;
+  const acc = state.music.account;
+  if (!acc || !acc.loggedIn) {
+    box.innerHTML = `
+      <span class="music-account-hint">未登录音乐账号</span>
+      <button class="btn secondary btn-sm" id="music-account-login" type="button">扫码登录网易云</button>`;
+    const btn = document.getElementById('music-account-login');
+    if (btn) btn.onclick = () => openMusicLogin();
+    return;
+  }
+  const avatar = acc.avatarUrl
+    ? `<img src="${esc(acc.avatarUrl)}" alt="" />`
+    : '<span>♪</span>';
+  const vip = Number(acc.vipType) > 0 ? '<span class="music-badge">VIP</span>' : '';
+  box.innerHTML = `
+    <div class="music-account-user">
+      <span class="music-account-avatar">${avatar}</span>
+      <span class="music-account-meta">
+        <span class="music-account-name">${esc(acc.nickname || '网易云用户')}${vip}</span>
+        <span class="music-account-sub">网易云音乐已登录</span>
+      </span>
+    </div>
+    <button class="btn secondary btn-sm" id="music-account-logout" type="button">退出</button>`;
+  const out = document.getElementById('music-account-logout');
+  if (out) out.onclick = () => logoutMusicAccount();
+}
+
+async function loadMusicAccount(force = false) {
+  const m = state.music;
+  if (m.accountLoading) return;
+  if (m.account && !force) return;
+  m.accountLoading = true;
+  try {
+    const status = await call('music_account_status');
+    if (status && typeof status === 'object') m.account = status;
+  } catch (_) {
+    if (!m.account) m.account = { loggedIn: false, platform: 'netease', userId: 0, nickname: '', avatarUrl: '', vipType: 0 };
+  } finally {
+    m.accountLoading = false;
+  }
+  renderMusicAccountBar();
+}
+
+async function startMusicQr() {
+  if (musicQrPollTimer) {
+    clearTimeout(musicQrPollTimer);
+    musicQrPollTimer = null;
+  }
+  const box = document.getElementById('music-qr-box');
+  const status = document.getElementById('music-qr-status');
+  if (!box) return;
+  box.classList.remove('expired');
+  box.innerHTML = '<div class="loading-text">正在生成二维码…</div>';
+  if (status) status.textContent = '正在向网易云请求二维码…';
+  let res;
+  try {
+    res = await call('music_account_qr_start');
+  } catch (err) {
+    if (!document.getElementById('music-login-modal')) return;
+    box.innerHTML = '<div class="music-empty">生成二维码失败，请检查网络后点「刷新二维码」。</div>';
+    if (status) status.textContent = (typeof err === 'string' ? err : (err && err.message) || '生成二维码失败');
+    return;
+  }
+  if (!document.getElementById('music-login-modal')) return;
+  const qrUrl = res.qrDataUrl || '';
+  if (!qrUrl || !res.key) {
+    box.innerHTML = '<div class="music-empty">网易云没有返回二维码，请点「刷新二维码」重试。</div>';
+    return;
+  }
+  box.innerHTML = `<img src="${esc(qrUrl)}" alt="网易云音乐登录二维码" />`;
+  if (status) status.textContent = '请使用网易云音乐 App 扫码登录';
+  const key = res.key;
+  const poll = async () => {
+    if (!document.getElementById('music-login-modal')) return;
+    try {
+      const r = await call('music_account_qr_poll', { key });
+      if (!document.getElementById('music-login-modal')) return;
+      const st = r && r.status ? r.status : 'error';
+      if (status) status.textContent = (r && r.message) || '';
+      if (st === 'confirmed') {
+        state.music.account = r.account || { loggedIn: true, platform: 'netease', nickname: '网易云用户' };
+        renderMusicAccountBar();
+        closeMusicLogin();
+        toast(`已登录网易云音乐${r.account && r.account.nickname ? '：' + r.account.nickname : ''}`, 4200);
+        if (state.view === 'music' && state.music.onlineMode) renderMusicOnlineListDom();
+        return;
+      }
+      if (st === 'expired' || st === 'error') {
+        box.classList.add('expired');
+        return;
+      }
+      musicQrPollTimer = setTimeout(poll, st === 'scanned' ? 1200 : 2200);
+    } catch (err) {
+      if (!document.getElementById('music-login-modal')) return;
+      if (status) status.textContent = (typeof err === 'string' ? err : '查询扫码状态失败，正在重试…');
+      musicQrPollTimer = setTimeout(poll, 3500);
+    }
+  };
+  musicQrPollTimer = setTimeout(poll, 1500);
+}
+
+function openMusicLogin() {
+  closeMusicLogin();
+  const overlay = document.createElement('div');
+  overlay.id = 'music-login-modal';
+  overlay.className = 'modal-mask';
+  overlay.innerHTML = `
+    <div class="modal-card music-login-card" style="width:min(420px,92vw);">
+      <div class="modal-title">登录网易云音乐</div>
+      <div class="modal-body">
+        <div class="music-qr-box" id="music-qr-box"><div class="loading-text">正在生成二维码…</div></div>
+        <div class="music-qr-status" id="music-qr-status">请使用网易云音乐 App 扫码登录</div>
+        <div class="dim" style="font-size:12px;line-height:1.7;">打开网易云音乐 App → 右上角「扫一扫」→ 扫描二维码并在手机上确认。登录状态只加密保存在本机，用于在线播放会员歌曲和更高音质。</div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn secondary" id="music-login-refresh" type="button">刷新二维码</button>
+        <button class="btn secondary" id="music-login-close" type="button">关闭</button>
+      </div>
+    </div>`;
+  document.body.appendChild(overlay);
+  overlay.addEventListener('click', (e) => { if (e.target === overlay) closeMusicLogin(); });
+  const closeBtn = document.getElementById('music-login-close');
+  if (closeBtn) closeBtn.onclick = () => closeMusicLogin();
+  const refreshBtn = document.getElementById('music-login-refresh');
+  if (refreshBtn) refreshBtn.onclick = () => startMusicQr();
+  startMusicQr();
 }
 
 async function searchOnlineMusic() {
@@ -9292,6 +9934,110 @@ async function downloadOnlineSong(song) {
   }
 }
 
+function musicOnlineAdjacent(step) {
+  const m = state.music;
+  const list = m.onlineResults || [];
+  if (!list.length || !m.onlineCurrent) return null;
+  const idx = list.findIndex((s) => s.platform === m.onlineCurrent.platform && s.id === m.onlineCurrent.id);
+  if (idx < 0) return null;
+  const next = idx + step;
+  if (next < 0 || next >= list.length) {
+    if (m.repeat === 'off') return null;
+    return list[(next + list.length) % list.length];
+  }
+  return list[next];
+}
+
+async function playOnlineSong(song) {
+  const m = state.music;
+  if (!song || !song.id) return;
+  const key = `${song.platform}:${song.id}`;
+  const currentKey = m.onlineCurrent && !m.currentPath
+    ? `${m.onlineCurrent.platform}:${m.onlineCurrent.id}` : '';
+  if (currentKey === key) {
+    await musicToggle();
+    return;
+  }
+  const seq = ++m.seq;
+  m.onlineStreamSeq += 1;
+  m.currentPath = '';
+  m.currentIndex = -1;
+  m.onlineCurrent = { ...song };
+  m.currentTime = 0;
+  m.duration = (Number(song.durationMs) || 0) / 1000;
+  m.seeking = false;
+  m.lyrics = null;
+  m.lyricsLoading = true;
+  m.activeLyric = -1;
+  m.cover = song.cover || '';
+  m.error = '';
+  m.playing = false;
+  try { musicAudio.pause(); } catch (_) { /* 忽略 */ }
+  try { musicAudio.removeAttribute('src'); musicAudio.load(); } catch (_) { /* 忽略 */ }
+  if (state.view === 'music') {
+    if (m.onlineMode) renderMusicOnlineListDom();
+    updateMusicCover();
+    updateMusicControlButtons();
+    renderMusicLyricsDom();
+    syncMusicProgressUi();
+    syncMusicLyricsUi(true);
+  }
+  renderMusicMini();
+
+  // 歌词与音频流并行请求：歌词来自平台接口，失败时后端回退 LRCLIB。
+  call('music_online_lyrics', {
+    platform: song.platform,
+    id: song.id,
+    title: song.title || '',
+    artist: song.artist || '',
+    album: song.album || '',
+    durationMs: Number(song.durationMs) || 0,
+  })
+    .then((data) => {
+      if (m.seq !== seq || !m.onlineCurrent) return;
+      m.lyrics = data && Array.isArray(data.lines)
+        ? data
+        : { source: 'none', synced: false, lines: [] };
+      m.lyricsLoading = false;
+      if (state.view === 'music') {
+        renderMusicLyricsDom();
+        syncMusicLyricsUi(true);
+      }
+    })
+    .catch(() => {
+      if (m.seq !== seq || !m.onlineCurrent) return;
+      m.lyrics = { source: 'none', synced: false, lines: [] };
+      m.lyricsLoading = false;
+      if (state.view === 'music') renderMusicLyricsDom();
+    });
+
+  try {
+    const info = await call('music_stream_url', { platform: song.platform, id: song.id });
+    if (m.seq !== seq || !m.onlineCurrent) return;
+    if (!info || !info.url) throw new Error('没有返回可播放地址');
+    musicAudio.src = info.url;
+    musicAudio.volume = m.volume / 100;
+    musicAudio.load();
+    if (state.view === 'music' && m.onlineMode) renderMusicOnlineListDom();
+    updateMusicControlButtons();
+    renderMusicMini();
+    await musicAudio.play();
+  } catch (err) {
+    if (m.seq !== seq) return;
+    m.lyricsLoading = false;
+    const msg = typeof err === 'string' ? err : (err && err.message) || '获取在线播放地址失败';
+    m.error = `在线播放失败：${msg}`;
+    m.playing = false;
+    updateMusicPlayStateUi();
+    if (state.view === 'music') {
+      if (m.onlineMode) renderMusicOnlineListDom();
+      updateMusicCover();
+      renderMusicLyricsDom();
+    }
+    toast(m.error, 9000);
+  }
+}
+
 function renderMusicTrackListDom() {
   const list = document.getElementById('music-track-list');
   if (!list) return;
@@ -9347,7 +10093,12 @@ function updateMusicCover() {
   const titleEl = document.getElementById('music-now-title');
   if (titleEl) titleEl.textContent = track ? track.title : '还没有选择歌曲';
   const subEl = document.getElementById('music-now-sub');
-  if (subEl) subEl.textContent = track ? musicTrackSub(track) : (m.onlineMode ? '在线搜歌下载后，切到「本地音乐」即可播放' : '从左侧列表选一首歌开始播放');
+  if (subEl) {
+    const sub = track
+      ? (track.online ? `在线播放 · ${musicTrackSub(track)}` : musicTrackSub(track))
+      : (m.onlineMode ? '点搜索结果右侧「播放」即可在线听，无需下载' : '从左侧列表选一首歌开始播放');
+    subEl.textContent = sub;
+  }
   const errEl = document.getElementById('music-error');
   if (errEl) {
     errEl.textContent = m.error || '';
@@ -9357,13 +10108,20 @@ function updateMusicCover() {
 
 function updateMusicControlButtons() {
   const m = state.music;
-  const hasTrack = !!musicCurrentTrack();
+  const track = musicCurrentTrack();
+  const hasTrack = !!track;
+  const online = !!(track && track.online);
+  const canPlay = hasTrack || (m.onlineMode && m.onlineResults.length > 0);
+  const canNext = online ? !!musicOnlineAdjacent(1) : m.tracks.length > 0;
   const playBtn = document.getElementById('music-play');
-  if (playBtn) playBtn.innerHTML = m.playing ? MUSIC_ICONS.pause : MUSIC_ICONS.play;
+  if (playBtn) {
+    playBtn.innerHTML = m.playing ? MUSIC_ICONS.pause : MUSIC_ICONS.play;
+    playBtn.disabled = !canPlay;
+  }
   const prevBtn = document.getElementById('music-prev');
-  if (prevBtn) prevBtn.disabled = !hasTrack;
+  if (prevBtn) prevBtn.disabled = online ? !musicOnlineAdjacent(-1) : !hasTrack;
   const nextBtn = document.getElementById('music-next');
-  if (nextBtn) nextBtn.disabled = !m.tracks.length;
+  if (nextBtn) nextBtn.disabled = !canNext;
   const shuffleBtn = document.getElementById('music-shuffle');
   if (shuffleBtn) shuffleBtn.classList.toggle('active', !!m.shuffle);
   const repeatBtn = document.getElementById('music-repeat');
@@ -9389,7 +10147,9 @@ function renderMusicLyricsDom() {
   }
   const lyrics = m.lyrics;
   if (!lyrics || !Array.isArray(lyrics.lines) || !lyrics.lines.length) {
-    box.innerHTML = '<div class="music-lyrics-empty">暂无歌词\n未找到同名 .lrc 或内嵌歌词，在线歌词库也没有匹配到；可以把同名 .lrc 文件放到歌曲所在文件夹。</div>';
+    box.innerHTML = musicIsOnlineTrack()
+      ? '<div class="music-lyrics-empty">暂无歌词\n在线歌词平台和公开歌词库都没有匹配到这首歌的歌词。</div>'
+      : '<div class="music-lyrics-empty">暂无歌词\n未找到同名 .lrc 或内嵌歌词，在线歌词库也没有匹配到；可以把同名 .lrc 文件放到歌曲所在文件夹。</div>';
     if (badge) badge.textContent = '暂无歌词';
     return;
   }
@@ -9507,6 +10267,8 @@ async function loadMusicTrack(path, { play = true } = {}) {
   const track = m.tracks.find((t) => t.path === path);
   if (!track) return;
   const seq = ++m.seq;
+  m.onlineStreamSeq += 1;
+  m.onlineCurrent = null;
   m.currentPath = path;
   m.currentIndex = m.tracks.indexOf(track);
   m.currentTime = 0;
@@ -9577,10 +10339,18 @@ async function loadMusicTrack(path, { play = true } = {}) {
 
 async function musicToggle() {
   const m = state.music;
-  if (!m.currentPath) {
+  if (!musicCurrentTrack()) {
+    if (m.onlineMode && m.onlineResults.length) {
+      await playOnlineSong(m.onlineResults[0]);
+      return;
+    }
+    if (m.onlineCurrent) {
+      await playOnlineSong(m.onlineCurrent);
+      return;
+    }
     const list = musicFilteredTracks();
     if (!list.length) {
-      toast('音乐文件夹里还没有可播放的歌曲');
+      toast(m.onlineMode ? '先搜索并选择一首在线歌曲' : '音乐文件夹里还没有可播放的歌曲');
       return;
     }
     await loadMusicTrack(list[0].path, { play: true });
@@ -9600,6 +10370,23 @@ async function musicToggle() {
 
 function musicNext(auto = false) {
   const m = state.music;
+  if (musicIsOnlineTrack()) {
+    const next = musicOnlineAdjacent(1);
+    if (next) {
+      playOnlineSong(next);
+      return;
+    }
+    if (auto) {
+      m.playing = false;
+      m.currentTime = 0;
+      updateMusicPlayStateUi();
+      if (state.view === 'music') {
+        syncMusicProgressUi();
+        syncMusicLyricsUi(true);
+      }
+    }
+    return;
+  }
   const list = m.tracks;
   if (!list.length) return;
   if (!m.currentPath) {
@@ -9636,6 +10423,20 @@ function musicNext(auto = false) {
 
 function musicPrev() {
   const m = state.music;
+  if (musicIsOnlineTrack()) {
+    if ((musicAudio.currentTime || 0) > 3) {
+      try { musicAudio.currentTime = 0; } catch (_) { /* 忽略 */ }
+      m.currentTime = 0;
+      if (state.view === 'music') {
+        syncMusicProgressUi();
+        syncMusicLyricsUi(true);
+      }
+      return;
+    }
+    const prev = musicOnlineAdjacent(-1);
+    if (prev) playOnlineSong(prev);
+    return;
+  }
   const list = m.tracks;
   if (!list.length) return;
   if (!m.currentPath) {
@@ -9669,8 +10470,10 @@ function musicPrev() {
 function stopMusic() {
   const m = state.music;
   m.seq += 1;
+  m.onlineStreamSeq += 1;
   m.playing = false;
   m.currentPath = '';
+  m.onlineCurrent = null;
   m.currentIndex = -1;
   m.currentTime = 0;
   m.duration = 0;

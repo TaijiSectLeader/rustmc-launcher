@@ -216,7 +216,7 @@ fn slug(name: &str) -> String {
     if out.is_empty() { "server".into() } else { out }
 }
 
-fn validate_id(id: &str) -> Result<(), String> {
+pub(crate) fn validate_id(id: &str) -> Result<(), String> {
     if id.is_empty()
         || id == "."
         || id == ".."
@@ -229,12 +229,12 @@ fn validate_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn server_dir(id: &str) -> Result<PathBuf, String> {
+pub(crate) fn server_dir(id: &str) -> Result<PathBuf, String> {
     validate_id(id)?;
     Ok(paths::servers_dir().join(id))
 }
 
-fn load_server(id: &str) -> Result<ServerInstance, String> {
+pub(crate) fn load_server(id: &str) -> Result<ServerInstance, String> {
     let path = server_dir(id)?.join("server.json");
     let text = fs::read_to_string(&path).map_err(|_| "服务器实例不存在".to_string())?;
     serde_json::from_str(&text).map_err(|e| format!("服务器配置损坏：{e}"))
@@ -313,6 +313,14 @@ fn view_for(manager: &ServerManager, server: ServerInstance) -> Result<ServerVie
 
 fn managed(manager: &ServerManager, id: &str) -> Result<Option<Arc<ServerProcess>>, String> {
     managed_map(&manager.inner, id)
+}
+
+/// 供服务器 AI 上下文读取实时运行状态。
+pub(crate) fn ai_status_for(id: &str, manager: &ServerManager) -> ServerStatus {
+    match managed(manager, id) {
+        Ok(Some(proc)) => status_for(Some(&proc)),
+        _ => ServerStatus::default(),
+    }
 }
 
 fn managed_map(
