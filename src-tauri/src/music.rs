@@ -34,7 +34,7 @@ const MAX_EMBEDDED_LYRICS_BYTES: usize = 2 * 1024 * 1024;
 const MAX_COVER_BYTES: usize = 8 * 1024 * 1024;
 const LRCLIB_SEARCH_URL: &str = "https://lrclib.net/api/search";
 const LRCLIB_USER_AGENT: &str =
-    "MCWeatherLauncher/0.14.2 (https://github.com/TaijiSectLeader/rustmc-launcher)";
+    "MCWeatherLauncher/0.15.0 (https://github.com/TaijiSectLeader/rustmc-launcher)";
 const ONLINE_LYRICS_TIMEOUT: Duration = Duration::from_secs(6);
 
 // 在线搜歌（第三方平台公开接口）。各平台返回结构不同，统一整理为 OnlineSong。

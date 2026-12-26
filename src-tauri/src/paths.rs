@@ -87,6 +87,12 @@ pub fn lan_dir() -> PathBuf {
     sub("lan")
 }
 
+
+/// 录屏输出目录（每个桌面平台通用的 MP4 保存在这里）。
+pub fn recordings_dir() -> PathBuf {
+    sub("recordings")
+}
+
 /// 启动器主配置文件路径。
 pub fn config_file() -> PathBuf {
     root_dir().join("launcher.json")

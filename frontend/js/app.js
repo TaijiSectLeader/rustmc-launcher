@@ -31,6 +31,15 @@ const state = {
   dlBatchBusy: false,
   loader: { mcVersion: '', versions: [], selected: '' },
   activeTask: null,
+  // 录屏（桌面全屏录制）
+  recording: {
+    info: null,
+    files: [],
+    busy: false,
+    error: '',
+    lastActive: false,
+    settings: { fps: 30, quality: 'medium', resolution: 'original' },
+  },
   activeJobIds: [],
   taskChannels: {},
   downloadQueue: [],
@@ -127,6 +136,14 @@ const state = {
     lastRole: '',
   },
 };
+
+// 录屏设置保存在本机浏览器存储里；后端只接收本次录制的参数。
+try {
+  const savedRec = JSON.parse(localStorage.getItem('mcw.recording.settings') || '{}');
+  if ([30, 60].includes(Number(savedRec.fps))) state.recording.settings.fps = Number(savedRec.fps);
+  if (['high', 'medium', 'low'].includes(savedRec.quality)) state.recording.settings.quality = savedRec.quality;
+  if (['original', '1080p', '720p', '480p'].includes(savedRec.resolution)) state.recording.settings.resolution = savedRec.resolution;
+} catch (_) { /* 忽略本地存储异常 */ }
 
 // 记住上次选择的在线音乐平台。
 try {
@@ -965,6 +982,228 @@ function renderTaskDock() {
   });
 }
 
+/* ---------------- 录屏（桌面全屏录制） ---------------- */
+function saveRecSettings() {
+  try { localStorage.setItem('mcw.recording.settings', JSON.stringify(state.recording.settings)); } catch (_) { /* 忽略 */ }
+}
+
+function fmtRecTime(sec) {
+  const total = Math.max(0, Math.floor(Number(sec) || 0));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const mm = String(m).padStart(2, '0');
+  const ss = String(s).padStart(2, '0');
+  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+function recPlatformInstallHint(platform) {
+  if (platform === 'windows') return 'winget install Gyan.FFmpeg';
+  if (platform === 'macos') return 'brew install ffmpeg';
+  return 'sudo apt install ffmpeg';
+}
+
+function updateRecIndicator(info) {
+  const el = $('#rec-indicator');
+  if (!el) return;
+  if (info && info.active) {
+    el.textContent = `● REC ${fmtRecTime(info.elapsedSecs)}`;
+    el.classList.remove('hidden');
+  } else {
+    el.classList.add('hidden');
+  }
+}
+
+function recFileListHtml() {
+  const files = state.recording.files || [];
+  if (!files.length) return '<div class="muted">还没有录屏文件。</div>';
+  return files.map((f) => `
+    <div class="rec-item">
+      <div>
+        <div class="rec-item-name">${esc(f.name)}</div>
+        <div class="rec-item-meta">${formatBytes(f.sizeBytes)}${f.modified ? ` · ${new Date(f.modified * 1000).toLocaleString()}` : ''}</div>
+      </div>
+      <button class="btn secondary btn-sm" data-rec-delete="${esc(f.path)}">删除</button>
+    </div>`).join('');
+}
+
+function paintRecordDom() {
+  const info = state.recording.info || {};
+  const busy = state.recording.busy;
+  const active = !!info.active;
+  const btn = $('#btn-rec-toggle');
+  if (btn) {
+    btn.disabled = busy || (!active && info.ffmpeg === false);
+    btn.classList.toggle('recording', active);
+    btn.textContent = busy ? '处理中…' : (active ? '■ 停止录屏并保存' : '● 开始录屏');
+  }
+  ['rec-fps', 'rec-quality', 'rec-resolution'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.disabled = active || busy;
+  });
+  const timer = $('#rec-timer');
+  if (timer) timer.textContent = active ? fmtRecTime(info.elapsedSecs) : '00:00';
+  const stateEl = $('#rec-state');
+  if (stateEl) {
+    stateEl.textContent = active
+      ? `正在录屏 · ${info.fps || 30} FPS · ${info.fileName || ''}`
+      : (state.recording.error ? `录屏出错：${state.recording.error}` : '当前未在录屏');
+  }
+  const pathEl = $('#rec-path');
+  if (pathEl) pathEl.textContent = active ? (info.path || '') : (info.outputDir ? `保存目录：${info.outputDir}` : '');
+  updateRecIndicator(info);
+}
+
+async function loadRecordingFiles() {
+  try {
+    state.recording.files = await invoke('recording_list');
+  } catch (_) { state.recording.files = []; }
+  const list = $('#rec-file-list');
+  if (list) {
+    list.innerHTML = recFileListHtml();
+    list.querySelectorAll('[data-rec-delete]').forEach((b) => {
+      b.onclick = async () => {
+        if (!confirm('确定删除这个录屏文件？删除后无法恢复。')) return;
+        try {
+          await invoke('recording_delete', { path: b.dataset.recDelete });
+          await loadRecordingFiles();
+          toast('已删除录屏文件');
+        } catch (err) { toast(String(err), 5000); }
+      };
+    });
+  }
+}
+
+async function refreshRecordingStatus(manual = false) {
+  let info;
+  try {
+    info = await invoke('recording_status');
+  } catch (err) {
+    if (manual) toast(String(err), 5000);
+    return;
+  }
+  const wasActive = state.recording.lastActive;
+  state.recording.info = info;
+  state.recording.lastActive = !!info.active;
+  if (info.error) {
+    state.recording.error = info.error;
+    if (wasActive) toast(`录屏异常结束：${info.error}`, 8000);
+  } else if (info.active) {
+    state.recording.error = '';
+  }
+  if (wasActive && !info.active && state.view === 'record') {
+    loadRecordingFiles();
+  }
+  if (state.view === 'record') paintRecordDom();
+  else updateRecIndicator(info);
+}
+
+function renderRecord(view) {
+  const st = state.recording.settings;
+  const info = state.recording.info || {};
+  const active = !!info.active;
+  view.innerHTML = `
+    <div class="rec-layout">
+      <section class="card rec-card">
+        <div class="rec-title">全屏录屏</div>
+        <div class="rec-desc">录制整个桌面（包含 Minecraft 游戏窗口）。录屏在独立进程中运行，切到其他页面或让游戏窗口置前都不会中断；停止后自动保存为 H.264 MP4。</div>
+        ${info.ffmpeg === false ? `<div class="rec-warn">未检测到 <code>ffmpeg</code>，无法开始录屏。请先安装：<code>${esc(recPlatformInstallHint(info.platform || 'linux'))}</code>（Windows / macOS / Linux 命令见页面提示），安装后点击「刷新列表」或重开启动器。</div>` : ''}
+        <div class="rec-settings">
+          <div class="rec-field"><label for="rec-fps">帧率</label>
+            <select id="rec-fps">
+              <option value="30" ${st.fps === 30 ? 'selected' : ''}>30 FPS</option>
+              <option value="60" ${st.fps === 60 ? 'selected' : ''}>60 FPS（更流畅）</option>
+            </select>
+          </div>
+          <div class="rec-field"><label for="rec-quality">画质</label>
+            <select id="rec-quality">
+              <option value="high" ${st.quality === 'high' ? 'selected' : ''}>高（CRF 18）</option>
+              <option value="medium" ${st.quality === 'medium' ? 'selected' : ''}>中（CRF 23）</option>
+              <option value="low" ${st.quality === 'low' ? 'selected' : ''}>低（CRF 28，文件小）</option>
+            </select>
+          </div>
+          <div class="rec-field"><label for="rec-resolution">分辨率</label>
+            <select id="rec-resolution">
+              <option value="original" ${st.resolution === 'original' ? 'selected' : ''}>原始屏幕分辨率</option>
+              <option value="1080p" ${st.resolution === '1080p' ? 'selected' : ''}>1080p</option>
+              <option value="720p" ${st.resolution === '720p' ? 'selected' : ''}>720p</option>
+              <option value="480p" ${st.resolution === '480p' ? 'selected' : ''}>480p</option>
+            </select>
+          </div>
+        </div>
+        <button class="btn rec-main-btn ${active ? 'recording' : ''}" id="btn-rec-toggle">${active ? '■ 停止录屏并保存' : '● 开始录屏'}</button>
+        <div class="rec-status-row">
+          <div>
+            <div id="rec-state">${active ? `正在录屏 · ${esc(info.fileName || '')}` : (state.recording.error ? `录屏出错：${esc(state.recording.error)}` : '当前未在录屏')}</div>
+            <div class="rec-path" id="rec-path">${active ? esc(info.path || '') : (info.outputDir ? `保存目录：${esc(info.outputDir)}` : '')}</div>
+          </div>
+          <div class="rec-timer" id="rec-timer">${active ? fmtRecTime(info.elapsedSecs) : '00:00'}</div>
+        </div>
+        <div class="row" style="margin-top:14px;">
+          <button class="btn secondary" id="btn-rec-open">打开录屏目录</button>
+          <button class="btn secondary" id="btn-rec-refresh">刷新列表</button>
+        </div>
+        <div class="rec-path" style="margin-top:10px;">提示：首次在 macOS 录屏时，系统会要求给启动器/终端授予「屏幕录制」权限；Linux 需要 X11 或 XWayland 会话。</div>
+      </section>
+      <section class="card rec-card">
+        <div class="rec-title" style="font-size:15px;">已保存的录屏</div>
+        <div id="rec-file-list" class="rec-list">${recFileListHtml()}</div>
+      </section>
+    </div>`;
+
+  const bindSetting = (id, key, parser = (v) => v) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.onchange = () => {
+      state.recording.settings[key] = parser(el.value);
+      saveRecSettings();
+    };
+  };
+  bindSetting('rec-fps', 'fps', (v) => Number(v));
+  bindSetting('rec-quality', 'quality');
+  bindSetting('rec-resolution', 'resolution');
+
+  $('#btn-rec-toggle').onclick = async () => {
+    if (state.recording.busy) return;
+    state.recording.busy = true;
+    paintRecordDom();
+    try {
+      if (state.recording.info && state.recording.info.active) {
+        const res = await invoke('recording_stop');
+        state.recording.error = '';
+        state.recording.info = res;
+        state.recording.lastActive = false;
+        toast(`录屏已保存：${res.fileName || res.path}（${formatBytes(res.sizeBytes || 0)}）`, 7000);
+        await loadRecordingFiles();
+      } else {
+        const s = state.recording.settings;
+        state.recording.error = '';
+        const res = await invoke('recording_start', { fps: s.fps, quality: s.quality, resolution: s.resolution });
+        state.recording.info = res;
+        state.recording.lastActive = true;
+        toast('开始录屏，切到游戏窗口即可录制', 4000);
+      }
+    } catch (err) {
+      state.recording.error = String(err);
+      toast(String(err), 8000);
+      await refreshRecordingStatus();
+    } finally {
+      state.recording.busy = false;
+      paintRecordDom();
+    }
+  };
+  $('#btn-rec-open').onclick = async () => {
+    try { await invoke('recording_open_dir'); } catch (err) { toast(String(err), 5000); }
+  };
+  $('#btn-rec-refresh').onclick = async () => {
+    await refreshRecordingStatus(true);
+    await loadRecordingFiles();
+    toast('已刷新');
+  };
+  paintRecordDom();
+  loadRecordingFiles();
+}
+
 /* ---------------- 路由 ---------------- */
 function switchView(view) {
   if (state.view === 'lan' && view !== 'lan') stopLanPolling();
@@ -985,6 +1224,7 @@ function render() {
     case 'download': renderDownload(view); break;
     case 'music': renderMusic(view); break;
     case 'lan': renderLan(view); break;
+    case 'record': renderRecord(view); break;
     case 'server': renderServer(view); break;
     case 'settings': renderSettings(view); break;
     case 'optimize': renderOptimize(view); break;
@@ -9225,7 +9465,7 @@ function setAppMode(mode) {
 }
 
 function updateModeVersion() {
-  const v = String(state.launcherVersion || '0.14.2').replace(/^v/i, '');
+  const v = String(state.launcherVersion || '0.15.0').replace(/^v/i, '');
   const title = document.querySelector('.status-bar .app-title');
   if (title) title.textContent = `MC Weather Launcher v${v}`;
   const el = document.getElementById('mode-version');
@@ -10904,6 +11144,9 @@ async function init() {
   setupNativeFileDrop();
   // 每分钟重新检测天气与时段，满足“背景每分钟刷新”的要求。
   setInterval(applyBackground, 60_000);
+  // 录屏状态每秒轮询：驱动状态栏 REC 指示与录屏页计时。
+  refreshRecordingStatus();
+  setInterval(() => refreshRecordingStatus(), 1000);
   render();
   restoreDownloadQueue();
   // 启动后延迟检查，先让主界面渲染出来；无新版时完全静默。

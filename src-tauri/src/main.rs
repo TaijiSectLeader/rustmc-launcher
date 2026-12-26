@@ -40,6 +40,7 @@ mod optimize;
 mod options;
 mod paths;
 mod profile;
+mod recording;
 mod provision;
 mod diag_log;
 mod secret;
@@ -65,6 +66,7 @@ pub fn run() {
         .manage(accounts::MsAuthState::default())
         .manage(lan::LanState::default())
         .manage(server::ServerManager::default())
+        .manage(recording::RecordingState::default())
         .invoke_handler(tauri::generate_handler![
             // 配置
             config::get_config,
@@ -232,6 +234,13 @@ pub fn run() {
             server::open_server_folder,
             server_ai::server_ai_context,
             server_ai::server_ai_chat,
+            // 录屏
+            recording::recording_status,
+            recording::recording_start,
+            recording::recording_stop,
+            recording::recording_list,
+            recording::recording_delete,
+            recording::recording_open_dir,
         ])
         .build(tauri::generate_context!())
         .expect("启动器初始化失败");
