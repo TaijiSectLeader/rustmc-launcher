@@ -9225,7 +9225,7 @@ function setAppMode(mode) {
 }
 
 function updateModeVersion() {
-  const v = String(state.launcherVersion || '0.14.1').replace(/^v/i, '');
+  const v = String(state.launcherVersion || '0.14.2').replace(/^v/i, '');
   const title = document.querySelector('.status-bar .app-title');
   if (title) title.textContent = `MC Weather Launcher v${v}`;
   const el = document.getElementById('mode-version');
@@ -9246,6 +9246,7 @@ const MUSIC_ICONS = {
   repeat: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4z"/></svg>',
   repeatOne: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4zm-4-2V9h-1l-2 1v1h1.5v4H13z"/></svg>',
   volume: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></svg>',
+  note: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v10.55A4 4 0 1 0 14 17V7h4V3h-6z"/></svg>',
 };
 
 const MUSIC_PLATFORMS = [
@@ -9253,6 +9254,108 @@ const MUSIC_PLATFORMS = [
   { id: 'kuwo', name: '酷我音乐' },
   { id: 'kugou', name: '酷狗音乐' },
 ];
+
+// 音乐列表封面：按需懒加载 + 缓存，避免一次为几千首歌解包封面。
+// 缓存值为 data URL 或空字符串（表示这首歌没有内嵌封面）。
+const MUSIC_COVER_LIMIT = 120;
+const musicCoverCache = new Map();
+const musicCoverPending = new Set();
+const musicCoverQueue = [];
+let musicCoverActive = 0;
+let musicCoverObserver = null;
+
+function musicCoverNoteHtml() {
+  return `<span class="music-track-note">${MUSIC_ICONS.note}</span>`;
+}
+
+function rememberMusicCover(path, url) {
+  if (!path) return;
+  if (musicCoverCache.has(path)) musicCoverCache.delete(path);
+  musicCoverCache.set(path, url || '');
+  while (musicCoverCache.size > MUSIC_COVER_LIMIT) {
+    const oldest = musicCoverCache.keys().next().value;
+    if (oldest === path) break;
+    musicCoverCache.delete(oldest);
+  }
+}
+
+function paintMusicCoverPath(path) {
+  const url = musicCoverCache.get(path) || '';
+  document.querySelectorAll('.music-track-cover').forEach((box) => {
+    if (box.dataset.coverPath !== path) return;
+    const slot = box.querySelector('.music-cover-slot');
+    if (slot) slot.innerHTML = url ? `<img src="${esc(url)}" alt="" loading="lazy" />` : musicCoverNoteHtml();
+  });
+}
+
+function pumpMusicCoverQueue() {
+  while (musicCoverActive < 3 && musicCoverQueue.length) {
+    const path = musicCoverQueue.shift();
+    if (!path) continue;
+    if (musicCoverCache.has(path)) {
+      musicCoverPending.delete(path);
+      continue;
+    }
+    musicCoverActive += 1;
+    invoke('music_cover', { path })
+      .then((url) => {
+        rememberMusicCover(path, url || '');
+        paintMusicCoverPath(path);
+      })
+      .catch(() => {
+        rememberMusicCover(path, '');
+        paintMusicCoverPath(path);
+      })
+      .finally(() => {
+        musicCoverPending.delete(path);
+        musicCoverActive -= 1;
+        pumpMusicCoverQueue();
+      });
+  }
+}
+
+function enqueueMusicCover(path) {
+  if (!path || musicCoverCache.has(path) || musicCoverPending.has(path)) return;
+  if (musicCoverQueue.includes(path)) return;
+  musicCoverPending.add(path);
+  musicCoverQueue.push(path);
+  pumpMusicCoverQueue();
+}
+
+function setupMusicListCovers(list) {
+  if (musicCoverObserver) {
+    musicCoverObserver.disconnect();
+    musicCoverObserver = null;
+  }
+  if (!list) return;
+  const boxes = Array.from(list.querySelectorAll('.music-track-cover[data-cover-path]'));
+  if (!boxes.length) return;
+  // 已经缓存过的直接画好，不用再观察。
+  boxes.forEach((box) => {
+    const path = box.dataset.coverPath;
+    if (!path || !musicCoverCache.has(path)) return;
+    const url = musicCoverCache.get(path);
+    const slot = box.querySelector('.music-cover-slot');
+    if (slot && url) slot.innerHTML = `<img src="${esc(url)}" alt="" loading="lazy" />`;
+  });
+  if (typeof IntersectionObserver === 'undefined') {
+    boxes.slice(0, 32).forEach((box) => enqueueMusicCover(box.dataset.coverPath));
+    return;
+  }
+  musicCoverObserver = new IntersectionObserver((entries) => {
+    entries.forEach((entry) => {
+      if (!entry.isIntersecting) return;
+      const path = entry.target.dataset.coverPath;
+      if (musicCoverObserver) musicCoverObserver.unobserve(entry.target);
+      enqueueMusicCover(path);
+    });
+  }, { root: list, rootMargin: '160px 0px' });
+  boxes.forEach((box) => {
+    const path = box.dataset.coverPath;
+    if (!path || musicCoverCache.has(path)) return;
+    musicCoverObserver.observe(box);
+  });
+}
 
 function loadMusicVolume() {
   const raw = Number(localStorage.getItem('mcw.music.volume'));
@@ -9784,7 +9887,7 @@ function renderMusicOnlineListDom() {
     const sub = [s.artist, s.album].filter(Boolean).join(' · ') || '—';
     const playLabel = active ? (m.playing ? '暂停' : '继续') : '播放';
     return `<div class="music-online-item ${active ? 'active' : ''}">
-      <div class="music-online-cover">${s.cover ? `<img src="${esc(s.cover)}" alt="" loading="lazy" />` : '<span>♪</span>'}</div>
+      <div class="music-online-cover">${s.cover ? `<img src="${esc(s.cover)}" alt="" loading="lazy" />` : musicCoverNoteHtml()}</div>
       <div class="music-online-info">
         <div class="music-track-title" title="${esc(s.title)}">${active ? '<span class="music-eq"><i></i><i></i><i></i></span>' : ''}${esc(s.title)}</div>
         <div class="music-track-sub" title="${esc(sub)}">${esc(sub)}</div>
@@ -9809,6 +9912,13 @@ function renderMusicOnlineListDom() {
       const idx = Number(btn.dataset.onlineDownload);
       const song = m.onlineResults[idx];
       if (song) downloadOnlineSong(song);
+    };
+  });
+  // 封面加载失败（防盗链/CDN 异常）时回退成音符图标，不显示裂图。
+  list.querySelectorAll('.music-online-cover img').forEach((img) => {
+    img.onerror = () => {
+      const box = img.parentElement;
+      if (box) box.innerHTML = musicCoverNoteHtml();
     };
   });
   list.scrollTop = scrollTop;
@@ -10156,16 +10266,20 @@ function renderMusicTrackListDom() {
     list.innerHTML = `<div class="music-empty">没有匹配「${esc(m.query)}」的歌曲。</div>`;
     return;
   }
-  list.innerHTML = tracks.map((t, i) => {
+  list.innerHTML = tracks.map((t) => {
     const active = t.path === m.currentPath;
-    let idxHtml = String(i + 1);
-    if (active) {
-      idxHtml = m.playing
-        ? '<span class="music-eq"><i></i><i></i><i></i></span>'
-        : `<span class="music-idx-play">${MUSIC_ICONS.play}</span>`;
-    }
+    const cachedCover = musicCoverCache.get(t.path) || '';
+    const coverHtml = cachedCover
+      ? `<img src="${esc(cachedCover)}" alt="" loading="lazy" />`
+      : musicCoverNoteHtml();
+    const playingBadge = active
+      ? `<span class="music-track-active-badge">${m.playing ? '<span class="music-eq"><i></i><i></i><i></i></span>' : `<span class="music-idx-play">${MUSIC_ICONS.play}</span>`}</span>`
+      : '';
     return `<button class="music-track ${active ? 'active' : ''}" type="button" data-music-path="${esc(t.path)}" title="${esc(t.title)}${t.artist ? ' · ' + esc(t.artist) : ''}">
-      <span class="music-track-idx">${idxHtml}</span>
+      <span class="music-track-cover" data-cover-path="${esc(t.path)}">
+        <span class="music-cover-slot">${coverHtml}</span>
+        ${playingBadge}
+      </span>
       <span class="music-track-main">
         <span class="music-track-title">${esc(t.title)}</span>
         <span class="music-track-sub">${esc(musicTrackSub(t))}</span>
@@ -10177,6 +10291,8 @@ function renderMusicTrackListDom() {
     </button>`;
   }).join('');
   list.scrollTop = scrollTop;
+  // 只为滚动可见的歌曲解码封面，避免大音乐库卡顿。
+  setupMusicListCovers(list);
 }
 
 function updateMusicCover() {
@@ -10417,14 +10533,27 @@ async function loadMusicTrack(path, { play = true } = {}) {
       if (state.view === 'music') renderMusicLyricsDom();
     });
 
-  call('music_cover', { path })
-    .then((url) => {
-      if (m.seq !== seq || m.currentPath !== path || !url) return;
-      m.cover = url;
-      updateMusicCover();
-      renderMusicMini();
-    })
-    .catch(() => {});
+  const applyCurrentCover = (url) => {
+    if (m.seq !== seq || m.currentPath !== path) return;
+    m.cover = url || '';
+    updateMusicCover();
+    renderMusicMini();
+  };
+  if (musicCoverCache.has(path)) {
+    applyCurrentCover(musicCoverCache.get(path));
+  } else {
+    invoke('music_cover', { path })
+      .then((url) => {
+        rememberMusicCover(path, url || '');
+        applyCurrentCover(url);
+        paintMusicCoverPath(path);
+      })
+      .catch(() => {
+        rememberMusicCover(path, '');
+        applyCurrentCover('');
+        paintMusicCoverPath(path);
+      });
+  }
 
   if (play) {
     try {
