@@ -256,6 +256,7 @@ pub async fn launch_version(
     let monitor_run_dir = meta.run_dir();
     let monitor_version = version_id.clone();
     let monitor_major = required;
+    let monitor_java = Some(java.major);
     tauri::async_runtime::spawn(async move {
         let status = tauri::async_runtime::spawn_blocking(move || child.wait()).await;
         let code = match status {
@@ -269,7 +270,16 @@ pub async fn launch_version(
             return;
         }
         let log = crate::diagnose::read_log_tail(&monitor_run_dir);
-        let diagnosis = crate::diagnose::diagnose(&log, code, monitor_major);
+        // 被信号杀死时 code 为 None，也按异常退出处理（用 -1 占位让诊断走“异常退出”分支）。
+        let diag_code = code.or(Some(-1));
+        let diagnosis = crate::diagnose::diagnose_with_context(
+            &log,
+            diag_code,
+            &crate::diagnose::DiagnoseContext {
+                required_java: monitor_major,
+                current_java: monitor_java,
+            },
+        );
         use tauri::Emitter;
         let _ = app_handle.emit(
             "game-exit",

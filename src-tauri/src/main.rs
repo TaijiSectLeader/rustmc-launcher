@@ -120,6 +120,7 @@ pub fn run() {
             optimize::get_optimize_overview,
             optimize::install_perf_mods,
             diagnose::diagnose_instance,
+            diagnose::diagnose_launch_error,
             modcheck::preflight_instance,
             // Java
             java::detect_java,

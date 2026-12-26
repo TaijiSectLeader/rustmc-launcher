@@ -1769,7 +1769,11 @@ async function openContentManager(instanceId, initialKind = 'mod') {
     mask.querySelector('#content-diagnose').onclick = async () => {
       try {
         const diagnosis = await call('diagnose_instance', { versionId: instanceId });
-        showLaunchDiagnosis({ versionId: instanceId, diagnosis });
+        if (diagnosis && diagnosis.summary) {
+          showLaunchDiagnosis({ versionId: instanceId, title: '最近日志诊断 · 问题在哪', diagnosis });
+        } else {
+          toast('最近日志里没有发现常见的启动错误；可以打开日志查看最后几十行', 5000);
+        }
       } catch (err) {
         toast(typeof err === 'string' ? err : (err && err.message) || '诊断失败', 6000);
       }
@@ -2548,41 +2552,100 @@ async function openInstanceSettings(instanceId) {
   };
 }
 
+// 根据诊断规则给出一个最直接的修复入口，避免玩家自己去找页面。
+function diagnosisFix(rule) {
+  switch (rule) {
+    case 'java-version':
+    case 'java-missing':
+    case 'java-install-failed':
+      return { label: '去下载 / 选择 Java', type: 'java' };
+    case 'memory-config':
+    case 'out-of-memory':
+    case 'jvm-args':
+    case 'spawn-failed':
+      return { label: '打开实例设置', type: 'settings' };
+    case 'missing-dependency':
+    case 'duplicate-mod':
+    case 'incompatible-mod':
+    case 'bad-mod-file':
+    case 'mixin-error':
+    case 'mod-load-failed':
+    case 'loader-mismatch':
+      return { label: '打开模组管理', type: 'mods' };
+    case 'missing-class':
+    case 'missing-assets':
+    case 'download-failed':
+    case 'missing-game':
+      return { label: '去下载页修复', type: 'download' };
+    case 'auth':
+      return { label: '打开账号管理', type: 'auth' };
+    default:
+      return null;
+  }
+}
+
+function runDiagnosisFix(type, versionId) {
+  closeModal();
+  if (type === 'java') { switchView('java'); return; }
+  if (type === 'download') { switchView('download'); return; }
+  if (type === 'auth') { openAccountManager(); return; }
+  const id = versionId || state.selectedInstance;
+  if (!id) { toast('没有找到对应的实例，请手动到左侧页面处理'); return; }
+  if (type === 'settings') { openInstanceSettings(id); return; }
+  if (type === 'mods') { openContentManager(id, 'mod'); return; }
+}
+
 function showLaunchDiagnosis(payload) {
   const p = payload || {};
   const d = p.diagnosis || {};
-  if (!d.summary) return;
+  if (!d.summary) {
+    toast('没有从日志里发现常见的启动错误，可以打开日志查看最后几十行', 5000);
+    return;
+  }
   if (document.getElementById('modal-mask')) closeModal();
   const evidence = (d.evidence || []).filter(Boolean);
   const suggestions = (d.suggestions || []).filter(Boolean);
+  const fix = diagnosisFix(d.rule);
+  const versionId = p.versionId || state.selectedInstance || '';
+  const title = p.title || '游戏异常退出 · 问题在哪';
+  const severityClass = d.severity === 'warning' ? ' warning' : '';
+  const metaBits = [];
+  if (p.code == null) metaBits.push('游戏进程还没有启动就被拦下了');
+  else metaBits.push(`游戏退出代码：${p.code}`);
+  if (versionId) metaBits.push(`实例：${esc(versionId)}`);
   const mask = document.createElement('div');
   mask.id = 'modal-mask';
   mask.className = 'modal-mask';
   mask.innerHTML = `
     <div class="modal-card">
-      <div class="modal-title">游戏异常退出</div>
+      <div class="modal-title">${esc(title)}</div>
       <div class="modal-body">
         <div class="field">
-          <label>诊断结论</label>
-          <div class="diag-summary">${esc(d.summary)}</div>
-          <div class="dim">退出代码：${p.code == null ? '未知' : p.code}${p.versionId ? ' · 实例 ' + esc(p.versionId) : ''}</div>
+          <div class="diag-summary${severityClass}">${esc(d.summary)}</div>
+          <div class="dim diag-meta">${metaBits.join(' · ')}</div>
         </div>
-        ${suggestions.length ? `<div class="field"><label>建议</label><ul class="diag-list">${suggestions.map((x) => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
-        ${evidence.length ? `<div class="field"><label>日志证据</label><pre class="diag-evidence">${esc(evidence.join('\n'))}</pre></div>` : ''}
+        ${suggestions.length ? `<div class="field"><label>可以这样解决</label><ul class="diag-list">${suggestions.map((x) => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
+        ${evidence.length ? `<details class="diag-details"><summary>查看日志依据（${evidence.length} 行，默认折叠）</summary><pre class="diag-evidence">${esc(evidence.join('\n'))}</pre></details>` : ''}
       </div>
       <div class="modal-actions">
-        <button class="btn secondary" id="diag-log">查看日志</button>
-        <button class="btn" id="diag-close">知道了</button>
+        ${versionId ? '<button class="btn secondary" id="diag-log">打开日志</button>' : ''}
+        <button class="btn${fix ? ' secondary' : ''}" id="diag-close">${fix ? '关闭' : '知道了'}</button>
+        ${fix ? `<button class="btn" id="diag-fix">${esc(fix.label)}</button>` : ''}
       </div>
     </div>`;
   mask.addEventListener('click', (e) => { if (e.target === mask) closeModal(); });
   document.body.appendChild(mask);
   document.getElementById('diag-close').onclick = closeModal;
-  document.getElementById('diag-log').onclick = () => {
-    const id = p.versionId || state.selectedInstance;
-    closeModal();
-    if (id) openContentManager(id, 'log');
-  };
+  const logBtn = document.getElementById('diag-log');
+  if (logBtn) {
+    logBtn.onclick = () => {
+      const id = versionId;
+      closeModal();
+      if (id) openContentManager(id, 'log');
+    };
+  }
+  const fixBtn = document.getElementById('diag-fix');
+  if (fixBtn && fix) fixBtn.onclick = () => runDiagnosisFix(fix.type, versionId);
 }
 
 function contentKindLabel(kind) {
@@ -3325,8 +3388,9 @@ function confirmPreflight(versionId) {
     uiDiag(`[ui] 预检请求发送 ${versionId}`);
     try {
       // 预检只是提示：最多等 4 秒，超时/失败都直接继续启动，不能把“点启动”卡死。
+      // 用 invoke 直接调用，避免 call() 在超时/失败时先弹一条原始错误 toast。
       report = await Promise.race([
-        call('preflight_instance', { versionId }),
+        invoke('preflight_instance', { versionId }),
         new Promise((_, reject) => setTimeout(() => reject(new Error('预检超时（4 秒）')), 4000)),
       ]);
       uiDiag(`[ui] 预检返回 issues=${((report && report.issues) || []).length}`);
@@ -3339,7 +3403,12 @@ function confirmPreflight(versionId) {
     if (!issues.length) { resolve(true); return; }
     if (document.getElementById('modal-mask')) closeModal();
     state.preflightResolve = resolve;
-    const errors = issues.filter((i) => i.severity === 'error');
+    // 错误排在前面，弹窗里最多直接列出 4 条，其余折叠，避免一打开就是一大片清单。
+    const ordered = [...issues].sort((a, b) => (a.severity === 'error' ? -1 : 1) - (b.severity === 'error' ? -1 : 1));
+    const errors = ordered.filter((i) => i.severity === 'error');
+    const visible = ordered.slice(0, 4);
+    const rest = ordered.slice(4);
+    const itemHtml = (i) => `<li><b class="${i.severity === 'error' ? 'diag-issue-error' : 'diag-issue-warn'}">${i.severity === 'error' ? '错误' : '警告'}</b> · ${esc(i.message)}${i.files && i.files.length ? `<span class="dim">（${esc(i.files.slice(0, 3).join('、'))}）</span>` : ''}</li>`;
     const mask = document.createElement('div');
     mask.id = 'modal-mask';
     mask.className = 'modal-mask';
@@ -3352,18 +3421,24 @@ function confirmPreflight(versionId) {
             <div class="dim">共检查 ${report.modCount || 0} 个模组。修复后启动更稳，也可以忽略并继续。</div>
           </div>
           <div class="field">
-            <label>问题清单</label>
-            <ul class="diag-list">
-              ${issues.slice(0, 20).map((i) => `<li><b style="color:${i.severity === 'error' ? '#ff8f7a' : '#ffd27a'};">${i.severity === 'error' ? '错误' : '警告'}</b> · ${esc(i.message)}${i.files && i.files.length ? `<span class="dim">（${esc(i.files.slice(0, 3).join('、'))}）</span>` : ''}</li>`).join('')}
-            </ul>
+            <label>先看最关键的 ${visible.length} 条</label>
+            <ul class="diag-list">${visible.map(itemHtml).join('')}</ul>
+            ${rest.length ? `<details class="diag-details"><summary>还有 ${rest.length} 条问题（点击展开）</summary><ul class="diag-list diag-list-nested">${rest.map(itemHtml).join('')}</ul></details>` : ''}
           </div>
         </div>
         <div class="modal-actions">
           <button class="btn secondary" id="preflight-cancel">取消</button>
+          <button class="btn secondary" id="preflight-mods">打开模组管理</button>
           <button class="btn" id="preflight-go">仍然启动</button>
         </div>
       </div>`;
-    mask.addEventListener('click', (e) => { if (e.target === mask) closeModal(); });
+    mask.addEventListener('click', (e) => {
+      if (e.target !== mask) return;
+      const r = state.preflightResolve;
+      state.preflightResolve = null;
+      closeModal();
+      if (r) r(false);
+    });
     document.body.appendChild(mask);
     const finish = (value) => {
       const r = state.preflightResolve;
@@ -3372,6 +3447,7 @@ function confirmPreflight(versionId) {
       if (r) r(value);
     };
     document.getElementById('preflight-cancel').onclick = () => finish(false);
+    document.getElementById('preflight-mods').onclick = () => { finish(false); openContentManager(versionId, 'mod'); };
     document.getElementById('preflight-go').onclick = () => finish(true);
   });
 }
@@ -3403,6 +3479,7 @@ async function launchSelected() {
   const versionId = state.selectedInstance;
   const inst = state.localVersions.find((v) => v.id === versionId);
   const taskId = addTask('启动 ' + (inst ? inst.name : versionId));
+  state.lastLaunchTaskId = taskId;
   state.taskChannels.launch = taskId;
   state.provisionChannel = 'launch';
   state.activeTask = taskId;
@@ -3410,8 +3487,10 @@ async function launchSelected() {
   setLaunchProgress(5, '正在校验依赖，缺失文件会自动下载…', true);
   toast('开始启动游戏；缺失依赖会显示在任务进度中', 4200);
   uiDiag(`[ui] 调用 launch_version versionId=${versionId} account=${acc ? acc.id : ''}`);
+  state.launchExited = false;
   try {
-    await call('launch_version', {
+    // 启动失败要用简明诊断弹窗展示，直接 invoke 避免 call() 先 toast 一大段原始错误。
+    await invoke('launch_version', {
       versionId,
       accountId: acc ? acc.id : '',
       options: {},
@@ -3429,15 +3508,35 @@ async function launchSelected() {
     setTimeout(() => {
       if (!state.launching) setLaunchProgress(100, '游戏已启动', false);
     }, 4000);
-    toast('游戏已启动');
+    // 推迟一点再提示“已启动”：如果游戏拉起后立刻崩溃，game-exit 诊断弹窗会接管，
+    // 这里不再弹一条和失败弹窗矛盾的“游戏已启动”。
+    setTimeout(() => { if (!state.launchExited) toast('游戏已启动'); }, 1200);
   } catch (err) {
     const msg = typeof err === 'string' ? err : (err && err.message) || '启动失败';
     uiDiag(`[ui] launch_version 返回错误：${msg}`);
-    updateTask(taskId, 0, msg, 'failed');
+    let diag = null;
+    try {
+      diag = await invoke('diagnose_launch_error', { versionId, message: msg });
+      uiDiag(`[ui] 启动失败诊断：${(diag && diag.rule) || '(空)'}`);
+    } catch (e2) {
+      uiDiag(`[ui] diagnose_launch_error 失败：${(e2 && (e2.message || e2)) || 'unknown'}`);
+    }
+    if (!diag || !diag.summary) {
+      const shortMsg = (msg.split('\n').map((x) => x.trim()).find(Boolean) || '启动失败');
+      diag = {
+        summary: shortMsg.length > 160 ? shortMsg.slice(0, 160) + '…' : shortMsg,
+        severity: 'error',
+        rule: 'launch-rejected',
+        evidence: [msg],
+        suggestions: ['打开实例设置检查 Java 路径和内存设置。', '到「下载」页重新校验 / 安装该版本；如果仍然失败，点左侧「启动诊断」把日志发给开发者。'],
+      };
+    }
     delete state.taskChannels.launch;
     state.provisionChannel = '';
-    setLaunchProgress(0, msg, true);
-    toast(msg, 8000);
+    updateTask(taskId, 0, diag.summary, 'failed');
+    // 收起进度条，让用户专注看诊断弹窗，而不是盯着一条红色原始报错。
+    setLaunchProgress(0, '启动失败，请看问题提示', false);
+    showLaunchDiagnosis({ versionId, code: null, title: '启动失败 · 问题在哪', diagnosis: diag });
   } finally {
     state.activeTask = null;
     // 保留一小段冷却，覆盖“启动请求返回后用户立刻又点一次”的情况。
@@ -9126,7 +9225,7 @@ function setAppMode(mode) {
 }
 
 function updateModeVersion() {
-  const v = String(state.launcherVersion || '0.14.0').replace(/^v/i, '');
+  const v = String(state.launcherVersion || '0.14.1').replace(/^v/i, '');
   const title = document.querySelector('.status-bar .app-title');
   if (title) title.textContent = `MC Weather Launcher v${v}`;
   const el = document.getElementById('mode-version');
@@ -10596,7 +10695,24 @@ async function init() {
       if (warnings.length) toast(`有前置未能自动安装：${warnings.slice(0, 2).join('；')}`, 9000);
     }).catch(() => {});
     tauriEvent.listen('java-progress', (e) => applyProgress('java', (e && e.payload) || {}, 98)).catch(() => {});
-    tauriEvent.listen('game-exit', (e) => showLaunchDiagnosis((e && e.payload) || {})).catch(() => {});
+    tauriEvent.listen('game-exit', (e) => {
+      const p = (e && e.payload) || {};
+      const summary = (p.diagnosis && p.diagnosis.summary) || '游戏异常退出';
+      state.launchExited = true;
+      // 游戏刚拉起就崩溃时，启动任务此前已被标成“已完成”，这里同步改成失败并收起进度条。
+      setLaunchProgress(0, '游戏异常退出，请看问题提示', false);
+      const t = state.tasks.find((x) => x.id === state.lastLaunchTaskId);
+      if (t && (t.status === 'done' || t.status === 'running')) {
+        t.status = 'failed';
+        t.progress = 0;
+        t.detail = summary;
+        t.error = summary;
+        t.finishedAt = Date.now();
+        renderTasks();
+        renderTaskDock();
+      }
+      showLaunchDiagnosis(p);
+    }).catch(() => {});
     tauriEvent.listen('update-progress', (e) => {
       const p = (e && e.payload) || {};
       const total = Number(p.total) || 0;

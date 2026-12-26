@@ -436,8 +436,17 @@ body::before {
 .check-row { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; color: var(--text); }
 .check-row input[type="checkbox"] { margin-top: 2px; accent-color: var(--btn-blue); }
 .dim { color: var(--text-dim); font-size: 12px; }
-.diag-summary { font-size: 14px; line-height: 1.6; color: var(--text); }
+.diag-summary { font-size: 15px; line-height: 1.65; font-weight: 500; color: var(--text); background: rgba(255, 107, 91, 0.10); border: 1px solid rgba(255, 107, 91, 0.35); border-left: 4px solid #ff6b5b; border-radius: 8px; padding: 12px 14px; word-break: break-word; }
+.diag-summary.warning { background: rgba(255, 210, 122, 0.08); border-color: rgba(255, 210, 122, 0.32); border-left-color: #ffd27a; }
+.diag-meta { margin-top: 8px; }
 .diag-list { margin: 0; padding-left: 18px; font-size: 13px; line-height: 1.8; color: var(--text-dim); max-height: 42vh; overflow-y: auto; }
+.diag-details { border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; background: rgba(0, 0, 0, 0.16); }
+.diag-details > summary { cursor: pointer; font-size: 12px; color: var(--text-dim); user-select: none; outline: none; }
+.diag-details[open] > summary { margin-bottom: 8px; color: var(--text); }
+.diag-details .diag-evidence { max-height: 220px; margin: 0; }
+.diag-list-nested { margin-top: 4px; max-height: 28vh; }
+.diag-issue-error { color: #ff8f7a; }
+.diag-issue-warn { color: #ffd27a; }
 .diag-evidence { max-height: 180px; overflow: auto; background: rgba(0, 0, 0, 0.28); border: 1px solid var(--line); border-radius: 6px; padding: 10px; font-size: 11px; line-height: 1.5; color: #ffb4a8; white-space: pre-wrap; }
 
 /* 内容条目图标 */
