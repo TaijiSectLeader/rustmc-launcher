@@ -85,6 +85,7 @@ const state = {
     onlineSearched: false,
     onlineLoading: false,
     onlineError: '',
+    onlineNotice: '',
     onlineSeq: 0,
     onlineDownloading: {},
     // 在线直接播放（不下载）：当前播放的在线歌曲与流序号
@@ -9465,7 +9466,7 @@ function setAppMode(mode) {
 }
 
 function updateModeVersion() {
-  const v = String(state.launcherVersion || '0.15.0').replace(/^v/i, '');
+  const v = String(state.launcherVersion || '0.15.1').replace(/^v/i, '');
   const title = document.querySelector('.status-bar .app-title');
   if (title) title.textContent = `MC Weather Launcher v${v}`;
   const el = document.getElementById('mode-version');
@@ -10119,7 +10120,10 @@ function renderMusicOnlineListDom() {
     return;
   }
   const platformName = (id) => (MUSIC_PLATFORMS.find((p) => p.id === id) || {}).name || id;
-  list.innerHTML = m.onlineResults.map((s, i) => {
+  const noticeHtml = m.onlineNotice
+    ? `<div class="music-online-notice">${esc(m.onlineNotice)}</div>`
+    : '';
+  list.innerHTML = noticeHtml + m.onlineResults.map((s, i) => {
     const key = `${s.platform}:${s.id}`;
     const busy = !!m.onlineDownloading[key];
     const active = !m.currentPath && !!m.onlineCurrent
@@ -10330,12 +10334,20 @@ async function searchOnlineMusic() {
   m.onlineLoading = true;
   m.onlineSearched = true;
   m.onlineError = '';
+  m.onlineNotice = '';
   m.onlineResults = [];
   if (state.view === 'music') renderMusicOnlineListDom();
   try {
     const results = await call('music_search_online', { platform: m.platform, query });
     if (seq !== m.onlineSeq) return;
     m.onlineResults = Array.isArray(results) ? results : [];
+    // 后端在网易云风控（如 code -462）时会自动回退到酷我/酷狗，这里给用户一个明确提示。
+    if (m.platform === 'netease' && m.onlineResults.length
+      && m.onlineResults.every((s) => s && s.platform && s.platform !== 'netease')) {
+      const fb = m.onlineResults[0].platform;
+      const fbName = fb === 'kugou' ? '酷狗音乐' : (fb === 'kuwo' ? '酷我音乐' : fb);
+      m.onlineNotice = `网易云音乐触发风控，已自动切换为${fbName}的搜索结果（可稍后再切回网易云重试）。`;
+    }
   } catch (err) {
     if (seq !== m.onlineSeq) return;
     m.onlineResults = [];

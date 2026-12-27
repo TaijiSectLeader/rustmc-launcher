@@ -16,8 +16,8 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use lofty::file::{AudioFile, TaggedFileExt};
@@ -25,6 +25,7 @@ use lofty::tag::{ItemKey, Tag};
 use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
+use sha2::{Digest as _, Sha256};
 
 const AUDIO_EXTS: &[&str] = &["mp3", "flac", "wav", "ogg", "oga", "m4a", "aac", "opus"];
 const MAX_TRACKS: usize = 3000;
@@ -34,7 +35,7 @@ const MAX_EMBEDDED_LYRICS_BYTES: usize = 2 * 1024 * 1024;
 const MAX_COVER_BYTES: usize = 8 * 1024 * 1024;
 const LRCLIB_SEARCH_URL: &str = "https://lrclib.net/api/search";
 const LRCLIB_USER_AGENT: &str =
-    "MCWeatherLauncher/0.15.0 (https://github.com/TaijiSectLeader/rustmc-launcher)";
+    "MCWeatherLauncher/0.15.1 (https://github.com/TaijiSectLeader/rustmc-launcher)";
 const ONLINE_LYRICS_TIMEOUT: Duration = Duration::from_secs(6);
 
 // 在线搜歌（第三方平台公开接口）。各平台返回结构不同，统一整理为 OnlineSong。
@@ -49,6 +50,15 @@ const KUWO_SONG_URL: &str = "https://antiserver.kuwo.cn/anti.s";
 const KUGOU_SEARCH_URL: &str = "http://mobilecdn.kugou.com/api/v3/search/song";
 const KUGOU_SONG_URL: &str = "https://m.kugou.com/app/i/getSongInfo.php";
 const MAX_ONLINE_AUDIO_BYTES: u64 = 200 * 1024 * 1024;
+/// 封面缩略图：列表封面显示尺寸约 38~108px，300px 足够高分屏使用，也能显著减小下载体积。
+const COVER_THUMB_PARAM: &str = "param=300y300";
+/// 在线封面磁盘缓存：按封面 URL 的 SHA-256 存文件，最多保留 512 张（FNV 不参与，稳定 key）。
+const COVER_CACHE_MAX_FILES: usize = 512;
+const COVER_CACHE_MAX_AGE_SECS: u64 = 7 * 24 * 60 * 60;
+const COVER_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+/// 搜索结果短时缓存：同一平台 + 关键词 120 秒内直接复用，避免重复点击/切平台重复请求。
+const SEARCH_CACHE_TTL: Duration = Duration::from_secs(120);
+const SEARCH_CACHE_MAX_ENTRIES: usize = 64;
 
 
 /// 在线流媒体上游来源：只允许通过 `music_stream_url` 注册，前端拿到的是带随机 key 的本机地址。
@@ -136,12 +146,13 @@ impl AudioServer {
     }
 
     /// 注册一张在线封面图，返回本机代理地址；与音频流分开存放，避免互相挤掉。
+    ///
+    /// 代理地址按封面 URL 的 SHA-256 生成固定 key：同一张封面重复搜索/列表重绘时
+    /// 本机地址不变，WebView 可以直接命中 HTTP 缓存，后端也能命中磁盘封面缓存。
     fn register_cover(&self, url: String, referer: &str) -> String {
-        let mut key_bytes = [0u8; 12];
-        rand::rng().fill_bytes(&mut key_bytes);
-        let key = hex::encode(key_bytes);
+        let key = cover_cache_key(&url);
         let mut covers = self.covers.write().unwrap_or_else(|e| e.into_inner());
-        if covers.len() >= 512 {
+        if !covers.contains_key(&key) && covers.len() >= 1024 {
             covers.clear();
         }
         covers.insert(
@@ -256,6 +267,236 @@ fn header_value<'a>(headers: &'a [&str], name: &str) -> Option<&'a str> {
             None
         }
     })
+}
+
+/// 在线封面磁盘缓存目录：缓存的是图片原始字节，按封面 URL 哈希命名。
+fn cover_cache_dir() -> PathBuf {
+    let dir = crate::paths::cache_dir().join("music_covers");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+fn cover_cache_key(url: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(url.trim().as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// 把封面地址整理成适合列表显示的缩略图地址。
+/// 网易云图片 CDN 支持 `?param=WxH` 参数，只对 `music.126.net` 追加，避免影响酷我/酷狗。
+fn cover_thumbnail_url(platform: &str, raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    let mut out = if let Some(rest) = raw.strip_prefix("http://") {
+        format!("https://{rest}")
+    } else {
+        raw.to_string()
+    };
+    if platform.eq_ignore_ascii_case("netease")
+        && out.contains("music.126.net")
+        && !out.contains("param=")
+    {
+        out.push(if out.contains('?') { '&' } else { '?' });
+        out.push_str(COVER_THUMB_PARAM);
+    }
+    out
+}
+
+fn is_netease_risk_code(code: i64) -> bool {
+    code < 0
+}
+
+fn cover_looks_like_image(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        || bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47])
+        || bytes.starts_with(b"GIF8")
+        || bytes.starts_with(b"BM")
+        || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+}
+
+fn cover_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+        "image/png"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.starts_with(b"GIF8") {
+        "image/gif"
+    } else if bytes.starts_with(b"BM") {
+        "image/bmp"
+    } else {
+        "image/jpeg"
+    }
+}
+
+fn cover_cache_path(dir: &Path, key: &str) -> PathBuf {
+    dir.join(format!("{key}.img"))
+}
+
+fn read_cover_from_dir(dir: &Path, key: &str) -> Option<Vec<u8>> {
+    let path = cover_cache_path(dir, key);
+    let meta = fs::metadata(&path).ok()?;
+    if meta.len() == 0 || meta.len() > MAX_COVER_BYTES as u64 {
+        return None;
+    }
+    let bytes = fs::read(&path).ok()?;
+    cover_looks_like_image(&bytes).then_some(bytes)
+}
+
+fn prune_cover_cache_dir(dir: &Path) {
+    let Ok(read) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, PathBuf)> = read
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("img") {
+                return None;
+            }
+            let modified = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(UNIX_EPOCH);
+            Some((modified, path))
+        })
+        .collect();
+    if files.len() <= COVER_CACHE_MAX_FILES {
+        return;
+    }
+    files.sort_by_key(|(modified, _)| *modified);
+    let keep = COVER_CACHE_MAX_FILES * 3 / 4;
+    let remove_count = files.len().saturating_sub(keep);
+    for (_, path) in files.into_iter().take(remove_count) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn write_cover_to_dir(dir: &Path, key: &str, bytes: &[u8]) {
+    let _ = fs::create_dir_all(dir);
+    let path = cover_cache_path(dir, key);
+    let nonce: u64 = rand::random();
+    let tmp = dir.join(format!("{key}.tmp-{}-{nonce:016x}", std::process::id()));
+    if fs::write(&tmp, bytes).is_ok() && fs::rename(&tmp, &path).is_ok() {
+        prune_cover_cache_dir(dir);
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+fn read_cached_cover(key: &str) -> Option<Vec<u8>> {
+    read_cover_from_dir(&cover_cache_dir(), key)
+}
+
+fn write_cached_cover(key: &str, bytes: &[u8]) {
+    write_cover_to_dir(&cover_cache_dir(), key, bytes);
+}
+
+/// 从上游拉取封面图片：不依赖 WebView 的防盗链策略，成功后落盘缓存。
+fn fetch_upstream_cover(source: &StreamSource) -> Result<Vec<u8>, ()> {
+    let client = reqwest::blocking::Client::builder()
+        .user_agent(ONLINE_MUSIC_USER_AGENT)
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(COVER_FETCH_TIMEOUT)
+        .build()
+        .map_err(|_| ())?;
+    let mut req = client
+        .get(&source.url)
+        .header("Referer", &source.referer)
+        .header("Accept", "image/webp,image/png,image/jpeg,image/*;q=0.8,*/*;q=0.1");
+    if !source.referer.is_empty() {
+        req = req.header("Origin", source.referer.trim_end_matches('/'));
+    }
+    let resp = req.send().map_err(|_| ())?;
+    if !resp.status().is_success() {
+        return Err(());
+    }
+    if resp.content_length().is_some_and(|len| len > MAX_COVER_BYTES as u64) {
+        return Err(());
+    }
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if content_type.contains("text/") || content_type.contains("json") {
+        return Err(());
+    }
+    let bytes = resp.bytes().map_err(|_| ())?.to_vec();
+    if bytes.is_empty() || bytes.len() > MAX_COVER_BYTES || !cover_looks_like_image(&bytes) {
+        return Err(());
+    }
+    Ok(bytes)
+}
+
+fn respond_cover_bytes(
+    stream: &mut TcpStream,
+    method: &str,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    let mime = cover_mime(bytes);
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nAccept-Ranges: none\r\nCache-Control: public, max-age={COVER_CACHE_MAX_AGE_SECS}, immutable\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    if method != "HEAD" {
+        stream.write_all(bytes)?;
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct SearchCacheEntry {
+    at: Instant,
+    songs: Vec<OnlineSong>,
+}
+
+static SEARCH_CACHE: OnceLock<Mutex<HashMap<String, SearchCacheEntry>>> = OnceLock::new();
+
+fn search_cache() -> &'static Mutex<HashMap<String, SearchCacheEntry>> {
+    SEARCH_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn normalize_search_query(query: &str) -> String {
+    query
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn search_cache_get(key: &str) -> Option<Vec<OnlineSong>> {
+    let mut guard = search_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = guard.get(key) {
+        if entry.at.elapsed() < SEARCH_CACHE_TTL {
+            return Some(entry.songs.clone());
+        }
+        guard.remove(key);
+    }
+    None
+}
+
+fn search_cache_put(key: &str, songs: &[OnlineSong]) {
+    let mut guard = search_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= SEARCH_CACHE_MAX_ENTRIES {
+        guard.retain(|_, entry| entry.at.elapsed() < SEARCH_CACHE_TTL);
+        if guard.len() >= SEARCH_CACHE_MAX_ENTRIES {
+            guard.clear();
+        }
+    }
+    guard.insert(
+        key.to_string(),
+        SearchCacheEntry {
+            at: Instant::now(),
+            songs: songs.to_vec(),
+        },
+    );
 }
 
 /// 把已注册的在线音频上游代理给本机 `<audio>`。
@@ -382,7 +623,7 @@ fn handle_audio_client(mut stream: TcpStream) -> std::io::Result<()> {
     };
     let range_header = header_value(&header_lines, "range").map(str::to_string);
 
-    // 在线封面代理：/cover/<token>/<随机 key>。
+    // 在线封面代理：/cover/<token>/<url hash>。优先读磁盘缓存，未命中再拉上游并落盘。
     if let Some(rest) = target.strip_prefix("/cover/") {
         let (token, key) = rest.split_once('/').unwrap_or(("", ""));
         if token.is_empty() || token != server.token {
@@ -391,7 +632,15 @@ fn handle_audio_client(mut stream: TcpStream) -> std::io::Result<()> {
         let Some(source) = server.cover_source(key) else {
             return respond_text(&mut stream, 404, "Not Found");
         };
-        return handle_stream_proxy(&mut stream, &source, method, None, "image/jpeg");
+        let cache_key = cover_cache_key(&source.url);
+        if let Some(bytes) = read_cached_cover(&cache_key) {
+            return respond_cover_bytes(&mut stream, method, &bytes);
+        }
+        let Ok(bytes) = fetch_upstream_cover(&source) else {
+            return respond_text(&mut stream, 502, "Bad Gateway");
+        };
+        write_cached_cover(&cache_key, &bytes);
+        return respond_cover_bytes(&mut stream, method, &bytes);
     }
 
     // 在线音频代理：/stream/<token>/<随机 key>，只能访问后端注册过的上游地址。
@@ -1245,10 +1494,25 @@ fn value_string(v: &serde_json::Value) -> String {
     }
 }
 
+/// 网易云搜索的失败类型：风控类错误（-462 / HTTP 403 / 429 等）允许上层自动回退到酷我/酷狗。
+#[derive(Debug)]
+enum SearchFailure {
+    Risk(String),
+    Other(String),
+}
+
+impl SearchFailure {
+    fn into_message(self) -> String {
+        match self {
+            Self::Risk(msg) | Self::Other(msg) => msg,
+        }
+    }
+}
+
 async fn search_netease_music(
     client: &reqwest::Client,
     query: &str,
-) -> Result<Vec<OnlineSong>, String> {
+) -> Result<Vec<OnlineSong>, SearchFailure> {
     let mut request = client
         .post(NETEASE_SEARCH_URL)
         .header("Referer", "https://music.163.com/");
@@ -1264,17 +1528,43 @@ async fn search_netease_music(
         ])
         .send()
         .await
-        .map_err(|e| format!("网易云音乐搜索失败：{}", online_error_text(&e)))?;
-    if !resp.status().is_success() {
-        return Err(format!(
-            "网易云音乐搜索失败（HTTP {}）",
-            resp.status().as_u16()
-        ));
+        .map_err(|e| SearchFailure::Other(format!("网易云音乐搜索失败：{}", online_error_text(&e))))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let msg = format!("网易云音乐搜索失败（HTTP {}）", status.as_u16());
+        return Err(if matches!(status.as_u16(), 403 | 429) {
+            SearchFailure::Risk(msg)
+        } else {
+            SearchFailure::Other(msg)
+        });
     }
     let value: serde_json::Value = resp
         .json()
         .await
-        .map_err(|e| format!("网易云音乐返回数据无法解析：{e}"))?;
+        .map_err(|e| SearchFailure::Other(format!("网易云音乐返回数据无法解析：{e}")))?;
+    if let Some(code) = value
+        .get("code")
+        .and_then(|v| v.as_i64())
+        .filter(|code| *code != 200 && *code != 0)
+    {
+        let api_msg = value
+            .get("msg")
+            .or_else(|| value.get("message"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let suffix = if api_msg.is_empty() {
+            String::new()
+        } else {
+            format!("：{api_msg}")
+        };
+        let msg = format!("网易云音乐搜索返回 code {code}{suffix}");
+        return Err(if is_netease_risk_code(code) {
+            SearchFailure::Risk(msg)
+        } else {
+            SearchFailure::Other(msg)
+        });
+    }
     let Some(songs) = value
         .pointer("/result/songs")
         .and_then(|v| v.as_array())
@@ -1518,6 +1808,25 @@ async fn search_kugou_music(
     Ok(out)
 }
 
+/// 给搜索结果里的每首歌挂上本机封面代理地址（按歌曲实际平台决定 Referer 与缩略图参数，
+/// 这样网易云风控回退到酷我/酷狗后封面也能正常加载）。
+fn attach_song_covers(songs: &mut [OnlineSong]) {
+    let Some(server) = audio_server() else {
+        return;
+    };
+    for song in songs {
+        let referer = match song.platform.as_str() {
+            "netease" => "https://music.163.com/",
+            "kuwo" => "https://www.kuwo.cn/",
+            _ => "https://www.kugou.com/",
+        };
+        let cover = cover_thumbnail_url(&song.platform, &song.cover);
+        if cover.starts_with("http://") || cover.starts_with("https://") {
+            song.cover = server.register_cover(cover, referer);
+        }
+    }
+}
+
 /// 在线搜索歌曲。`platform` 可选 `netease`（网易云）/ `kuwo`（酷我）/ `kugou`（酷狗）。
 #[tauri::command]
 pub async fn music_search_online(
@@ -1529,27 +1838,42 @@ pub async fn music_search_online(
     if query.is_empty() {
         return Err("请先输入歌曲名、歌手或专辑".into());
     }
+    let cache_key = format!("{}|{}", platform, normalize_search_query(query));
+    if let Some(hit) = search_cache_get(&cache_key) {
+        let mut songs = hit;
+        attach_song_covers(&mut songs);
+        return Ok(songs);
+    }
     let client = online_music_client()?;
     let mut songs = match platform {
-        "netease" => search_netease_music(&client, query).await?,
+        "netease" => match search_netease_music(&client, query).await {
+            Ok(songs) => songs,
+            Err(SearchFailure::Risk(risk_msg)) => {
+                // 网易云风控（如 code -462）时不做连续重试，自动回退到酷我，再试酷狗。
+                let mut fallback = search_kuwo_music(&client, query)
+                    .await
+                    .ok()
+                    .filter(|list| !list.is_empty());
+                if fallback.is_none() {
+                    fallback = search_kugou_music(&client, query)
+                        .await
+                        .ok()
+                        .filter(|list| !list.is_empty());
+                }
+                match fallback {
+                    Some(list) => list,
+                    None => return Err(risk_msg),
+                }
+            }
+            Err(err) => return Err(err.into_message()),
+        },
         "kuwo" => search_kuwo_music(&client, query).await?,
         "kugou" => search_kugou_music(&client, query).await?,
         _ => return Err("不支持的平台".into()),
     };
+    search_cache_put(&cache_key, &songs);
     // 封面也走本机代理：WebView 直接加载 CDN 图片可能因防盗链/TLS/跨域裂图。
-    if let Some(server) = audio_server() {
-        let referer = match platform {
-            "netease" => "https://music.163.com/",
-            "kuwo" => "https://www.kuwo.cn/",
-            _ => "https://www.kugou.com/",
-        };
-        for song in &mut songs {
-            let cover = song.cover.trim();
-            if cover.starts_with("http://") || cover.starts_with("https://") {
-                song.cover = server.register_cover(cover.to_string(), referer);
-            }
-        }
-    }
+    attach_song_covers(&mut songs);
     Ok(songs)
 }
 
@@ -2869,6 +3193,134 @@ mod tests {
             ..account
         };
         assert!(stored_account_cookie(&broken).is_none());
+    }
+
+    #[test]
+    fn cover_thumbnail_url_only_touches_netease_cdn() {
+        assert_eq!(
+            cover_thumbnail_url("netease", "http://p1.music.126.net/a.jpg"),
+            "https://p1.music.126.net/a.jpg?param=300y300"
+        );
+        assert_eq!(
+            cover_thumbnail_url("netease", "https://p1.music.126.net/a.jpg?x=1"),
+            "https://p1.music.126.net/a.jpg?x=1&param=300y300"
+        );
+        assert_eq!(
+            cover_thumbnail_url("netease", "https://p1.music.126.net/a.jpg?param=120y120"),
+            "https://p1.music.126.net/a.jpg?param=120y120"
+        );
+        assert_eq!(
+            cover_thumbnail_url("kuwo", "http://img4.kuwo.cn/a.jpg"),
+            "https://img4.kuwo.cn/a.jpg"
+        );
+        assert_eq!(cover_thumbnail_url("kugou", ""), "");
+    }
+
+    #[test]
+    fn cover_cache_key_is_stable_and_distinct() {
+        let a = cover_cache_key("https://p1.music.126.net/a.jpg?param=300y300");
+        let b = cover_cache_key("https://p1.music.126.net/a.jpg?param=300y300");
+        let c = cover_cache_key("https://p1.music.126.net/b.jpg?param=300y300");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(a.len(), 64);
+    }
+
+    #[test]
+    fn cover_cache_reads_writes_and_detects_mime() {
+        let dir = std::env::temp_dir().join(format!("mcw-cover-cache-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let jpeg = [0xFFu8, 0xD8, 0xFF, 0xE0, 0, 0x10];
+        let png = [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        let webp = b"RIFF\0\0\0\0WEBPVP8 ";
+        assert!(cover_looks_like_image(&jpeg));
+        assert!(cover_looks_like_image(&png));
+        assert!(cover_looks_like_image(webp));
+        assert!(!cover_looks_like_image(b"<html>blocked</html>"));
+        assert_eq!(cover_mime(&jpeg), "image/jpeg");
+        assert_eq!(cover_mime(&png), "image/png");
+        assert_eq!(cover_mime(webp), "image/webp");
+
+        write_cover_to_dir(&dir, "k1", &jpeg);
+        assert_eq!(read_cover_from_dir(&dir, "k1").as_deref(), Some(&jpeg[..]));
+        assert!(read_cover_from_dir(&dir, "missing").is_none());
+        // 非图片字节即使文件存在也不能当封面读出来。
+        fs::write(cover_cache_path(&dir, "k2"), b"<html>blocked</html>").unwrap();
+        assert!(read_cover_from_dir(&dir, "k2").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_cache_normalizes_query_and_serves_hits() {
+        assert_eq!(normalize_search_query("  Bury   THE Light "), "bury the light");
+        let key = format!("test|{}", std::process::id());
+        let songs = vec![OnlineSong {
+            platform: "kuwo".into(),
+            id: "1".into(),
+            title: "测试".into(),
+            artist: "歌手".into(),
+            album: "".into(),
+            duration_ms: 1000,
+            cover: "".into(),
+        }];
+        search_cache_put(&key, &songs);
+        let hit = search_cache_get(&key).expect("cache hit");
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].title, "测试");
+        search_cache().lock().unwrap().remove(&key);
+        assert!(search_cache_get(&key).is_none());
+    }
+
+    #[test]
+    fn netease_risk_codes_are_negative() {
+        assert!(is_netease_risk_code(-462));
+        assert!(is_netease_risk_code(-460));
+        assert!(!is_netease_risk_code(200));
+        assert!(!is_netease_risk_code(0));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn e2e_online_cover_proxy_uses_disk_cache() {
+        let songs = music_search_online("netease".into(), "起风了".into())
+            .await
+            .expect("search");
+        let song = songs
+            .iter()
+            .find(|song| song.cover.starts_with("http://127.0.0.1:"))
+            .expect("should have local cover proxy url");
+        let key = song.cover.rsplit('/').next().unwrap().to_string();
+        let source = audio_server().and_then(|s| s.cover_source(&key)).expect("cover source");
+        assert!(source.url.contains("param=300y300"), "netease cover should request thumbnail: {}", source.url);
+        let cache_key = cover_cache_key(&source.url);
+        let cache_file = cover_cache_path(&cover_cache_dir(), &cache_key);
+        let _ = fs::remove_file(&cache_file);
+
+        let client = reqwest::Client::new();
+        let resp = client.get(&song.cover).send().await.expect("fetch cover proxy");
+        assert!(resp.status().is_success());
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(content_type.starts_with("image/"), "unexpected content-type {content_type}");
+        let cache_control = resp
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(cache_control.contains("max-age=604800"), "unexpected cache-control {cache_control}");
+        let bytes = resp.bytes().await.expect("cover bytes");
+        assert!(bytes.len() > 512, "cover too small: {}", bytes.len());
+        assert!(cache_file.exists(), "cover should be written to disk cache");
+        assert_eq!(read_cached_cover(&cache_key).as_deref(), Some(bytes.as_ref()));
+
+        // 第二次请求应直接命中磁盘缓存，仍返回同一张图片。
+        let again = client.get(&song.cover).send().await.expect("fetch cached cover");
+        assert!(again.status().is_success());
+        assert_eq!(again.bytes().await.unwrap().len(), bytes.len());
+        let _ = fs::remove_file(&cache_file);
     }
 
     #[tokio::test]
