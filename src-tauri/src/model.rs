@@ -120,6 +120,14 @@ pub struct LocalVersion {
     /// 来源启动器名称（外部实例才有）。
     #[serde(default)]
     pub source: String,
+    /// 启动后直接进入的目标类型（HMCL 的快速游玩）：
+    /// 空字符串表示关闭，`singleplayer` 存档文件夹名，`multiplayer` 服务器地址，
+    /// `realms` Realms ID。
+    #[serde(default)]
+    pub quick_play_kind: String,
+    /// 快速进入的目标（存档名 / 服务器地址 / Realms ID）。
+    #[serde(default)]
+    pub quick_play_target: String,
 }
 
 /// 在线版本清单中的单个版本。

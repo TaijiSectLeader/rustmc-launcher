@@ -1255,10 +1255,25 @@ function markInstancePlayed(id) {
   try { localStorage.setItem('mcw.lastPlayed', JSON.stringify(state.lastPlayed)); } catch (_) { /* 隐私模式忽略 */ }
 }
 
+function parseInstanceTimestamp(value) {
+  const s = String(value || '').trim();
+  if (!s) return 0;
+  if (/^\d+$/.test(s)) {
+    const n = Number(s);
+    return s.length <= 10 ? n * 1000 : n;
+  }
+  return Date.parse(s) || 0;
+}
+
 function instanceSortTime(v) {
   const played = Number(state.lastPlayed[v.id] || 0);
-  const installed = Date.parse(v.installed_at || '') || 0;
+  // 老版本把 installed_at 存成 Unix 秒字符串；同时兼容 ISO 时间，避免新装实例排序时被当成 0。
+  const installed = parseInstanceTimestamp(v.installed_at);
   return Math.max(played, installed);
+}
+
+function quickPlayKindLabel(kind) {
+  return { singleplayer: '单人存档', multiplayer: '多人服务器', realms: 'Realms' }[kind] || '';
 }
 
 // 只认真实的 MC 版本号；外部实例的 mc_version 有时会被写成实例 ID，
@@ -1297,12 +1312,17 @@ function filteredInstances() {
 }
 
 function instanceRowHtml(v) {
+  const hasQuickPlay = !!(v.quick_play_kind && v.quick_play_target);
   return `
-      <div class="instance-item ${state.selectedInstance === v.id ? 'selected' : ''}" data-id="${esc(v.id)}">
+      <div class="instance-item ${state.selectedInstance === v.id ? 'selected' : ''}" data-id="${esc(v.id)}" title="双击启动 · 右键打开更多操作">
         <span class="check"></span>
-        <div>
-          <div class="instance-name">${esc(v.name)}${v.external ? `<span class="badge-ext">外部 · ${esc(v.source || '其他启动器')}</span>` : ''}</div>
+        <div class="instance-item-info">
+          <div class="instance-name">${esc(v.name)}${v.external ? `<span class="badge-ext">外部 · ${esc(v.source || '其他启动器')}</span>` : ''}${hasQuickPlay ? '<span class="badge-quick">快速进入</span>' : ''}</div>
           <div class="muted">${esc(v.mc_version)} · ${esc(v.loader)}${v.loader_version ? ' ' + esc(v.loader_version) : ''}</div>
+        </div>
+        <div class="instance-row-actions">
+          <button type="button" class="inst-row-btn" data-inst-settings="${esc(v.id)}" title="实例设置" aria-label="实例设置">⚙</button>
+          <button type="button" class="inst-row-btn" data-inst-more="${esc(v.id)}" title="更多操作" aria-label="更多操作">⋯</button>
         </div>
       </div>`;
 }
@@ -1360,12 +1380,14 @@ function instanceActionbarHtml(selected) {
     <div class="instance-actionbar" id="instance-actionbar">
       <div class="instance-current">
         <div class="instance-name">${esc(selected.name)}</div>
-        <div class="muted">MC ${esc(selected.mc_version)} · ${esc(selected.loader)}${selected.loader_version ? ' ' + esc(selected.loader_version) : ''}</div>
+        <div class="muted">MC ${esc(selected.mc_version)} · ${esc(selected.loader)}${selected.loader_version ? ' ' + esc(selected.loader_version) : ''}${selected.quick_play_kind && selected.quick_play_target ? ` · 启动后进入：${esc(selected.quick_play_target)}` : ''}</div>
       </div>
       <div class="instance-actions">
         <button class="btn btn-launch-main" id="btn-launch-main">▶ 启动游戏</button>
+        <button class="btn secondary" id="btn-open-dir-main" title="在文件管理器中打开 mods / saves / logs 所在目录">📂 打开目录</button>
         <button class="btn secondary" id="btn-content-mgr-main">管理内容</button>
         <button class="btn secondary" id="btn-instance-set-main">实例设置</button>
+        <button class="btn secondary" id="btn-instance-more-main" title="重命名、复制、删除、清理日志、导出整合包…">更多 ▾</button>
       </div>
     </div>`;
 }
@@ -1380,6 +1402,16 @@ function bindMainInstanceActions(view) {
   if (mainSettings) mainSettings.onclick = () => openInstanceSettings();
   const mainLaunch = $('#btn-launch-main');
   if (mainLaunch) mainLaunch.onclick = launchSelected;
+  const mainOpen = $('#btn-open-dir-main');
+  if (mainOpen) mainOpen.onclick = () => {
+    if (!state.selectedInstance) { toast('请先选择实例'); return; }
+    openInstanceFolder(state.selectedInstance);
+  };
+  const mainMore = $('#btn-instance-more-main');
+  if (mainMore) mainMore.onclick = () => {
+    if (!state.selectedInstance) { toast('请先选择实例'); return; }
+    openInstanceMenu(state.selectedInstance, mainMore);
+  };
 }
 
 // 只更新选中态，不重建整个启动页。
@@ -1412,6 +1444,28 @@ function bindInstanceRows(root, view) {
     el.addEventListener('dblclick', () => {
       selectInstance(el.dataset.id, view);
       launchSelected();
+    });
+    // HMCL 同款：实例行右键直接弹出全部实例操作。
+    el.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      selectInstance(el.dataset.id, view);
+      openInstanceMenu(el.dataset.id, { x: e.clientX, y: e.clientY });
+    });
+    const bindRowButton = (btn, fn) => {
+      if (!btn) return;
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        fn();
+      });
+      btn.addEventListener('dblclick', (e) => e.stopPropagation());
+    };
+    bindRowButton(el.querySelector('[data-inst-settings]'), () => {
+      selectInstance(el.dataset.id, view);
+      openInstanceSettings(el.dataset.id);
+    });
+    bindRowButton(el.querySelector('[data-inst-more]'), () => {
+      selectInstance(el.dataset.id, view);
+      openInstanceMenu(el.dataset.id, el.querySelector('[data-inst-more]'));
     });
   });
 }
@@ -1576,7 +1630,319 @@ function instanceDetailHtml() {
     <div>加载器版本：${esc(v.loader_version || '—')}</div>
     <div>游戏版本：MC ${esc(v.mc_version)}</div>
     <div>版本隔离：${v.external ? '外部目录（原地读取）' : '独立游戏目录'}</div>
-    <div>Java：${esc(v.java || '自动检测')}</div>`;
+    <div>Java：${esc(v.java || '自动检测')}</div>
+    <div>快速进入：${v.quick_play_kind && v.quick_play_target ? `${esc(quickPlayKindLabel(v.quick_play_kind))} · ${esc(v.quick_play_target)}` : '未设置'}</div>`;
+}
+
+/* ---------------- HMCL 风格实例便捷操作：行内按钮 / 右键菜单 / 重命名复制删除 ---------------- */
+let instanceMenuCleanup = null;
+
+function closeInstanceMenu() {
+  document.querySelectorAll('.instance-menu').forEach((m) => m.remove());
+  if (instanceMenuCleanup) {
+    const fn = instanceMenuCleanup;
+    instanceMenuCleanup = null;
+    fn();
+  }
+}
+
+/** 重新拉取本地实例列表，并尽量保留 / 切换到 preferredId。 */
+async function refreshInstancesLocal(preferredId = null) {
+  const previous = state.selectedInstance;
+  state.localVersions = await call('list_local_versions');
+  const has = (id) => !!id && state.localVersions.some((v) => v.id === id);
+  if (has(preferredId)) state.selectedInstance = preferredId;
+  else if (has(previous)) state.selectedInstance = previous;
+  else state.selectedInstance = state.localVersions[0] ? state.localVersions[0].id : null;
+  if (state.selectedInstance === null && state.localVersions.length) {
+    state.selectedInstance = state.localVersions[0].id;
+  }
+}
+
+function suggestCopyInstanceName(instance) {
+  const base = String(instance.id || instance.name || 'Instance')
+    .replace(/[^A-Za-z0-9._+\-()!& ]/g, '')
+    .trim()
+    .replace(/^[^A-Za-z0-9]+/, '')
+    .replace(/[^A-Za-z0-9]+$/, '')
+    .slice(0, 48) || 'Instance';
+  for (let i = 1; i <= 99; i += 1) {
+    const candidate = i === 1 ? `${base}-Copy` : `${base}-Copy-${i}`;
+    if (instanceNameError(candidate)) continue;
+    if (!(state.localVersions || []).some((v) => v.id === candidate)) return candidate;
+  }
+  return `Copy-${Date.now().toString(36)}`;
+}
+
+async function openInstanceFolder(instanceId) {
+  try {
+    await call('open_instance_dir', { instanceId });
+  } catch (_) { /* call 已提示 */ }
+}
+
+async function cleanInstanceLogs(instanceId) {
+  try {
+    const r = await call('clean_instance_logs', { instanceId });
+    if (!r || !r.removedFiles) {
+      toast('没有需要清理的日志或崩溃报告');
+    } else {
+      toast(`已清理 ${r.removedFiles} 个日志文件，释放 ${formatBytes(r.freedBytes || 0)}`);
+    }
+  } catch (_) { /* call 已提示 */ }
+}
+
+/**
+ * 实例「更多」菜单（HMCL 的实例菜单）：支持传入按钮元素定位，
+ * 或传 {x, y} 作为右键菜单在光标处弹出。
+ */
+function openInstanceMenu(instanceId, anchor, opts = {}) {
+  closeInstanceMenu();
+  const v = (state.localVersions || []).find((x) => x.id === instanceId);
+  if (!v) { toast('实例不存在，可能已被删除'); return; }
+  const fromManager = !!opts.fromManager;
+  const canMoveFolder = !v.external && v.id === v.name;
+  const menu = document.createElement('div');
+  menu.className = 'instance-menu';
+  menu.setAttribute('role', 'menu');
+  const item = (action, icon, label, extra = {}) => {
+    const disabled = !!extra.disabled;
+    return `<button type="button" class="instance-menu-item${extra.danger ? ' danger' : ''}" data-inst-act="${action}"${disabled ? ' disabled' : ''}${extra.title ? ` title="${esc(extra.title)}"` : ''}>
+      <span class="instance-menu-icon">${icon}</span><span>${esc(label)}</span>
+    </button>`;
+  };
+  menu.innerHTML = `
+    ${item('launch', '▶', '启动游戏')}
+    ${item('settings', '⚙', '实例设置')}
+    ${item('content', '🧩', '管理内容（模组 / 资源包 / 光影）')}
+    ${item('maps', '🗺', '地图管理')}
+    <div class="instance-menu-sep"></div>
+    ${item('open', '📂', '打开实例文件夹')}
+    ${item('rename', '✏', `重命名${canMoveFolder ? '实例' : '显示名称'}…`)}
+    ${item('duplicate', '⧉', '复制实例…', { disabled: v.external, title: v.external ? '外部登记的实例请在「实例管理 → 其他启动器游戏」中用「复制导入」' : '复制 mods、配置与设置，可选择是否带上存档' })}
+    ${v.external ? '' : item('clean', '🧹', '清理日志与崩溃报告')}
+    ${item('export', '📦', '导出整合包')}
+    <div class="instance-menu-sep"></div>
+    ${item('delete', '🗑', v.external ? '移除实例登记…' : '删除实例…', { danger: true })}
+  `;
+  document.body.appendChild(menu);
+
+  const rect = anchor && typeof anchor.getBoundingClientRect === 'function' ? anchor.getBoundingClientRect() : null;
+  const pointX = anchor && typeof anchor.x === 'number' ? anchor.x : (rect ? rect.right : 24);
+  const pointY = anchor && typeof anchor.y === 'number' ? anchor.y : (rect ? rect.bottom : 24);
+  const mw = menu.offsetWidth || 270;
+  const mh = menu.offsetHeight || 360;
+  let left = Math.max(8, Math.min(pointX, window.innerWidth - mw - 8));
+  if (rect && anchor && typeof anchor.getBoundingClientRect === 'function') {
+    // 点击「更多」按钮时右对齐到按钮右侧，避免菜单跑出窗口。
+    left = Math.max(8, Math.min(rect.right - mw, window.innerWidth - mw - 8));
+  }
+  let top = pointY + 4;
+  if (top + mh > window.innerHeight - 8) top = Math.max(8, pointY - mh - 4);
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+
+  menu.querySelectorAll('[data-inst-act]').forEach((btn) => {
+    btn.onclick = async (e) => {
+      e.stopPropagation();
+      if (btn.disabled) return;
+      const act = btn.dataset.instAct;
+      closeInstanceMenu();
+      await runInstanceAction(act, instanceId, { fromManager });
+    };
+  });
+
+  // 等当前这次点击事件派发完再挂“点击外部关闭”，否则菜单会刚打开就关掉。
+  setTimeout(() => {
+    if (!document.body.contains(menu)) return;
+    const onDocDown = (e) => { if (!menu.contains(e.target)) closeInstanceMenu(); };
+    const onKey = (e) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        closeInstanceMenu();
+      }
+    };
+    const onClose = () => closeInstanceMenu();
+    document.addEventListener('mousedown', onDocDown, true);
+    document.addEventListener('keydown', onKey, true);
+    window.addEventListener('blur', onClose);
+    window.addEventListener('resize', onClose);
+    instanceMenuCleanup = () => {
+      document.removeEventListener('mousedown', onDocDown, true);
+      document.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('blur', onClose);
+      window.removeEventListener('resize', onClose);
+    };
+  }, 0);
+}
+
+async function runInstanceAction(action, instanceId, ctx = {}) {
+  const v = (state.localVersions || []).find((x) => x.id === instanceId);
+  if (!v) { toast('实例不存在'); return; }
+  const fromManager = !!ctx.fromManager;
+  const finishChange = async (preferredId, info = {}) => {
+    await refreshInstancesLocal(preferredId);
+    if (info.renamed && info.oldId && info.oldId !== preferredId && state.lastPlayed[info.oldId] != null) {
+      state.lastPlayed[preferredId] = state.lastPlayed[info.oldId];
+      delete state.lastPlayed[info.oldId];
+      try { localStorage.setItem('mcw.lastPlayed', JSON.stringify(state.lastPlayed)); } catch (_) { /* 忽略 */ }
+    }
+    closeModal();
+    render();
+    if (fromManager) await openInstanceManager();
+  };
+
+  if (action === 'launch') {
+    closeModal();
+    state.selectedInstance = instanceId;
+    if (state.view !== 'play') switchView('play');
+    else {
+      const view = $('#view');
+      if (view) paintInstanceSelection(view);
+    }
+    launchSelected();
+    return;
+  }
+  if (action === 'settings') { openInstanceSettings(instanceId); return; }
+  if (action === 'content') { openContentManager(instanceId); return; }
+  if (action === 'maps') { openMapManager(instanceId); return; }
+  if (action === 'open') { await openInstanceFolder(instanceId); return; }
+  if (action === 'clean') { await cleanInstanceLogs(instanceId); return; }
+  if (action === 'export') { openExportModpackDialog(instanceId); return; }
+  if (action === 'rename') {
+    openInstanceNameDialog({
+      mode: 'rename',
+      instance: v,
+      onDone: (updated) => finishChange(updated.id, { renamed: true, oldId: instanceId }),
+    });
+    return;
+  }
+  if (action === 'duplicate') {
+    openInstanceNameDialog({
+      mode: 'duplicate',
+      instance: v,
+      onDone: (created) => finishChange(created.id),
+    });
+    return;
+  }
+  if (action === 'delete') {
+    const external = !!v.external;
+    const message = external
+      ? `「${v.name}」是从其他启动器原地登记的外部实例。\n\n这里只会移除本启动器里的登记信息，不会修改或删除原启动器的游戏目录与存档，可以随时重新扫描导入。`
+      : `将把实例「${v.name}」整个移动到启动器回收站（启动器数据目录下的 trash/ 文件夹）。\n\n包含 mods、配置、资源包、光影与全部存档；之后可以在回收站里手动找回。`;
+    const confirmed = await askConfirm(external ? '移除外部实例登记' : '删除实例', message, external ? '移除登记' : '删除');
+    if (!confirmed) return;
+    try {
+      const res = await call('delete_instance', { instanceId });
+      toast(res && res.external ? '已移除实例登记，原启动器文件未改动' : `已删除实例「${v.name}」，已移到启动器回收站`, 4200);
+    } catch (_) {
+      return;
+    }
+    await finishChange(null, { deleted: true });
+  }
+}
+
+/** 重命名 / 复制实例共用的名称输入弹窗（保留底层实例管理弹窗）。 */
+function openInstanceNameDialog({ mode, instance, onDone }) {
+  const isRename = mode === 'rename';
+  const initial = isRename ? String(instance.name || '') : suggestCopyInstanceName(instance);
+  const canMoveFolder = isRename && !instance.external && instance.id === instance.name;
+  const defaultHint = isRename
+    ? (canMoveFolder
+      ? '可包含英文、数字和常见特殊符号，开头和结尾必须是英文字母或数字；重命名会同时修改实例文件夹。'
+      : (instance.external
+        ? '外部实例只修改启动器内的显示名称，不改原启动器目录；新名称需满足英文命名规则。'
+        : '该实例目录带固定后缀，只修改启动器内的显示名称；新名称需满足英文命名规则。'))
+    : '会复制 mods、配置、资源包、光影和实例设置；日志与崩溃报告不复制。';
+  const mask = document.createElement('div');
+  mask.className = 'modal-mask instance-name-modal';
+  mask.innerHTML = `
+    <div class="modal-card" style="width:min(560px,94vw);">
+      <div class="modal-title">${isRename ? `重命名实例 · ${esc(instance.name)}` : `复制实例 · ${esc(instance.name)}`}</div>
+      <div class="modal-body">
+        <div class="field">
+          <label>${isRename ? '新实例名称' : '新实例名称'}</label>
+          <input type="text" id="inst-name-input" maxlength="64" value="${esc(initial)}" autocomplete="off" spellcheck="false" />
+          <div class="dim" id="inst-name-hint">${esc(defaultHint)}</div>
+        </div>
+        ${isRename ? '' : `
+          <div class="field">
+            <label class="check-row">
+              <input type="checkbox" id="inst-copy-saves" />
+              <span>同时复制存档 saves（默认不复制，避免一份世界出现两个副本）</span>
+            </label>
+            <div class="dim">不勾选时新实例保留独立设置和全部 mods，但存档为空；两个实例之后互不影响。</div>
+          </div>`}
+      </div>
+      <div class="modal-actions">
+        <button class="btn secondary" id="inst-name-cancel">取消</button>
+        <button class="btn" id="inst-name-ok">${isRename ? '重命名' : '复制'}</button>
+      </div>
+    </div>`;
+  document.body.appendChild(mask);
+  const input = mask.querySelector('#inst-name-input');
+  const hint = mask.querySelector('#inst-name-hint');
+  const okBtn = mask.querySelector('#inst-name-ok');
+  const cancelBtn = mask.querySelector('#inst-name-cancel');
+  let busy = false;
+  const showError = (msg) => {
+    hint.textContent = msg || defaultHint;
+    hint.style.color = msg ? '#ff8d8d' : '';
+  };
+  const refresh = () => {
+    const err = instanceNameError(input.value);
+    showError(err);
+    okBtn.disabled = busy || !!err;
+    return err;
+  };
+  const cleanup = () => {
+    document.removeEventListener('keydown', onKey, true);
+    mask.remove();
+  };
+  const submit = async () => {
+    if (busy) return;
+    const err = refresh();
+    if (err) { input.focus(); return; }
+    const name = input.value.trim();
+    busy = true;
+    refresh();
+    okBtn.textContent = isRename ? '重命名中…' : '复制中…';
+    try {
+      let result;
+      if (isRename) {
+        result = await invoke('rename_instance', { instanceId: instance.id, newName: name });
+      } else {
+        const copySaves = !!mask.querySelector('#inst-copy-saves')?.checked;
+        result = await invoke('duplicate_instance', { instanceId: instance.id, newName: name, copySaves });
+      }
+      busy = false;
+      cleanup();
+      toast(isRename ? `已重命名为「${result.name}」` : `已复制为实例「${result.name}」`);
+      await onDone(result);
+    } catch (e) {
+      busy = false;
+      okBtn.textContent = isRename ? '重命名' : '复制';
+      const msg = typeof e === 'string' ? e : ((e && e.message) || '操作失败');
+      showError(msg);
+      okBtn.disabled = false;
+      input.focus();
+    }
+  };
+  const onKey = (e) => {
+    if (e.key === 'Escape') {
+      e.stopPropagation();
+      cleanup();
+    } else if (e.key === 'Enter' && document.activeElement === input) {
+      e.preventDefault();
+      submit();
+    }
+  };
+  input.addEventListener('input', refresh);
+  cancelBtn.onclick = cleanup;
+  okBtn.onclick = submit;
+  mask.addEventListener('click', (e) => { if (e.target === mask) cleanup(); });
+  document.addEventListener('keydown', onKey, true);
+  refresh();
+  setTimeout(() => { input.focus(); input.select(); }, 0);
 }
 
 /* ---------------- 实例管理（读取其他启动器游戏） ---------------- */
@@ -1591,15 +1957,13 @@ async function openInstanceManager() {
   const rows = games.map((v) => `
     <div class="mgr-row">
       <div class="mgr-info">
-        <div class="instance-name">${esc(v.name)}${v.external ? `<span class="badge-ext">外部 · ${esc(v.source || '其他启动器')}</span>` : ''}</div>
+        <div class="instance-name">${esc(v.name)}${v.external ? `<span class="badge-ext">外部 · ${esc(v.source || '其他启动器')}</span>` : ''}${v.quick_play_kind && v.quick_play_target ? '<span class="badge-quick">快速进入</span>' : ''}</div>
         <div class="muted">${esc(v.mc_version)} · ${esc(v.loader)}${v.loader_version ? ' ' + esc(v.loader_version) : ''} · ${v.external ? '外部目录' : '独立游戏目录'}</div>
       </div>
       <div class="mgr-actions">
-        <button class="btn secondary btn-sm" data-manage="${esc(v.id)}">管理内容</button>
-        <button class="btn secondary btn-sm" data-maps="${esc(v.id)}">地图管理</button>
-        <button class="btn secondary btn-sm" data-logs="${esc(v.id)}">日志</button>
-        <button class="btn secondary btn-sm" data-settings="${esc(v.id)}">实例设置</button>
-        <button class="btn secondary btn-sm" data-export="${esc(v.id)}">导出整合包</button>
+        <button class="btn secondary btn-sm" type="button" data-manage="${esc(v.id)}">管理内容</button>
+        <button class="btn secondary btn-sm" type="button" data-settings="${esc(v.id)}">实例设置</button>
+        <button class="btn secondary btn-sm" type="button" data-more="${esc(v.id)}" title="重命名、复制、删除、打开文件夹、清理日志、导出整合包…">更多 ▾</button>
       </div>
     </div>`).join('');
 
@@ -1640,19 +2004,13 @@ async function openInstanceManager() {
   mask.querySelectorAll('[data-manage]').forEach((btn) => {
     btn.onclick = () => openContentManager(btn.dataset.manage);
   });
-  mask.querySelectorAll('[data-maps]').forEach((btn) => {
-    btn.onclick = () => openMapManager(btn.dataset.maps);
-  });
-  mask.querySelectorAll('[data-logs]').forEach((btn) => {
-    btn.onclick = () => openContentManager(btn.dataset.logs, 'log');
-  });
   mask.querySelectorAll('[data-settings]').forEach((btn) => {
     btn.onclick = () => openInstanceSettings(btn.dataset.settings);
   });
-  mask.querySelectorAll('[data-export]').forEach((btn) => {
-    btn.onclick = () => {
-      closeModal();
-      openExportModpackDialog(btn.dataset.export);
+  mask.querySelectorAll('[data-more]').forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      openInstanceMenu(btn.dataset.more, btn, { fromManager: true });
     };
   });
   mask.querySelector('#mgr-local-modpack').onclick = () => {
@@ -2706,6 +3064,11 @@ async function openInstanceSettings(instanceId) {
     dirInfo = await call('get_instance_dir', { instanceId: id });
   } catch (_) { /* 目录信息读不到时仍允许改语言和启动行为 */ }
 
+  const inst = (state.localVersions || []).find((x) => x.id === id);
+  const qpKind = (inst && inst.quick_play_kind) || '';
+  const qpTarget = (inst && inst.quick_play_target) || '';
+  const qpSupported = !inst || !inst.mc_version || compareMcVersion(inst.mc_version, '1.20') >= 0;
+
   const optionsHtml = GAME_LANGUAGES
     .map((l) => `<option value="${esc(l.code)}" ${l.code === opts.lang ? 'selected' : ''}>${esc(l.label)} · ${esc(l.code)}</option>`)
     .join('');
@@ -2755,6 +3118,23 @@ async function openInstanceSettings(instanceId) {
           </label>
           ${opts.fileExists ? '' : '<div class="dim">该实例还没启动过，保存后会预生成 options.txt。</div>'}
         </div>
+        ${qpSupported ? `
+        <div class="field">
+          <label>快速进入（启动后直接进入存档 / 服务器，HMCL 快速游玩同款）</label>
+          <div class="row" style="align-items:stretch;">
+            <select id="set-qp-kind" style="flex:0 0 44%;min-width:0;">
+              <option value="" ${!qpKind ? 'selected' : ''}>不启用（进入主菜单）</option>
+              <option value="singleplayer" ${qpKind === 'singleplayer' ? 'selected' : ''}>直接进入单人存档</option>
+              <option value="multiplayer" ${qpKind === 'multiplayer' ? 'selected' : ''}>直接进入多人服务器</option>
+            </select>
+            <div id="set-qp-target-box" style="flex:1;min-width:0;"></div>
+          </div>
+          <div class="dim">写入 Minecraft 1.20+ 的 --quickPlaySingleplayer / --quickPlayMultiplayer 参数；存档列表来自当前实例的 saves/。</div>
+        </div>` : `
+        <div class="field">
+          <label>快速进入</label>
+          <div class="dim">当前游戏版本（${esc(inst ? inst.mc_version : '')}）低于 1.20，不支持快速进入；升级游戏版本后可用。</div>
+        </div>`}
       </div>
       <div class="modal-actions">
         <button class="btn secondary" id="set-cancel">取消</button>
@@ -2764,6 +3144,63 @@ async function openInstanceSettings(instanceId) {
 
   mask.addEventListener('click', (e) => { if (e.target === mask) closeModal(); });
   document.body.appendChild(mask);
+
+  // 快速进入：单人存档下拉 / 多人服务器地址输入，随类型切换。
+  const qpKindSel = document.getElementById('set-qp-kind');
+  const qpTargetBox = document.getElementById('set-qp-target-box');
+  let qpWorlds = [];
+  let qpWorldsLoaded = false;
+  let qpWorldsError = '';
+  let qpWorldValue = qpKind === 'singleplayer' ? qpTarget : '';
+  let qpServerValue = qpKind === 'multiplayer' ? qpTarget : '';
+
+  const renderQpTarget = () => {
+    if (!qpKindSel || !qpTargetBox) return;
+    const kind = qpKindSel.value;
+    if (kind === 'singleplayer') {
+      let worldOpts = qpWorlds
+        .map((name) => `<option value="${esc(name)}" ${name === qpWorldValue ? 'selected' : ''}>${esc(name)}</option>`)
+        .join('');
+      if (qpWorldValue && !qpWorlds.includes(qpWorldValue)) {
+        worldOpts = `<option value="${esc(qpWorldValue)}" selected>${esc(qpWorldValue)}（不在 saves 中）</option>${worldOpts}`;
+      }
+      const firstLabel = !qpWorldsLoaded
+        ? '正在读取存档…'
+        : (qpWorlds.length ? '选择存档…' : (qpWorldsError || 'saves 里没有存档，请先创建或导入地图'));
+      qpTargetBox.innerHTML = `<select id="set-qp-world"><option value="">${esc(firstLabel)}</option>${worldOpts}</select>`;
+      const worldSel = qpTargetBox.querySelector('#set-qp-world');
+      if (worldSel) worldSel.onchange = () => { qpWorldValue = worldSel.value; };
+    } else if (kind === 'multiplayer') {
+      qpTargetBox.innerHTML = `<input type="text" id="set-qp-server" placeholder="例如 play.example.com 或 host:port" value="${esc(qpServerValue)}" autocomplete="off" spellcheck="false" />`;
+      const serverInput = qpTargetBox.querySelector('#set-qp-server');
+      if (serverInput) serverInput.oninput = () => { qpServerValue = serverInput.value; };
+    } else {
+      qpTargetBox.innerHTML = '<div class="dim" style="display:flex;align-items:center;min-height:34px;padding:0 2px;">正常进入游戏主菜单</div>';
+    }
+  };
+  const loadQpWorlds = () => {
+    if (!qpTargetBox) return;
+    qpWorldsLoaded = false;
+    qpWorldsError = '';
+    renderQpTarget();
+    call('list_instance_maps', { instanceId: id }).then((maps) => {
+      qpWorlds = (Array.isArray(maps) ? maps : []).map((m) => m && m.name).filter(Boolean);
+      qpWorldsLoaded = true;
+      if (qpKindSel && qpKindSel.value === 'singleplayer') renderQpTarget();
+    }).catch(() => {
+      qpWorldsLoaded = true;
+      qpWorldsError = '读取存档列表失败，可手动到地图管理里查看';
+      if (qpKindSel && qpKindSel.value === 'singleplayer') renderQpTarget();
+    });
+  };
+  if (qpKindSel) {
+    qpKindSel.onchange = () => {
+      if (qpKindSel.value === 'singleplayer' && !qpWorldsLoaded) loadQpWorlds();
+      else renderQpTarget();
+    };
+    renderQpTarget();
+    if (qpKind === 'singleplayer') loadQpWorlds();
+  }
 
   document.getElementById('set-cancel').onclick = closeModal;
   document.getElementById('set-mem-recommend').onclick = () => {
@@ -2782,12 +3219,35 @@ async function openInstanceSettings(instanceId) {
     if (minMem !== null && (!Number.isInteger(minMem) || minMem < 0)) { toast('初始内存需为不小于 0 的整数 MB'); return; }
     if (maxMem !== null && (!Number.isInteger(maxMem) || maxMem <= 0)) { toast('最大内存需为正整数 MB'); return; }
     if (minMem !== null && maxMem !== null && minMem > maxMem) { toast('初始内存不能大于最大内存'); return; }
+    let nextQpKind = '';
+    let nextQpTarget = '';
+    if (qpKindSel) {
+      nextQpKind = qpKindSel.value;
+      if (nextQpKind === 'singleplayer') {
+        const worldSel = document.getElementById('set-qp-world');
+        nextQpTarget = worldSel ? worldSel.value.trim() : '';
+      } else if (nextQpKind === 'multiplayer') {
+        const serverInput = document.getElementById('set-qp-server');
+        nextQpTarget = serverInput ? serverInput.value.trim() : '';
+      }
+      if (nextQpKind && !nextQpTarget) {
+        toast(nextQpKind === 'singleplayer'
+          ? '请选择一个要进入的单人存档（saves 里没有存档时请先创建或导入地图）'
+          : '请填写要进入的服务器地址，例如 play.example.com 或 host:port');
+        return;
+      }
+    }
     try {
       if (isolateBox) {
         await call('set_instance_isolation', { instanceId: id, isolated: isolateBox.checked });
       }
       await call('save_instance_options', { versionId: id, lang, skipOnboarding: skip, javaPath, minMemoryMb: minMem, maxMemoryMb: maxMem });
+      if (qpKindSel) {
+        await call('set_instance_quick_play', { instanceId: id, kind: nextQpKind, target: nextQpTarget });
+        await refreshInstancesLocal();
+      }
       closeModal();
+      if (state.view === 'play') render();
       toast('实例设置已保存，下次启动生效');
     } catch (_) { /* 错误已提示 */ }
   };
@@ -9466,7 +9926,7 @@ function setAppMode(mode) {
 }
 
 function updateModeVersion() {
-  const v = String(state.launcherVersion || '0.15.1').replace(/^v/i, '');
+  const v = String(state.launcherVersion || '0.15.2').replace(/^v/i, '');
   const title = document.querySelector('.status-bar .app-title');
   if (title) title.textContent = `MC Weather Launcher v${v}`;
   const el = document.getElementById('mode-version');

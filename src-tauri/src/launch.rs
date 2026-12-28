@@ -1,11 +1,78 @@
 //! 游戏启动：选取 Java、供给依赖、组装参数并拉起进程。
 
+use std::collections::HashSet;
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 
 use crate::accounts;
 use crate::java;
 use crate::provision;
 use crate::versions;
+
+static RUNNING_INSTANCES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn running_set() -> &'static Mutex<HashSet<String>> {
+    RUNNING_INSTANCES.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// 当前由本启动器拉起、尚未退出的实例 ID。
+///
+/// 用于拦截“游戏还在运行时重命名 / 复制 / 删除实例”，
+/// 避免把正在使用的目录搬走（Windows 会直接失败，Linux 则可能弄坏运行中的游戏）。
+pub fn is_instance_running(version_id: &str) -> bool {
+    running_set()
+        .lock()
+        .map(|set| set.contains(version_id))
+        .unwrap_or(false)
+}
+
+fn mark_instance_running(version_id: &str) {
+    if let Ok(mut set) = running_set().lock() {
+        set.insert(version_id.to_string());
+    }
+}
+
+fn unmark_instance_running(version_id: &str) {
+    if let Ok(mut set) = running_set().lock() {
+        set.remove(version_id);
+    }
+}
+
+/// HMCL 风格「快速进入」：把 `--quickPlaySingleplayer` 等参数追加到游戏参数末尾。
+///
+/// 未设置目标或类型未知时返回空列表，不影响普通启动。
+pub fn quick_play_args(kind: &str, target: &str) -> Vec<String> {
+    let target = target.trim();
+    if target.is_empty() {
+        return Vec::new();
+    }
+    let flag = match kind.trim().to_ascii_lowercase().as_str() {
+        "singleplayer" => "--quickPlaySingleplayer",
+        "multiplayer" => "--quickPlayMultiplayer",
+        "realms" => "--quickPlayRealms",
+        _ => return Vec::new(),
+    };
+    vec![flag.to_string(), target.to_string()]
+}
+
+/// 快速进入参数（`--quickPlay*`）从 Minecraft 1.20 开始提供。
+///
+/// 1.20+、新的 26.x 版本号与无法解析的快照/预发布版本返回 true；
+/// 1.19.x 及更老版本返回 false（避免向老版本注入不认识的参数）。
+pub fn quick_play_supported(mc_version: &str) -> bool {
+    let mut parts = mc_version
+        .trim()
+        .split(['.', '-', '_', ' '])
+        .filter_map(|p| p.parse::<u32>().ok());
+    let Some(first) = parts.next() else {
+        return true;
+    };
+    if first > 1 {
+        return true;
+    }
+    let minor = parts.next().unwrap_or(0);
+    minor >= 20
+}
 
 #[derive(Debug, serde::Deserialize, Default)]
 pub struct LaunchOptions {
@@ -123,7 +190,7 @@ pub async fn launch_version(
 
     // 供给依赖（已下载过的文件会按校验和跳过）。
     crate::diag_log::write("[launch] 开始供给依赖（校验 / 补下载）");
-    let prov = match provision::provision_with_session(&version_id, &session, Some(&app)).await {
+    let mut prov = match provision::provision_with_session(&version_id, &session, Some(&app)).await {
         Ok(prov) => prov,
         Err(err) => {
             crate::diag_log::write(&format!("[launch] 供给失败：{err}"));
@@ -215,6 +282,15 @@ pub async fn launch_version(
         ))
     };
 
+    // 快速进入世界 / 服务器（HMCL「快速游玩」）：追加在游戏参数末尾。
+    // 该参数从 Minecraft 1.20 开始支持；更老的版本不注入，避免出现未知参数。
+    if quick_play_supported(&meta.local.mc_version) {
+        prov.game_args.extend(quick_play_args(
+            &meta.local.quick_play_kind,
+            &meta.local.quick_play_target,
+        ));
+    }
+
     let mut cmd = build_command(
         &java.path,
         &prov,
@@ -249,6 +325,8 @@ pub async fn launch_version(
         }
     };
     crate::diag_log::write(&format!("[launch] 游戏进程已拉起 pid={}", child.id()));
+    // 记录运行中的实例：实例重命名 / 复制 / 删除会据此拦截，直到进程退出。
+    mark_instance_running(&version_id);
 
     // 启动器不再“spawn 完就当成功”：后台等待进程退出，非 0 退出时读日志尾部
     // 做一次可读化诊断，并把结论推给前端弹窗。正常退出（0）不打扰用户。
@@ -259,6 +337,8 @@ pub async fn launch_version(
     let monitor_java = Some(java.major);
     tauri::async_runtime::spawn(async move {
         let status = tauri::async_runtime::spawn_blocking(move || child.wait()).await;
+        // 无论正常退出还是异常退出，都要清除运行中标记。
+        unmark_instance_running(&monitor_version);
         let code = match status {
             Ok(Ok(status)) => status.code(),
             _ => None,
@@ -405,5 +485,48 @@ mod tests {
             .map(|a| a.to_string_lossy().to_string())
             .collect();
         assert!(!args.iter().any(|a| a.starts_with("-javaagent:")));
+    }
+
+    #[test]
+    fn quick_play_args_cover_world_and_server_targets() {
+        assert_eq!(
+            quick_play_args("singleplayer", " My World "),
+            vec!["--quickPlaySingleplayer", "My World"]
+        );
+        assert_eq!(
+            quick_play_args("multiplayer", "play.example.com:25565"),
+            vec!["--quickPlayMultiplayer", "play.example.com:25565"]
+        );
+        assert_eq!(
+            quick_play_args("realms", "12345"),
+            vec!["--quickPlayRealms", "12345"]
+        );
+        // 关闭 / 未知类型 / 空目标时不注入参数，保证普通启动不受影响。
+        assert!(quick_play_args("", "x").is_empty());
+        assert!(quick_play_args("singleplayer", "   ").is_empty());
+        assert!(quick_play_args("unknown", "x").is_empty());
+    }
+
+    #[test]
+    fn running_instances_are_tracked_independently() {
+        let a = "launch-test-running-a";
+        let b = "launch-test-running-b";
+        assert!(!is_instance_running(a));
+        mark_instance_running(a);
+        assert!(is_instance_running(a));
+        assert!(!is_instance_running(b));
+        unmark_instance_running(a);
+        assert!(!is_instance_running(a));
+    }
+
+    #[test]
+    fn quick_play_support_starts_at_1_20() {
+        assert!(!quick_play_supported("1.19.4"));
+        assert!(!quick_play_supported("1.12.2"));
+        assert!(quick_play_supported("1.20"));
+        assert!(quick_play_supported("1.20.1"));
+        assert!(quick_play_supported("1.21.11"));
+        assert!(quick_play_supported("26.4-rc-1"));
+        assert!(quick_play_supported("24w45a"));
     }
 }

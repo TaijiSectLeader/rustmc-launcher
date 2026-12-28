@@ -43,6 +43,7 @@ mod profile;
 mod recording;
 mod provision;
 mod diag_log;
+mod instances;
 mod secret;
 mod server;
 mod system;
@@ -102,6 +103,13 @@ pub fn run() {
             versions::get_manifest,
             versions::list_local_versions,
             versions::download_version,
+            // HMCL 风格实例操作：重命名 / 复制 / 删除（启动器回收站）/ 清理日志 / 打开目录 / 快速进入
+            instances::rename_instance,
+            instances::duplicate_instance,
+            instances::delete_instance,
+            instances::clean_instance_logs,
+            instances::open_instance_dir,
+            instances::set_instance_quick_play,
             // 其他启动器游戏接入
             import::scan_other_launchers,
             import::scan_other_launchers_report,
