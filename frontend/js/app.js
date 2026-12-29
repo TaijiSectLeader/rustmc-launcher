@@ -14,7 +14,6 @@ const state = {
   instanceSort: 'recent',
   lastPlayed: loadLastPlayed(),
   config: null,
-  contentDownloadDir: '',
   tasks: [],
   // 下载页
   dlCategory: 'game',
@@ -706,13 +705,16 @@ async function runTaskJob(job, taskId) {
       break;
     }
     case 'content_export': {
-      const path = await call('download_content_export', {
+      const args = {
         projectId: job.projectId,
         versionId: job.versionId,
         kind: job.kind,
         source: job.source,
         taskId,
-      });
+      };
+      // 新任务会带上点击时选择的保存位置；旧队列任务没有这个字段时后端回退默认下载目录。
+      if (job.savePath) args.savePath = job.savePath;
+      const path = await call('download_content_export', args);
       const name = String(path).split(/[\\/]/).pop();
       updateTask(taskId, 100, `已保存到本地：${path}`, 'done');
       toast(`${contentKindLabel(job.kind)}已保存到本地：${name}`, 6000);
@@ -5417,6 +5419,42 @@ function showBatchInstallPlan(results, errors, context) {
   };
 }
 
+// 把“下载到本地”的默认文件名和系统保存对话框集中在这里：
+// 用户点击按钮后再选保存到哪个文件夹、叫什么文件名，不再去设置页预先改下载目录。
+function localSaveExtension(kind, fileName) {
+  const m = String(fileName || '').match(/\.([a-z0-9]{1,8})$/i);
+  if (m) return m[1].toLowerCase();
+  if (kind === 'mod') return 'jar';
+  if (kind === 'modpack') return 'mrpack';
+  return 'zip';
+}
+
+function defaultContentFileName(kind, version, title) {
+  const given = version && version.file_name ? String(version.file_name).trim() : '';
+  const raw = given || `${title || (version && version.version_id) || 'content'}.${localSaveExtension(kind, '')}`;
+  return raw.replace(/[\\/:*?"<>|]/g, '_').slice(0, 120) || 'content';
+}
+
+async function pickLocalSavePath({ title, defaultName, kind }) {
+  const ext = localSaveExtension(kind, defaultName);
+  const label = kind === 'mod' ? '模组文件' : kind === 'modpack' ? '整合包文件' : '压缩包';
+  try {
+    const selected = await invoke('plugin:dialog|save', {
+      options: {
+        title: title || '保存到本地',
+        defaultPath: defaultName,
+        filters: [{ name: label, extensions: [ext] }],
+      },
+    });
+    if (typeof selected === 'string') return selected.trim();
+    if (selected && typeof selected === 'object') return String(selected.path || selected.filePath || '').trim();
+    return '';
+  } catch (err) {
+    const manual = window.prompt('无法打开保存对话框，请填写保存文件的完整路径：', defaultName);
+    return manual ? manual.trim() : '';
+  }
+}
+
 // 选择版本并安装。模组/资源包安装到当前选中实例；整合包不要求先选实例，
 // 由后端解析 MC 版本与加载器并自动创建新实例（参考 HMCL 的整合包安装流程）。
 async function openContentVersions(entry, trigger) {
@@ -5549,7 +5587,7 @@ async function openContentVersions(entry, trigger) {
       ? '先在下方选择安装目标：当前实例、某个服务器，或仅下载到本地'
       : inst
         ? `目标实例：<b>${esc(inst.name)}</b>（MC ${esc(inst.mc_version)} · ${esc(inst.loader)}${inst.loader_version ? ' ' + esc(inst.loader_version) : ''}）；也可以只下载到本地`
-        : '未选择实例：将下载到本地目录，不会安装到任何实例';
+        : '未选择实例：点“下载到本地”后自己选择保存位置，不会安装到任何实例';
   const serverNote = kind !== 'mod' || isModpack
     ? ''
     : serverTargets.length
@@ -5585,7 +5623,7 @@ async function openContentVersions(entry, trigger) {
               : '<div class="dim" style="margin-bottom:8px;color:#f0a35e;">没有与当前实例完全匹配的版本；仍可手动选择，但游戏可能无法加载。</div>')}
         ${kind === 'world' ? '<div class="dim" style="margin-bottom:8px;">安装到实例时会解压到 saves；“下载到本地”保留原始压缩包。</div>' : ''}
         ${kind === 'mod' && inst && inst.loader === 'Vanilla' ? '<div class="dim" style="margin-bottom:8px;color:#f0a35e;">当前是 Vanilla 实例，没有安装模组加载器；模组放进 mods 也不会生效。</div>' : ''}
-        <div class="dim" style="margin-bottom:8px;">“下载到本地”目录：<span class="path-line" title="${esc(state.contentDownloadDir || '系统下载目录/MC Weather Launcher')}">${esc(state.contentDownloadDir || '系统下载目录/MC Weather Launcher')}</span></div>
+        <div class="dim" style="margin-bottom:8px;">点“下载到本地”后会弹出保存窗口，自己选择保存到哪个文件夹、用什么文件名。</div>
         <div class="mgr-list">${versionRows}</div>
       </div>
       <div class="modal-actions"><button class="btn secondary" id="content-close">关闭</button></div>
@@ -5611,25 +5649,32 @@ async function openContentVersions(entry, trigger) {
   });
 
   mask.querySelectorAll('[data-dl-local]').forEach((btn) => {
-    btn.onclick = () => {
+    btn.onclick = async () => {
       const versionId = btn.dataset.dlLocal;
+      const version = versions.find((v) => v.version_id === versionId) || { version_id: versionId, file_name: '' };
       const kindText = contentKindLabel(kind);
-      btn.disabled = true;
-      btn.textContent = '已加入队列';
+      const defaultName = defaultContentFileName(kind, version, entry.title || entry.project_id);
+      const savePath = await pickLocalSavePath({
+        title: `保存${kindText}到本地`,
+        defaultName,
+        kind,
+      });
+      if (!savePath) return;
       const taskId = enqueueTask(
         `下载${kindText}到本地 ${entry.title || entry.project_id}`,
         'content',
-        '正在解析下载地址…',
+        `已选择保存位置：${savePath}`,
         {
           type: 'content_export',
           projectId: entry.project_id,
           versionId,
           kind,
           source,
+          savePath,
         },
       );
       close();
-      toast(`已加入下载队列：${kindText}`, 3500);
+      toast(`已加入下载队列：${kindText}，保存到 ${savePath}`, 5000);
       return taskId;
     };
   });
@@ -6709,26 +6754,6 @@ function renderSettings(view) {
       </div>
       <div class="row">
         <div class="field" style="flex:1;">
-          <label>单文件分片线程数（1–256）</label>
-          <input type="number" id="cfg-file-threads" value="${c.download_file_threads || legacyThreads}" min="1" max="256" />
-          <div class="dim">一个大文件（游戏 jar、JRE 包）内部按 Range 切成多少片同时下。</div>
-        </div>
-        <div class="field" style="flex:1;">
-          <label>多文件并发线程数（1–256）</label>
-          <input type="number" id="cfg-task-threads" value="${c.download_task_threads || legacyThreads}" min="1" max="256" />
-          <div class="dim">依赖库／资源文件同时下载多少个文件。</div>
-        </div>
-      </div>
-      <div class="dim" id="cfg-thread-total"></div>
-      <div class="field">
-        <label class="check-row">
-          <input type="checkbox" id="cfg-prefer-bmclapi" ${c.prefer_bmclapi !== false ? 'checked' : ''} />
-          <span>优先使用 BMCLAPI 国内镜像下载游戏、依赖库与资源，失败自动回退官方源</span>
-        </label>
-        <div class="dim">默认开启。镜像缺少某个文件或校验不一致时，会自动改用 Mojang 官方地址，不需要手动切源。</div>
-      </div>
-      <div class="row">
-        <div class="field" style="flex:1;">
           <label>初始内存（MB，0 = 按需）</label>
           <input type="number" id="cfg-minmem" value="${c.min_memory_mb ?? 0}" min="0" />
         </div>
@@ -6739,18 +6764,6 @@ function renderSettings(view) {
       </div>
       <div class="dim" style="margin-top:-6px;">初始内存填 0 时不向 Java 传 <code>-Xms</code>，堆从很小的初始值按需增长，空闲时自动还给系统（HMCL 默认也不传）。最大内存是上限，别超过物理内存的一半。</div>
       <div class="field">
-        <label>版本隔离</label>
-        <div class="dim">
-          <b style="color:#7fe0c3;">已开启（强制）</b>：每个游戏实例都有独立的游戏目录，
-          模组、资源包、光影、存档和配置互不影响。这是 HMCL“版本隔离”的默认行为，
-          本启动器固定开启，避免不同整合包互相串模组。外部实例仍原地读取对方目录。
-        </div>
-      </div>
-      <div class="field">
-        <label>附加 JVM 参数</label>
-        <textarea id="cfg-jvm" placeholder="-XX:+G1GC …">${esc(c.jvm_args || '')}</textarea>
-      </div>
-      <div class="field">
         <label>背景天气（时段按当前时间自动切换）</label>
         <select id="cfg-weather">
           ${WEATHER_OPTIONS.map(([value, label]) =>
@@ -6759,7 +6772,7 @@ function renderSettings(view) {
           <option value="auto" ${c.weather === 'auto' ? 'selected' : ''}>自动（按现实天气）</option>
         </select>
         <div class="dim">
-          共 11 类天气 × 早上 / 中午 / 下午 / 晚上 4 个时段。自动模式优先使用设备定位，其次使用下面填写的城市，最后才用公网 IP 兜底；每分钟重新检测一次，取不到时保留上一次结果。
+          自动模式优先使用设备定位，其次使用下面填写的城市，最后才用公网 IP 兜底；每分钟重新检测一次，取不到时保留上一次结果。
         </div>
       </div>
       <div class="field">
@@ -6772,34 +6785,55 @@ function renderSettings(view) {
           ? `当前：${esc(lastAutoWeather.place ? lastAutoWeather.place + ' · ' : '')}${esc(lastAutoWeather.label)}（${weatherKindLabel(lastAutoWeather.kind)}背景）`
           : '当前天气：自动模式保存后显示'}</div>
       </div>
-      <div class="field">
-        <label>额外扫描的其他启动器游戏目录（每行一个）</label>
-        <textarea id="cfg-extra-dirs" placeholder="/home/you/.minecraft&#10;D:\\Minecraft\\.minecraft&#10;/home/you/.local/share/PrismLauncher/instances/1.20.1">${esc((c.extra_game_dirs || []).join('\n'))}</textarea>
-        <div class="dim">
-          填写包含 <code>versions</code> 文件夹的游戏根目录，也可以填 Prism / MultiMC 的单个实例目录。
-          保存后到「实例管理」点「扫描其他启动器」即可接入；手动添加的目录会标为「自定义目录」。
-        </div>
+      <div class="dim">
+        每个实例固定使用独立游戏目录（版本隔离）：模组、资源包、光影、存档和配置互不影响；外部实例仍原地读取对方目录。
       </div>
-      <div class="field">
-        <label>外部资源下载目录（“下载到本地”保存位置）</label>
-        <div class="row">
-          <input type="text" id="cfg-content-dir" placeholder="${esc(state.contentDownloadDir || '留空使用系统下载目录/MC Weather Launcher')}" value="${esc(c.content_download_dir || '')}" style="flex:1;" />
-          <button class="btn secondary" id="cfg-open-content-dir" style="width:auto;">打开目录</button>
+      <details class="settings-advanced">
+        <summary>高级设置<span class="dim">下载线程、国内镜像、JVM 参数、其他启动器目录、微软登录</span></summary>
+        <div class="settings-advanced-body">
+          <div class="row">
+            <div class="field" style="flex:1;">
+              <label>单文件分片线程数（1–256）</label>
+              <input type="number" id="cfg-file-threads" value="${c.download_file_threads || legacyThreads}" min="1" max="256" />
+              <div class="dim">一个大文件（游戏 jar、JRE 包）内部按 Range 切成多少片同时下。</div>
+            </div>
+            <div class="field" style="flex:1;">
+              <label>多文件并发线程数（1–256）</label>
+              <input type="number" id="cfg-task-threads" value="${c.download_task_threads || legacyThreads}" min="1" max="256" />
+              <div class="dim">依赖库／资源文件同时下载多少个文件。</div>
+            </div>
+          </div>
+          <div class="dim" id="cfg-thread-total"></div>
+          <div class="field">
+            <label class="check-row">
+              <input type="checkbox" id="cfg-prefer-bmclapi" ${c.prefer_bmclapi !== false ? 'checked' : ''} />
+              <span>优先使用 BMCLAPI 国内镜像下载游戏、依赖库与资源，失败自动回退官方源</span>
+            </label>
+            <div class="dim">默认开启。镜像缺少某个文件或校验不一致时，会自动改用 Mojang 官方地址，不需要手动切源。</div>
+          </div>
+          <div class="field">
+            <label>附加 JVM 参数</label>
+            <textarea id="cfg-jvm" placeholder="-XX:+G1GC …">${esc(c.jvm_args || '')}</textarea>
+          </div>
+          <div class="field">
+            <label>额外扫描的其他启动器游戏目录（每行一个）</label>
+            <textarea id="cfg-extra-dirs" placeholder="/home/you/.minecraft&#10;D:\\Minecraft\\.minecraft&#10;/home/you/.local/share/PrismLauncher/instances/1.20.1">${esc((c.extra_game_dirs || []).join('\n'))}</textarea>
+            <div class="dim">
+              填写包含 <code>versions</code> 文件夹的游戏根目录，也可以填 Prism / MultiMC 的单个实例目录。
+              保存后到「实例管理」点「扫描其他启动器」即可接入；手动添加的目录会标为「自定义目录」。
+            </div>
+          </div>
+          <div class="field">
+            <label>微软登录 Client ID（可选，留空用官方 Minecraft 公共客户端）</label>
+            <input type="text" id="cfg-msid" value="${esc(c.microsoft_client_id || '')}" placeholder="留空使用官方 Minecraft 公共客户端" />
+            <div class="dim">
+              留空时使用微软官方 Minecraft 公共客户端 ID，授权页显示 “Minecraft”，登录走系统浏览器 + 一次性代码，不使用启动器内嵌窗口。
+              若想显示自己的应用名，需在 Azure 注册应用：账户类型选「个人 Microsoft 账户」，
+              开启「允许公共客户端流」，回调填 <code>http://localhost:29111/auth-response</code>，再把客户端 ID 填到这里。
+            </div>
+          </div>
         </div>
-        <div class="dim">
-          模组、光影、资源包、世界和整合包点“下载到本地”时保存到这里；留空用系统下载目录下的
-          <code>MC Weather Launcher</code>。支持 <code>~/Downloads/MC</code>。
-        </div>
-      </div>
-      <div class="field">
-        <label>微软登录 Client ID（可选，留空用官方 Minecraft 公共客户端）</label>
-        <input type="text" id="cfg-msid" value="${esc(c.microsoft_client_id || '')}" placeholder="留空使用官方 Minecraft 公共客户端" />
-        <div class="dim">
-          留空时使用微软官方 Minecraft 公共客户端 ID，授权页显示 “Minecraft”，登录走系统浏览器 + 一次性代码，不使用启动器内嵌窗口。
-          若想显示自己的应用名，需在 Azure 注册应用：账户类型选「个人 Microsoft 账户」，
-          开启「允许公共客户端流」，回调填 <code>http://localhost:29111/auth-response</code>，再把客户端 ID 填到这里。
-        </div>
-      </div>
+      </details>
       <button class="btn" id="cfg-save" style="width:auto;">保存设置</button>
     </div>`;
 
@@ -6831,13 +6865,6 @@ function renderSettings(view) {
 
   const checkBtn = $('#cfg-check-update');
   if (checkBtn) checkBtn.onclick = () => checkLauncherUpdate(true, checkBtn);
-  $('#cfg-open-content-dir').onclick = async () => {
-    try {
-      await call('open_content_download_dir');
-    } catch (err) {
-      toast(typeof err === 'string' ? err : (err && err.message) || '打开目录失败', 6000);
-    }
-  };
   $('#cfg-save').onclick = async () => {
     const fileThreads = Number($('#cfg-file-threads').value);
     const taskThreads = Number($('#cfg-task-threads').value);
@@ -6866,11 +6893,9 @@ function renderSettings(view) {
       version_isolation: true,
       microsoft_client_id: $('#cfg-msid').value.trim(),
       extra_game_dirs: extraDirs,
-      content_download_dir: $('#cfg-content-dir').value.trim(),
     };
     await call('save_config', { config: next });
     state.config = await call('get_config');
-    state.contentDownloadDir = await call('content_download_dir').catch(() => '');
     await applyBackground();
     if (next.weather === 'auto' && lastAutoWeather.label) {
       toast(`已启用自动天气：${lastAutoWeather.place ? lastAutoWeather.place + ' · ' : ''}${lastAutoWeather.label}`);
@@ -7584,18 +7609,27 @@ async function runLauncherCommand(raw) {
       if (state.taskChannels.content) return '已有内容正在下载，请等它完成再继续。';
       const title = entry.title || query;
       const verb = toLocal ? '下载到本地' : '下载';
-      const targetText = toLocal ? '启动器默认下载目录' : `实例「${inst.name}」`;
+      const targetText = toLocal ? '本地（确认后选择保存位置）' : `实例「${inst.name}」`;
       const ok = await askConfirm(
         'AI 请求下载内容',
         `AI 准备把「${title}」的 ${ver.file_name || '文件'} ${verb}到${targetText}。\n\n这是会写入磁盘的操作，请确认来源和版本无误。`,
         '确认下载',
       );
       if (!ok) return '已取消这次下载。';
+      let savePath = '';
+      if (toLocal) {
+        savePath = await pickLocalSavePath({
+          title: `保存${contentMatch[1]}到本地`,
+          defaultName: defaultContentFileName(kind, ver, title),
+          kind,
+        });
+        if (!savePath) return '已取消这次下载。';
+      }
       const taskTitle = toLocal ? `下载${contentMatch[1]}到本地 ${title}` : `下载${contentMatch[1]} ${title}`;
-      const taskId = startTask(taskTitle, 'content', '正在解析下载地址…', true);
+      const taskId = startTask(taskTitle, 'content', toLocal ? `已选择保存位置：${savePath}` : '正在解析下载地址…', true);
       const params = { projectId: entry.project_id, versionId: ver.version_id, kind, source: 'modrinth' };
       const request = toLocal
-        ? call('download_content_export', { ...params, taskId })
+        ? call('download_content_export', { ...params, taskId, savePath })
         : call('download_content', { ...params, instanceId: inst.id, taskId });
       request.then((result) => {
         const detail = toLocal ? `已保存到本地：${result}` : `已安装到 ${inst.name}`;
@@ -9926,7 +9960,7 @@ function setAppMode(mode) {
 }
 
 function updateModeVersion() {
-  const v = String(state.launcherVersion || '0.15.2').replace(/^v/i, '');
+  const v = String(state.launcherVersion || '0.15.3').replace(/^v/i, '');
   const title = document.querySelector('.status-bar .app-title');
   if (title) title.textContent = `MC Weather Launcher v${v}`;
   const el = document.getElementById('mode-version');
@@ -11605,7 +11639,6 @@ async function init() {
 
   try {
     state.config = await call('get_config');
-    state.contentDownloadDir = await call('content_download_dir').catch(() => '');
     state.launcherVersion = await call('launcher_version').catch(() => '');
     state.accounts = await call('list_accounts');
     state.localVersions = await call('list_local_versions');

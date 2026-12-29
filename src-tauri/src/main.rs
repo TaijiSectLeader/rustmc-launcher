@@ -153,8 +153,6 @@ pub fn run() {
             content::download_content_selected,
             content::download_content_export,
             cancel::cancel_task,
-            content::content_download_dir,
-            content::open_content_download_dir,
             modpack::install_modpack,
             modpack::inspect_local_modpack,
             modpack::install_local_modpack,

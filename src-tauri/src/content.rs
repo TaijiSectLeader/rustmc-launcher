@@ -3391,12 +3391,9 @@ fn expand_download_path(raw: &str) -> PathBuf {
     }
 }
 
-/// “下载到本地”的根目录；默认是系统下载目录下的 `MC Weather Launcher`。
+/// 没有指定保存位置时的默认下载目录（旧队列任务或调用方未传 save_path 时使用）：
+/// 系统下载目录下的 `MC Weather Launcher`。
 pub fn content_download_root() -> PathBuf {
-    let configured = crate::config::load().content_download_dir;
-    if !configured.trim().is_empty() {
-        return expand_download_path(&configured);
-    }
     dirs::download_dir()
         .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
         .unwrap_or_else(std::env::temp_dir)
@@ -3444,33 +3441,48 @@ pub(crate) fn open_folder(dir: &Path) -> Result<(), String> {
     }
 }
 
-/// 返回设置页显示的实际下载目录。
-#[tauri::command]
-pub fn content_download_dir() -> String {
-    content_download_root().to_string_lossy().into_owned()
-}
-
-/// 在系统文件管理器中打开“下载到本地”目录。
-#[tauri::command]
-pub fn open_content_download_dir() -> Result<(), String> {
+/// 计算“下载到本地”的最终保存路径。
+///
+/// - 传了 `save_path`（用户在系统保存对话框里选的位置）：原样保存到该文件；如果选的是
+///   一个目录，就在目录里按默认文件名保存并自动避开同名文件。
+/// - 没传 `save_path`：回退到系统下载目录下的 `MC Weather Launcher`，不覆盖同名文件。
+fn prepare_export_dest(
+    save_path: Option<&str>,
+    default_file_name: &str,
+) -> Result<PathBuf, String> {
+    if let Some(raw) = save_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let path = expand_download_path(raw);
+        let trailing_sep = raw.ends_with('/') || raw.ends_with('\\');
+        if trailing_sep || path.is_dir() {
+            fs::create_dir_all(&path).map_err(|e| format!("创建保存目录失败：{e}"))?;
+            return Ok(unique_dest(&path, default_file_name));
+        }
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(|e| format!("创建保存目录失败：{e}"))?;
+        }
+        return Ok(path);
+    }
     let dir = content_download_root();
     fs::create_dir_all(&dir).map_err(|e| format!("创建下载目录失败：{e}"))?;
-    open_folder(&dir)
+    Ok(unique_dest(&dir, default_file_name))
 }
 
-/// 把内容文件下载到本地目录，不安装到任何实例；整合包保留原始文件。
+/// 把内容文件下载到用户选择的位置（未选择时回退默认下载目录），不安装到任何实例；
+/// 整合包保留原始文件。`save_path` 由前端在点击“下载到本地”后通过系统保存对话框取得。
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn download_content_export(
     project_id: String,
     version_id: String,
     kind: String,
     source: String,
+    save_path: Option<String>,
     task_id: Option<String>,
     app: tauri::AppHandle,
 ) -> Result<String, String> {
     crate::cancel::with_task(
         task_id,
-        download_content_export_inner(project_id, version_id, kind, source, Some(&app)),
+        download_content_export_inner(project_id, version_id, kind, source, save_path, Some(&app)),
     )
     .await
 }
@@ -3480,6 +3492,7 @@ async fn download_content_export_inner(
     version_id: String,
     kind: String,
     source: String,
+    save_path: Option<String>,
     app: Option<&tauri::AppHandle>,
 ) -> Result<String, String> {
     let client = content_client()?;
@@ -3488,8 +3501,6 @@ async fn download_content_export_inner(
     if file.size > 2 * 1024 * 1024 * 1024 {
         return Err("文件超过 2GB，已停止下载".into());
     }
-    let dir = content_download_root();
-    fs::create_dir_all(&dir).map_err(|e| format!("创建下载目录失败：{e}"))?;
     let file_name = safe_file_name(
         &file.file_name,
         &format!(
@@ -3499,12 +3510,17 @@ async fn download_content_export_inner(
             if kind == "modpack" { "mrpack" } else { "bin" }
         ),
     );
-    let dest = unique_dest(&dir, &file_name);
+    let dest = prepare_export_dest(save_path.as_deref(), &file_name)?;
+    let existed = dest.exists();
+    let display_name = dest
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| file_name.clone());
     let label = kind_label(&kind);
     emit_content_progress(
         app,
         &format!("正在下载{label}到本地"),
-        &file_name,
+        &display_name,
         5,
         0,
         file.size,
@@ -3518,17 +3534,26 @@ async fn download_content_export_inner(
         crate::config::load().file_threads(),
         app,
         &format!("正在下载{label}到本地"),
-        &file_name,
+        &display_name,
     )
     .await;
     if let Err(err) = fetched {
-        let _ = fs::remove_file(&dest);
+        // 覆盖保存时若下载失败，保留用户原来的文件，只清理本次新建的文件。
+        if !existed {
+            let _ = fs::remove_file(&dest);
+        }
+        return Err(err);
+    }
+    if let Err(err) = crate::cancel::check() {
+        if !existed {
+            let _ = fs::remove_file(&dest);
+        }
         return Err(err);
     }
     emit_content_progress(
         app,
         &format!("{label}已保存到本地"),
-        &file_name,
+        &display_name,
         95,
         file.size,
         file.size,
@@ -3984,6 +4009,30 @@ mod tests {
         std::fs::write(dir.join("sodium (1).jar"), b"two").unwrap();
         assert_eq!(unique_dest(&dir, "sodium.jar"), dir.join("sodium (2).jar"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_save_path_uses_chosen_file_and_handles_directory() {
+        let root = std::env::temp_dir().join(format!("mc-export-dest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let chosen = root.join("nested").join("我的整合包.mrpack");
+        let dest = prepare_export_dest(Some(chosen.to_str().unwrap()), "fallback.mrpack")
+            .expect("显式保存路径应成功");
+        assert_eq!(dest, chosen);
+        assert!(chosen.parent().unwrap().is_dir(), "应自动创建父目录");
+
+        // 选中的是现有目录：在目录内用默认文件名并避开同名文件。
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("sodium.jar"), b"old").unwrap();
+        let in_dir = prepare_export_dest(Some(root.to_str().unwrap()), "sodium.jar").unwrap();
+        assert_eq!(in_dir, root.join("sodium (1).jar"));
+
+        // 结尾带分隔符也按目录处理，继续避开同名文件。
+        std::fs::write(root.join("sodium (1).jar"), b"old2").unwrap();
+        let trailing = format!("{}/", root.display());
+        let in_trailing = prepare_export_dest(Some(&trailing), "sodium.jar").unwrap();
+        assert_eq!(in_trailing, root.join("sodium (2).jar"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

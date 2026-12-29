@@ -51,8 +51,6 @@ pub struct AppConfig {
     pub microsoft_client_id: String,
     /// 额外扫描的其他启动器游戏根目录（.minecraft / Prism 实例的 minecraft 目录）。
     pub extra_game_dirs: Vec<String>,
-    /// 模组 / 光影 / 整合包等“下载到本地”的保存目录；留空用系统下载目录。
-    pub content_download_dir: String,
     /// 游戏优化：JVM 优化预设（off / balanced / performance / extreme）。
     #[serde(default = "default_optimize_preset")]
     pub optimize_preset: String,
@@ -107,7 +105,6 @@ impl Default for AppConfig {
             version_isolation: true,
             microsoft_client_id: String::new(),
             extra_game_dirs: Vec::new(),
-            content_download_dir: String::new(),
             optimize_preset: default_optimize_preset(),
             optimize_gc: default_optimize_gc(),
             optimize_pre_touch: false,

@@ -2514,3 +2514,44 @@ body.has-music-mini .play-layout .account-col { padding-bottom: 92px; }
 .instance-menu-sep { height: 1px; margin: 4px 6px; background: rgba(255, 255, 255, 0.12); }
 #set-qp-target-box select,
 #set-qp-target-box input { width: 100%; }
+
+/* 设置页：常用项直接显示，其余收进可展开的“高级设置”，少占地方。 */
+.settings-advanced {
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
+  border-radius: 10px;
+  padding: 10px 14px;
+  margin: 4px 0 2px;
+  background: rgba(0, 0, 0, 0.12);
+}
+.settings-advanced > summary {
+  cursor: pointer;
+  font-weight: 600;
+  user-select: none;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.settings-advanced > summary::-webkit-details-marker {
+  display: none;
+}
+.settings-advanced > summary::before {
+  content: '▸';
+  display: inline-block;
+  transition: transform 0.15s ease;
+  color: var(--accent, #7fe0c3);
+}
+.settings-advanced[open] > summary::before {
+  transform: rotate(90deg);
+}
+.settings-advanced > summary .dim {
+  font-weight: 400;
+  font-size: 12px;
+}
+.settings-advanced-body {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
