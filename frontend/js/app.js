@@ -76,8 +76,8 @@ const state = {
     seq: 0,
     pendingRestore: '',
     lastErrorToast: 0,
-    // 在线搜歌与下载
-    onlineMode: false,
+    // 在线搜歌与下载：打开音乐页默认展示在线搜歌，并自动加载当前平台的热门歌曲
+    onlineMode: true,
     platform: 'netease',
     onlineQuery: '',
     onlineResults: [],
@@ -86,6 +86,7 @@ const state = {
     onlineError: '',
     onlineNotice: '',
     onlineSeq: 0,
+    hotPlatform: '',
     onlineDownloading: {},
     // 在线直接播放（不下载）：当前播放的在线歌曲与流序号
     onlineCurrent: null,
@@ -9960,7 +9961,7 @@ function setAppMode(mode) {
 }
 
 function updateModeVersion() {
-  const v = String(state.launcherVersion || '0.15.3').replace(/^v/i, '');
+  const v = String(state.launcherVersion || '0.15.4').replace(/^v/i, '');
   const title = document.querySelector('.status-bar .app-title');
   if (title) title.textContent = `MC Weather Launcher v${v}`;
   const el = document.getElementById('mode-version');
@@ -9989,6 +9990,8 @@ const MUSIC_PLATFORMS = [
   { id: 'kuwo', name: '酷我音乐' },
   { id: 'kugou', name: '酷狗音乐' },
 ];
+// 打开音乐页 / 切换平台时自动搜索的关键词：三平台都能按它返回热门歌曲。
+const MUSIC_HOT_QUERY = '热门歌曲';
 
 // 音乐列表封面：按需懒加载 + 缓存，避免一次为几千首歌解包封面。
 // 缓存值为 data URL 或空字符串（表示这首歌没有内嵌封面）。
@@ -10496,8 +10499,14 @@ function renderMusic(view) {
     platformSel.onchange = () => {
       m.platform = platformSel.value;
       try { localStorage.setItem('mcw.music.platform', m.platform); } catch (_) { /* 忽略 */ }
-      // 已经搜过内容时，切换平台直接刷新该平台的结果。
-      if (String(m.onlineQuery || '').trim()) searchOnlineMusic();
+      const q = String(m.onlineQuery || '').trim();
+      // 还没输入关键词，或者当前就在看“热门歌曲”时，换源自动加载新平台的热门歌曲；
+      // 正在搜索某首具体的歌时，换源继续在新平台搜索这首歌。
+      if (!q || q === MUSIC_HOT_QUERY) {
+        autoSearchHotSongs();
+      } else {
+        searchOnlineMusic({ force: true });
+      }
     };
   }
   const onlineInput = document.getElementById('music-online-input');
@@ -10508,6 +10517,7 @@ function renderMusic(view) {
         m.onlineSearched = false;
         m.onlineError = '';
         m.onlineResults = [];
+        m.hotPlatform = '';
         renderMusicOnlineListDom();
       }
     };
@@ -10570,8 +10580,15 @@ function renderMusic(view) {
     };
   }
 
-  if (isOnline) renderMusicOnlineListDom();
-  else renderMusicTrackListDom();
+  if (isOnline) {
+    renderMusicOnlineListDom();
+    // 第一次打开音乐页（或当前平台还没加载过内容）时自动搜索当前平台的热门歌曲。
+    if (!m.onlineSearched && !m.onlineLoading && !m.onlineError && m.hotPlatform !== m.platform) {
+      setTimeout(() => autoSearchHotSongs(), 0);
+    }
+  } else {
+    renderMusicTrackListDom();
+  }
   renderMusicAccountBar();
   if (isOnline) loadMusicAccount();
   updateMusicCover();
@@ -10606,7 +10623,7 @@ function renderMusicOnlineListDom() {
     return;
   }
   if (!m.onlineSearched) {
-    list.innerHTML = '<div class="music-empty">选择平台，输入歌名 / 歌手 / 专辑开始搜索。<br>点「播放」可直接在线听，无需下载；点「下载」才会保存到本地音乐文件夹。</div>';
+    list.innerHTML = '<div class="music-empty">正在加载当前平台的热门歌曲，也可以输入歌名 / 歌手 / 专辑搜索。<br>点「播放」可直接在线听，无需下载；点「下载」才会保存到本地音乐文件夹。</div>';
     return;
   }
   if (!m.onlineResults.length) {
@@ -10814,8 +10831,24 @@ function openMusicLogin() {
   startMusicQr();
 }
 
-async function searchOnlineMusic() {
+// 自动加载热门歌曲：把搜索框填成“热门歌曲”并发起搜索。
+// 不依赖输入框焦点，打开音乐页和切换平台都可以直接调用。
+async function autoSearchHotSongs() {
   const m = state.music;
+  if (!m.onlineMode) return;
+  // 同一平台的同一轮热门加载已经在进行时，避免重复触发（例如页面重复 render）。
+  if (m.onlineLoading && m.hotPlatform === m.platform
+    && String(m.onlineQuery || '').trim() === MUSIC_HOT_QUERY) return;
+  m.onlineQuery = MUSIC_HOT_QUERY;
+  m.hotPlatform = m.platform;
+  const input = document.getElementById('music-online-input');
+  if (input) input.value = MUSIC_HOT_QUERY;
+  return searchOnlineMusic({ force: true });
+}
+
+async function searchOnlineMusic(options = {}) {
+  const m = state.music;
+  const force = !!(options && options.force);
   const query = String(m.onlineQuery || '').trim();
   if (!query) {
     toast('请先输入歌名、歌手或专辑', 3200);
@@ -10823,7 +10856,8 @@ async function searchOnlineMusic() {
     if (input) input.focus();
     return;
   }
-  if (m.onlineLoading) return;
+  // 切换平台时允许打断上一次还在进行的搜索；旧结果通过 onlineSeq 丢弃。
+  if (m.onlineLoading && !force) return;
   const seq = ++m.onlineSeq;
   m.onlineLoading = true;
   m.onlineSearched = true;
