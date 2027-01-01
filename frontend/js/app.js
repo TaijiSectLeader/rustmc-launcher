@@ -6760,6 +6760,22 @@ async function installLoader(type, mc, loaderVersion, trigger, instanceName = nu
 }
 
 /* ---------------- 设置页 ---------------- */
+function languageOptionsHtml() {
+  const I = window.LauncherI18n;
+  if (!I) return '<option value="system">跟随系统</option>';
+  const saved = I.getSetting();
+  const effective = I.getEffectiveLabel();
+  const opts = [
+    `<option value="system" ${saved === 'system' ? 'selected' : ''}>${esc(I.t('跟随系统'))} (${esc(effective)})</option>`,
+  ];
+  for (const lang of I.LANGUAGES) {
+    opts.push(
+      `<option value="${esc(lang.code)}" data-i18n-skip ${saved === lang.code ? 'selected' : ''}>${esc(lang.label)}</option>`
+    );
+  }
+  return opts.join('');
+}
+
 function renderSettings(view) {
   const c = state.config || {};
   // 旧版只有一个 download_threads；升级时按最多 8 展示，避免 256×256 的连接数。
@@ -6767,6 +6783,11 @@ function renderSettings(view) {
   view.innerHTML = `
     <div class="card form-grid">
       <h3>启动器设置</h3>
+      <div class="field">
+        <label>界面语言</label>
+        <select id="cfg-language">${languageOptionsHtml()}</select>
+        <div class="dim">默认跟随电脑系统语言自动切换；也可以在这里手动选择，切换后立即生效并记住选择，不需要再点保存。</div>
+      </div>
       <div class="field">
         <label>启动器更新</label>
         <div class="row" style="align-items:center;">
@@ -6884,6 +6905,19 @@ function renderSettings(view) {
   $('#cfg-file-threads').oninput = syncThreadTotal;
   $('#cfg-task-threads').oninput = syncThreadTotal;
   syncThreadTotal();
+
+  const langSelect = $('#cfg-language');
+  if (langSelect && window.LauncherI18n) {
+    langSelect.onchange = () => {
+      window.LauncherI18n.setSetting(langSelect.value);
+      render();
+      toast(window.LauncherI18n.t('已切换界面语言'));
+      requestAnimationFrame(() => {
+        const sel = document.getElementById('cfg-language');
+        if (sel) sel.focus();
+      });
+    };
+  }
 
   const checkBtn = $('#cfg-check-update');
   if (checkBtn) checkBtn.onclick = () => checkLauncherUpdate(true, checkBtn);
@@ -10700,7 +10734,7 @@ function setAppMode(mode) {
 }
 
 function updateModeVersion() {
-  const v = String(state.launcherVersion || '0.15.5').replace(/^v/i, '');
+  const v = String(state.launcherVersion || '0.15.6').replace(/^v/i, '');
   const title = document.querySelector('.status-bar .app-title');
   if (title) title.textContent = `MC Weather Launcher v${v}`;
   const el = document.getElementById('mode-version');
@@ -12275,6 +12309,11 @@ window.addEventListener('unhandledrejection', (event) => {
 });
 
 async function init() {
+  // 界面语言：默认跟随电脑系统语言（由后端读取系统 Locale），也可在设置里手动指定。
+  if (window.LauncherI18n) {
+    const systemLocale = await call('system_locale').catch(() => navigator.language || 'en-US');
+    window.LauncherI18n.init({ systemLocale });
+  }
   const isPro = await call('is_pro_build').catch(() => false);
   applyBuildShell(isPro);
   document.querySelectorAll('.nav-btn').forEach((b) => {

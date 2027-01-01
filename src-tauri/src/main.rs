@@ -53,6 +53,11 @@ mod verify_cache;
 mod versions;
 mod weather;
 
+#[tauri::command]
+fn system_locale() -> String {
+    sys_locale::get_locale().unwrap_or_else(|| "en-US".to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // 旧版本可能把 AI Key 以明文写进 launcher.json；启动时迁移一次。
@@ -73,6 +78,7 @@ pub fn run() {
             // 配置
             config::get_config,
             config::save_config,
+            system_locale,
             // 启动器自更新
             update::launcher_version,
             update::is_pro_build,
