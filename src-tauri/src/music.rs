@@ -35,7 +35,7 @@ const MAX_EMBEDDED_LYRICS_BYTES: usize = 2 * 1024 * 1024;
 const MAX_COVER_BYTES: usize = 8 * 1024 * 1024;
 const LRCLIB_SEARCH_URL: &str = "https://lrclib.net/api/search";
 const LRCLIB_USER_AGENT: &str =
-    "MCWeatherLauncher/0.15.4 (https://github.com/TaijiSectLeader/rustmc-launcher)";
+    "MCWeatherLauncher/0.15.5 (https://github.com/TaijiSectLeader/rustmc-launcher)";
 const ONLINE_LYRICS_TIMEOUT: Duration = Duration::from_secs(6);
 
 // 在线搜歌（第三方平台公开接口）。各平台返回结构不同，统一整理为 OnlineSong。
@@ -2470,6 +2470,65 @@ async fn resolve_online_music_url(
         }
         _ => Err("不支持的平台".into()),
     }
+}
+
+/// 供服务器全服音乐复用：解析在线歌曲地址并把音频下载到指定文件。
+pub(crate) async fn download_online_audio_to(
+    platform: &str,
+    id: &str,
+    dest: &Path,
+) -> Result<(), String> {
+    let platform = normalize_platform(platform)?;
+    let client = online_music_client()?;
+    let (url, referer) = resolve_online_music_url(&client, platform, id).await?;
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建缓存目录失败：{e}"))?;
+    }
+    if dest.exists() {
+        let _ = fs::remove_file(dest);
+    }
+    let mut resp = client
+        .get(&url)
+        .header("Referer", referer)
+        .send()
+        .await
+        .map_err(|e| format!("下载音频失败：{}", online_error_text(&e)))?;
+    if !resp.status().is_success() {
+        return Err(format!("下载音频失败（HTTP {}）", resp.status().as_u16()));
+    }
+    if let Some(content_type) = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    {
+        let ct = content_type.to_ascii_lowercase();
+        if ct.starts_with("text/") || ct.contains("json") || ct.contains("html") {
+            return Err("平台返回的不是音频文件（可能该歌曲暂无版权），可以换其他平台搜索".into());
+        }
+    }
+    let mut file = fs::File::create(dest).map_err(|e| format!("创建音频缓存失败：{e}"))?;
+    let mut total = 0u64;
+    loop {
+        let chunk = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("下载音频中断：{}", online_error_text(&e)))?;
+        let Some(chunk) = chunk else { break };
+        total = total.saturating_add(chunk.len() as u64);
+        if total > MAX_ONLINE_AUDIO_BYTES {
+            drop(file);
+            let _ = fs::remove_file(dest);
+            return Err("音频文件过大（超过 200 MB），已停止下载".into());
+        }
+        file.write_all(&chunk)
+            .map_err(|e| format!("写入音频缓存失败：{e}"))?;
+    }
+    file.flush().map_err(|e| format!("写入音频缓存失败：{e}"))?;
+    if total < 1024 {
+        let _ = fs::remove_file(dest);
+        return Err("平台返回的音频文件为空或无效".into());
+    }
+    Ok(())
 }
 
 fn unique_song_path(dir: &Path, base: &str) -> PathBuf {

@@ -125,6 +125,27 @@ const state = {
   serverWasReady: false,
   serverRoomInfo: null,
   serverGuestRoom: null,
+  // 服务器全服音乐
+  serverMusic: null,
+  serverMusicServerId: '',
+  serverMusicLoading: false,
+  serverMusicBusy: false,
+  serverMusicBusyKind: '',
+  serverMusicBusyLabel: '',
+  serverMusicSettingsOpen: false,
+  serverMusicLastTrackId: '',
+  serverMusicBaseAt: 0,
+  serverMusicSearch: {
+    platform: 'netease',
+    query: '热门歌曲',
+    results: [],
+    searched: false,
+    loading: false,
+    error: '',
+    notice: '',
+    seq: 0,
+    adding: {},
+  },
   // 联机
   lan: {
     runtime: null,
@@ -8136,6 +8157,10 @@ async function refreshServerStatus() {
     if (state.serverTab === 'lan' && (status.ready !== prevReady || status.running !== prevRunning)) {
       renderServerTab();
     }
+    if (state.serverTab === 'music' && state.view === 'server'
+      && (status.ready !== prevReady || status.running !== prevRunning)) {
+      refreshServerMusicState(id);
+    }
   } catch (_) {
     // 轮询失败不打扰用户；下一次继续。
   }
@@ -8337,6 +8362,7 @@ function renderServer(view) {
       state.serverBackupsLoaded = false;
       state.serverPlayersLoaded = false;
       state.serverAi = null;
+      resetServerMusicState();
       const s = serverById(state.serverSelected);
       state.serverStatus = s ? s.status : null;
       render();
@@ -8374,6 +8400,7 @@ function serverDetailHtml(s) {
         <button class="server-tab ${state.serverTab === 'players' ? 'active' : ''}" data-srv-tab="players">玩家</button>
         <button class="server-tab ${state.serverTab === 'backups' ? 'active' : ''}" data-srv-tab="backups">备份</button>
         <button class="server-tab ${state.serverTab === 'lan' ? 'active' : ''}" data-srv-tab="lan">联机</button>
+        <button class="server-tab ${state.serverTab === 'music' ? 'active' : ''}" data-srv-tab="music">全服音乐</button>
       </div>
       <div id="server-tab-body" class="server-tab-body"></div>
     </div>`;
@@ -8462,6 +8489,45 @@ async function renderServerTab() {
   const body = document.getElementById('server-tab-body');
   const s = serverById(state.serverSelected);
   if (!body || !s) return;
+  if (state.serverTab !== 'music') stopServerMusicTimer();
+  if (state.serverTab === 'music') {
+    if (state.serverMusicServerId !== s.id || !state.serverMusic) {
+      if (state.serverMusicServerId !== s.id) resetServerMusicState();
+      state.serverMusicServerId = s.id;
+      state.serverMusicLoading = true;
+      body.innerHTML = '<div class="loading-text">正在读取全服音乐…</div><div class="loading-bar"></div>';
+      try {
+        const st = await call('server_music_state', { id: s.id });
+        if (state.serverSelected !== s.id) return;
+        setServerMusicState(s.id, st);
+      } catch (err) {
+        state.serverMusicLoading = false;
+        if (state.serverSelected === s.id && state.serverTab === 'music') {
+          state.serverMusicServerId = '';
+          const msg = typeof err === 'string' ? err : (err && err.message) || '未知错误';
+          body.innerHTML = `<div class="music-empty">读取全服音乐失败：${esc(msg)}<br><button class="btn secondary" id="srvmusic-retry" type="button" style="width:auto;margin-top:8px;padding:6px 14px;">重试</button></div>`;
+          const retry = document.getElementById('srvmusic-retry');
+          if (retry) retry.onclick = () => renderServerTab();
+        }
+        return;
+      } finally {
+        state.serverMusicLoading = false;
+      }
+      if (state.serverSelected !== s.id || state.serverTab !== 'music') return;
+    }
+    renderServerMusic(body, s);
+    const sm = state.serverMusicSearch;
+    if (!sm.searched && !sm.loading && !sm.error) {
+      const sid = s.id;
+      setTimeout(() => {
+        if (state.view === 'server' && state.serverSelected === sid && state.serverTab === 'music'
+          && !sm.searched && !sm.loading && !sm.error) {
+          searchServerMusic({ initial: true });
+        }
+      }, 0);
+    }
+    return;
+  }
   if (state.serverTab === 'console') {
     body.innerHTML = `
       <div class="server-console-head">
@@ -8579,6 +8645,679 @@ async function renderServerTab() {
     return renderServerTab();
   }
   renderServerFiles(body, s, folder);
+}
+
+/* ---------------- 服务器全服音乐 ---------------- */
+// 原理：Minecraft 原版协议不能直接推任意音频，所以启动器把歌单转成 Ogg，
+// 打包成服务器资源包并通过内置 HTTP 服务提供给客户端，再用原版 /playsound
+// 命令让所有在线玩家同时听到。歌单或资源包设置改动后，运行中的服务器需要重启一次。
+let serverMusicTimer = null;
+
+function stopServerMusicTimer() {
+  if (serverMusicTimer) {
+    clearInterval(serverMusicTimer);
+    serverMusicTimer = null;
+  }
+}
+
+function defaultServerMusicSearch() {
+  const platform = state.music && ['netease', 'kuwo', 'kugou'].includes(state.music.platform)
+    ? state.music.platform : 'netease';
+  return {
+    platform,
+    query: MUSIC_HOT_QUERY,
+    results: [],
+    searched: false,
+    loading: false,
+    error: '',
+    notice: '',
+    seq: 0,
+    adding: {},
+  };
+}
+
+function resetServerMusicState() {
+  stopServerMusicTimer();
+  state.serverMusic = null;
+  state.serverMusicServerId = '';
+  state.serverMusicLoading = false;
+  state.serverMusicBusy = false;
+  state.serverMusicBusyKind = '';
+  state.serverMusicBusyLabel = '';
+  state.serverMusicSettingsOpen = false;
+  state.serverMusicLastTrackId = '';
+  state.serverMusicBaseAt = 0;
+  state.serverMusicSearch = defaultServerMusicSearch();
+}
+
+function serverMusicPlatformName(id) {
+  return (MUSIC_PLATFORMS.find((p) => p.id === id) || {}).name || id || '在线音乐';
+}
+
+function serverMusicFmtBytes(n) {
+  const value = Number(n) || 0;
+  if (value >= 1048576) return `${(value / 1048576).toFixed(1)} MB`;
+  if (value >= 1024) return `${Math.round(value / 1024)} KB`;
+  return `${value} B`;
+}
+
+function setServerMusicState(id, st) {
+  if (!id || !st) return;
+  if (state.serverMusicServerId !== id && state.serverSelected !== id) return;
+  state.serverMusicServerId = id;
+  state.serverMusic = st;
+  state.serverMusicBaseAt = Date.now();
+  const pid = st.playback && st.playback.trackId;
+  if (pid) state.serverMusicLastTrackId = pid;
+}
+
+function serverMusicCurrentElapsed() {
+  const pb = state.serverMusic && state.serverMusic.playback;
+  if (!pb) return 0;
+  const base = Number(pb.elapsedMs) || 0;
+  const since = state.serverMusicBaseAt ? Math.max(0, Date.now() - state.serverMusicBaseAt) : 0;
+  const total = Number(pb.durationMs) || 0;
+  const value = base + since;
+  return total > 0 ? Math.min(total, value) : value;
+}
+
+function serverMusicLastPlayableId() {
+  const sm = state.serverMusic;
+  const id = state.serverMusicLastTrackId;
+  if (!sm || !id) return null;
+  return (sm.tracks || []).some((t) => t.id === id) ? id : null;
+}
+
+function refreshServerMusicState(id) {
+  if (!id || state.serverMusicServerId !== id) return;
+  invoke('server_music_state', { id }).then((st) => {
+    if (state.serverSelected !== id) return;
+    setServerMusicState(id, st);
+    if (state.view === 'server' && state.serverTab === 'music' && !state.serverMusicBusy) renderServerTab();
+  }).catch(() => {});
+}
+
+function startServerMusicTimer() {
+  stopServerMusicTimer();
+  const pb = state.serverMusic && state.serverMusic.playback;
+  if (!pb || !pb.playing || !document.querySelector('[data-srvmusic-bar]')) return;
+  serverMusicTimer = setInterval(() => {
+    const bar = document.querySelector('[data-srvmusic-bar]');
+    if (!bar) { stopServerMusicTimer(); return; }
+    const curPb = state.serverMusic && state.serverMusic.playback;
+    if (!curPb || !curPb.playing) return;
+    const elapsed = serverMusicCurrentElapsed();
+    const total = Number(curPb.durationMs) || 0;
+    bar.style.width = `${total > 0 ? Math.min(100, (elapsed / total) * 100) : 0}%`;
+    const label = document.querySelector('[data-srvmusic-elapsed]');
+    if (label) label.textContent = musicFmtClock(elapsed / 1000);
+  }, 1000);
+}
+
+function renderServerMusic(body, s) {
+  const sm = state.serverMusic;
+  if (!sm || state.serverMusicServerId !== s.id) return;
+  stopServerMusicTimer();
+  const tracks = Array.isArray(sm.tracks) ? sm.tracks : [];
+  const config = sm.config || {};
+  const pb = sm.playback && sm.playback.playing ? sm.playback : null;
+  const busy = !!state.serverMusicBusy;
+  const canPlay = !!sm.serverReady && !busy;
+  const smSearch = state.serverMusicSearch || defaultServerMusicSearch();
+  const cur = pb ? tracks.find((t) => t.id === pb.trackId) : null;
+
+  let nowTitle = '全服歌单还是空的';
+  let nowSub = '在右侧在线搜歌，或点击「添加本地音乐」把音频加入歌单。';
+  if (tracks.length) {
+    if (!sm.serverRunning) {
+      nowTitle = '全服歌单已就绪';
+      nowSub = '服务器当前未运行；启动服务器后点击播放，所有在线玩家都能听见。';
+    } else if (!sm.serverReady) {
+      nowTitle = '服务器正在启动';
+      nowSub = '等待服务器就绪后即可播放全服音乐。';
+    } else {
+      nowTitle = '全服歌单已就绪';
+      nowSub = '点击播放，所有在线玩家都会听见；支持上一首 / 下一首 / 自动连播。';
+    }
+  }
+  if (cur) {
+    const parts = [cur.artist || '未知歌手', cur.source === 'online' ? serverMusicPlatformName(cur.platform) : '本地音乐', '所有在线玩家可听见'];
+    nowTitle = cur.title || '未知歌曲';
+    nowSub = parts.join(' · ');
+  }
+
+  const elapsed = serverMusicCurrentElapsed();
+  const durationMs = pb ? (Number(pb.durationMs) || 0) : 0;
+  const pct = durationMs > 0 ? Math.min(100, (elapsed / durationMs) * 100) : 0;
+  const packUrl = sm.packUrl || '';
+  const autoBase = `http://${sm.lanIp || '<本机局域网IP>'}:${sm.hostPort || config.port || 25600}`;
+
+  const alerts = [];
+  if (!sm.ffmpeg) {
+    alerts.push('<div class="srvmusic-alert warn"><span>未检测到 ffmpeg：添加本地或在线音乐时无法转换为 Minecraft 能播放的 Ogg 格式。请先安装 ffmpeg（Linux 可执行 <b>sudo apt install ffmpeg</b>，Windows 请把 ffmpeg.exe 放进 PATH）后重试。</span></div>');
+  }
+  if (sm.restartRequired) {
+    alerts.push(`<div class="srvmusic-alert warn"><span>歌单或资源包设置已更新，正在运行的服务器还没加载新的音乐资源包，播放会被拒绝。</span><button class="btn" id="srvmusic-restart" type="button" ${busy ? 'disabled' : ''}>立即重启服务器</button></div>`);
+  }
+  if (tracks.length && !sm.serverRunning) {
+    alerts.push('<div class="srvmusic-alert info"><span>服务器当前未运行。启动服务器时，启动器会自动把歌单打包为资源包并写入服务器配置，开服后即可播放。</span></div>');
+  }
+
+  const trackRows = tracks.map((track, i) => {
+    const active = !!(pb && pb.trackId === track.id);
+    const sourceLabel = track.source === 'online' ? serverMusicPlatformName(track.platform) : '本地音乐';
+    const sub = [track.artist || '未知歌手', sourceLabel].join(' · ');
+    return `<div class="srvmusic-track ${active ? 'active' : ''}">
+      <div class="srvmusic-track-idx">${active ? '<span class="music-eq"><i></i><i></i><i></i></span>' : (i + 1)}</div>
+      <div class="srvmusic-track-main">
+        <div class="music-track-title" title="${esc(track.title || '')}">${esc(track.title || '未知歌曲')}</div>
+        <div class="music-track-sub" title="${esc(sub)}">${esc(sub)}</div>
+      </div>
+      <div class="srvmusic-track-side">
+        <span class="music-badge dim-badge">${esc(sourceLabel)}</span>
+        <span class="music-track-dur">${musicFmtTrackDuration(track.durationMs)}</span>
+        <button class="btn btn-sm music-online-play" type="button" data-srvmusic-track-play="${esc(track.id)}" ${canPlay && !active ? '' : 'disabled'}>${active ? '播放中' : '播放'}</button>
+        <button class="btn btn-sm secondary" type="button" data-srvmusic-track-remove="${esc(track.id)}" ${busy ? 'disabled' : ''}>移除</button>
+      </div>
+    </div>`;
+  }).join('');
+
+  const playlistBody = tracks.length
+    ? `<div class="srvmusic-list" id="srvmusic-list">${trackRows}</div>`
+    : '<div class="music-empty">全服歌单还是空的。<br>点击上方「添加本地音乐」把电脑里的音频转换后加入，或在右侧搜索在线歌曲加入。</div>';
+
+  const addLocalLabel = busy && state.serverMusicBusyKind === 'add-local'
+    ? esc(state.serverMusicBusyLabel || '正在转换…')
+    : '+ 添加本地音乐';
+
+  // 局部重绘（切歌、开关设置、加入歌曲）时保留页面与列表滚动位置，
+  // 避免用户每次点一下就被弹回顶部。
+  const prevBodyScroll = body.scrollTop;
+  const prevList = document.getElementById('srvmusic-list');
+  const prevListScroll = prevList ? prevList.scrollTop : 0;
+  const prevResults = document.getElementById('srvmusic-results');
+  const prevResultsScroll = prevResults ? prevResults.scrollTop : 0;
+
+  const settingsOpen = state.serverMusicSettingsOpen ? 'open' : '';
+  const settingsHtml = `<details class="srvmusic-settings" ${settingsOpen}>
+    <summary>全服音乐设置</summary>
+    <div class="srvmusic-settings-body">
+      <label class="srvmusic-check">
+        <input type="checkbox" id="srvmusic-require-pack" ${config.requirePack ? 'checked' : ''} ${busy ? 'disabled' : ''}>
+        <span><b>强制玩家加载音乐资源包</b><small>开启后，没下载资源包的玩家会被拦在服务器外，确保每个进服的玩家都能听见音乐；关闭后不下载资源包的玩家会听不到声音。</small></span>
+      </label>
+      <label class="srvmusic-check">
+        <input type="checkbox" id="srvmusic-auto-next" ${config.autoNext ? 'checked' : ''} ${busy ? 'disabled' : ''}>
+        <span><b>自动连播</b><small>一首歌播完后自动播放歌单里的下一首；关闭后播完当前歌曲就停止。</small></span>
+      </label>
+      <div>
+        <label class="srvmusic-field-label" for="srvmusic-public-base">玩家下载资源包的地址（对外访问地址）</label>
+        <div class="srvmusic-url-row">
+          <input id="srvmusic-public-base" type="text" value="${esc(config.publicBase || '')}" placeholder="留空自动使用 ${esc(autoBase)}" autocomplete="off" spellcheck="false">
+          <button class="btn secondary" id="srvmusic-save-base" type="button" ${busy ? 'disabled' : ''}>保存</button>
+        </div>
+        <div class="srvmusic-hint">当前资源包地址：${packUrl ? `<span class="srvmusic-url">${esc(packUrl)}</span>` : '歌单为空，添加歌曲后自动生成。'}<br>玩家网络必须能访问这个地址才能下载资源包并听到音乐。同一局域网开服留空即可；外网开服请填写公网 IP 或域名，并把启动器用的端口做端口转发。</div>
+      </div>
+    </div>
+  </details>`;
+
+  body.innerHTML = `<div class="srvmusic">
+    ${alerts.join('')}
+    <div class="srvmusic-player">
+      <div class="srvmusic-now">
+        <div class="srvmusic-kicker">${pb ? '<span class="music-eq"><i></i><i></i><i></i></span> 正在全服播放' : '全服音乐'}</div>
+        <div class="srvmusic-now-title" title="${esc(nowTitle)}">${esc(nowTitle)}</div>
+        <div class="srvmusic-now-sub">${esc(nowSub)}</div>
+        <div class="srvmusic-progress"><div class="srvmusic-progress-bar" data-srvmusic-bar style="width:${pct.toFixed(1)}%"></div></div>
+        <div class="srvmusic-time"><span data-srvmusic-elapsed>${musicFmtClock(elapsed / 1000)}</span><span>/</span><span>${pb ? musicFmtClock(durationMs / 1000) : '00:00'}</span></div>
+      </div>
+      <div class="srvmusic-controls">
+        <button class="btn secondary" id="srvmusic-prev" type="button" ${canPlay && tracks.length ? '' : 'disabled'}>上一首</button>
+        <button class="btn primary-play" id="srvmusic-play" type="button" ${canPlay && tracks.length && !pb ? '' : 'disabled'}>${pb ? '播放中' : '播放全服音乐'}</button>
+        <button class="btn secondary" id="srvmusic-stop" type="button" ${pb && !busy ? '' : 'disabled'}>停止</button>
+        <button class="btn secondary" id="srvmusic-next" type="button" ${canPlay && tracks.length ? '' : 'disabled'}>下一首</button>
+      </div>
+    </div>
+    <div class="srvmusic-grid">
+      <section class="srvmusic-col">
+        <div class="srvmusic-col-head">
+          <h4>全服歌单 <span class="srvmusic-count">${tracks.length} 首</span></h4>
+          <button class="btn secondary" id="srvmusic-add-local" type="button" ${busy || !sm.ffmpeg ? 'disabled' : ''}>${addLocalLabel}</button>
+        </div>
+        <div class="srvmusic-col-sub">${tracks.length
+          ? `玩家进服时会自动下载音乐资源包（${serverMusicFmtBytes(sm.packBytes)}），下载完成后播放全服音乐。`
+          : '支持 mp3 / flac / wav / ogg / m4a / aac / opus 等格式，加入时会自动转换为 Minecraft 可播放的 Ogg。'}</div>
+        ${playlistBody}
+      </section>
+      <section class="srvmusic-col">
+        <div class="srvmusic-col-head">
+          <h4>在线搜歌</h4>
+        </div>
+        <div class="srvmusic-search-row">
+          <select id="srvmusic-platform" class="music-platform-select" title="选择搜索平台">
+            ${MUSIC_PLATFORMS.map((p) => `<option value="${p.id}" ${smSearch.platform === p.id ? 'selected' : ''}>${p.name}</option>`).join('')}
+          </select>
+          <input id="srvmusic-query" class="music-search" type="search" placeholder="输入歌名、歌手或专辑…" value="${esc(smSearch.query || '')}" autocomplete="off">
+          <button class="btn music-online-go" id="srvmusic-search-go" type="button">搜索</button>
+        </div>
+        <div id="srvmusic-results" class="srvmusic-results"></div>
+        <div class="srvmusic-hint">点「加入歌单」后，启动器会下载歌曲并转换成 Ogg 加入全服歌单。网易云风控时会自动回退到酷我 / 酷狗。</div>
+      </section>
+    </div>
+    ${settingsHtml}
+  </div>`;
+
+  bindServerMusic(s, body);
+  body.scrollTop = prevBodyScroll;
+  const nextList = document.getElementById('srvmusic-list');
+  if (nextList) nextList.scrollTop = prevListScroll;
+  const nextResults = document.getElementById('srvmusic-results');
+  if (nextResults) nextResults.scrollTop = prevResultsScroll;
+  startServerMusicTimer();
+}
+
+function paintServerMusicResults() {
+  const sm = state.serverMusicSearch;
+  const go = document.getElementById('srvmusic-search-go');
+  if (go) {
+    go.disabled = !!sm.loading;
+    go.textContent = sm.loading ? '搜索中…' : '搜索';
+  }
+  const box = document.getElementById('srvmusic-results');
+  if (!box) return;
+  const scrollTop = box.scrollTop;
+  if (sm.loading && !sm.results.length) {
+    box.innerHTML = '<div class="music-empty">正在搜索，请稍候…</div>';
+    return;
+  }
+  if (sm.error) {
+    box.innerHTML = `<div class="music-empty">搜索失败：${esc(sm.error)}<br>请检查网络后重试，或换一个平台。</div>`;
+    return;
+  }
+  if (!sm.searched) {
+    box.innerHTML = '<div class="music-empty">正在加载当前平台的热门歌曲，也可以输入歌名 / 歌手 / 专辑搜索。</div>';
+    return;
+  }
+  if (!sm.results.length) {
+    box.innerHTML = `<div class="music-empty">没有搜索到「${esc(String(sm.query || '').trim())}」<br>换个关键词、歌手名，或者换一个平台试试。</div>`;
+    return;
+  }
+  const notice = sm.notice ? `<div class="music-online-notice">${esc(sm.notice)}</div>` : '';
+  box.innerHTML = notice + sm.results.map((song, i) => {
+    const key = `${song.platform}:${song.id}`;
+    const adding = !!sm.adding[key];
+    const sub = [song.artist, song.album].filter(Boolean).join(' · ') || '—';
+    return `<div class="srvmusic-result">
+      <div class="music-online-cover">${song.cover ? `<img src="${esc(song.cover)}" alt="" loading="lazy" />` : musicCoverNoteHtml()}</div>
+      <div class="srvmusic-result-info">
+        <div class="music-track-title" title="${esc(song.title || '')}">${esc(song.title || '未知歌曲')}</div>
+        <div class="music-track-sub" title="${esc(sub)}">${esc(sub)}</div>
+      </div>
+      <div class="srvmusic-result-side">
+        <span class="music-badge dim-badge">${esc(serverMusicPlatformName(song.platform))}</span>
+        <span class="music-track-dur">${musicFmtTrackDuration(song.durationMs)}</span>
+        <button class="btn btn-sm music-online-play srvmusic-add-online" type="button" data-srvmusic-add-online="${i}" ${adding ? 'disabled' : ''}>${adding ? '加入中…' : '加入歌单'}</button>
+      </div>
+    </div>`;
+  }).join('');
+  box.querySelectorAll('[data-srvmusic-add-online]').forEach((btn) => {
+    btn.onclick = () => {
+      const song = sm.results[Number(btn.dataset.srvmusicAddOnline)];
+      if (song) addOnlineSongToServerMusic(song);
+    };
+  });
+  box.querySelectorAll('.music-online-cover img').forEach((img) => {
+    img.onerror = () => {
+      const parent = img.parentElement;
+      if (parent) parent.innerHTML = musicCoverNoteHtml();
+    };
+  });
+  box.scrollTop = scrollTop;
+}
+
+function bindServerMusic(s, body) {
+  const serverId = s.id;
+  const sm = state.serverMusicSearch;
+  const addBtn = document.getElementById('srvmusic-add-local');
+  if (addBtn) addBtn.onclick = () => pickServerMusicFiles();
+  const restartBtn = document.getElementById('srvmusic-restart');
+  if (restartBtn) restartBtn.onclick = () => restartServerForMusic(s);
+  const prevBtn = document.getElementById('srvmusic-prev');
+  if (prevBtn) prevBtn.onclick = () => runServerMusicAction('server_music_prev', { id: serverId }, '', '正在切换…');
+  const nextBtn = document.getElementById('srvmusic-next');
+  if (nextBtn) nextBtn.onclick = () => runServerMusicAction('server_music_next', { id: serverId }, '', '正在切换…');
+  const playBtn = document.getElementById('srvmusic-play');
+  if (playBtn) playBtn.onclick = () => playServerMusicTrack(serverMusicLastPlayableId());
+  const stopBtn = document.getElementById('srvmusic-stop');
+  if (stopBtn) stopBtn.onclick = () => runServerMusicAction('server_music_stop', { id: serverId }, '已停止全服播放', '正在停止…');
+  body.querySelectorAll('[data-srvmusic-track-play]').forEach((btn) => {
+    btn.onclick = () => playServerMusicTrack(btn.dataset.srvmusicTrackPlay);
+  });
+  body.querySelectorAll('[data-srvmusic-track-remove]').forEach((btn) => {
+    btn.onclick = () => removeServerMusicTrack(btn.dataset.srvmusicTrackRemove);
+  });
+
+  const sel = document.getElementById('srvmusic-platform');
+  if (sel) {
+    sel.onchange = () => {
+      sm.platform = sel.value;
+      const q = String(sm.query || '').trim();
+      if (!q || q === MUSIC_HOT_QUERY) {
+        sm.query = MUSIC_HOT_QUERY;
+        const input = document.getElementById('srvmusic-query');
+        if (input) input.value = MUSIC_HOT_QUERY;
+      }
+      searchServerMusic({ force: true });
+    };
+  }
+  const queryInput = document.getElementById('srvmusic-query');
+  if (queryInput) {
+    queryInput.oninput = () => {
+      sm.query = queryInput.value;
+      if (!sm.query.trim() && (sm.searched || sm.error || sm.loading)) {
+        sm.seq += 1;
+        sm.loading = false;
+        sm.searched = false;
+        sm.error = '';
+        sm.notice = '';
+        sm.results = [];
+        paintServerMusicResults();
+      }
+    };
+    queryInput.onkeydown = (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        sm.query = queryInput.value;
+        searchServerMusic({ force: true });
+      }
+    };
+  }
+  const goBtn = document.getElementById('srvmusic-search-go');
+  if (goBtn) {
+    goBtn.onclick = () => {
+      if (queryInput) sm.query = queryInput.value;
+      searchServerMusic({ force: true });
+    };
+  }
+
+  const details = body.querySelector('details.srvmusic-settings');
+  if (details) {
+    details.addEventListener('toggle', () => { state.serverMusicSettingsOpen = details.open; });
+  }
+  const reqPack = document.getElementById('srvmusic-require-pack');
+  if (reqPack) {
+    reqPack.onchange = () => patchServerMusicConfig(
+      { requirePack: reqPack.checked },
+      reqPack.checked ? '已开启强制资源包' : '已关闭强制资源包（未下载资源包的玩家将听不到音乐）',
+    );
+  }
+  const autoNext = document.getElementById('srvmusic-auto-next');
+  if (autoNext) {
+    autoNext.onchange = () => patchServerMusicConfig(
+      { autoNext: autoNext.checked },
+      autoNext.checked ? '已开启自动连播' : '已关闭自动连播',
+    );
+  }
+  const saveBase = document.getElementById('srvmusic-save-base');
+  if (saveBase) {
+    saveBase.onclick = () => {
+      const input = document.getElementById('srvmusic-public-base');
+      const value = input ? input.value.trim() : '';
+      patchServerMusicConfig(
+        { publicBase: value },
+        value ? '已保存对外访问地址' : '已恢复自动使用局域网地址',
+      );
+    };
+  }
+  paintServerMusicResults();
+}
+
+async function searchServerMusic(options = {}) {
+  const sm = state.serverMusicSearch;
+  const serverId = state.serverSelected;
+  if (!serverId) return;
+  const query = String(sm.query || '').trim() || MUSIC_HOT_QUERY;
+  sm.query = query;
+  const queryBox = document.getElementById('srvmusic-query');
+  if (queryBox && !queryBox.value.trim()) queryBox.value = query;
+  if (sm.loading && !options.force) return;
+  const seq = ++sm.seq;
+  sm.loading = true;
+  sm.searched = true;
+  sm.error = '';
+  sm.notice = '';
+  sm.results = [];
+  paintServerMusicResults();
+  try {
+    const results = await call('music_search_online', { platform: sm.platform, query });
+    if (seq !== sm.seq || state.serverMusicSearch !== sm || state.serverSelected !== serverId) return;
+    sm.results = Array.isArray(results) ? results : [];
+    if (sm.platform === 'netease' && sm.results.length
+      && sm.results.every((song) => song && song.platform && song.platform !== 'netease')) {
+      const fb = sm.results[0].platform;
+      const fbName = fb === 'kugou' ? '酷狗音乐' : (fb === 'kuwo' ? '酷我音乐' : fb);
+      sm.notice = `网易云音乐触发风控，已自动切换为${fbName}的搜索结果（可稍后再切回网易云重试）。`;
+    }
+  } catch (err) {
+    if (seq !== sm.seq || state.serverMusicSearch !== sm) return;
+    sm.results = [];
+    sm.error = typeof err === 'string' ? err : (err && err.message) || '搜索失败';
+  } finally {
+    if (seq === sm.seq && state.serverMusicSearch === sm) {
+      sm.loading = false;
+      paintServerMusicResults();
+    }
+  }
+}
+
+async function pickServerMusicFiles() {
+  if (state.serverMusicBusy) return;
+  let paths = [];
+  try {
+    const picked = await invoke('plugin:dialog|open', {
+      options: {
+        multiple: true,
+        directory: false,
+        title: '选择要加入全服歌单的音乐',
+        filters: [{ name: '音频文件', extensions: ['mp3', 'flac', 'wav', 'ogg', 'm4a', 'aac', 'opus', 'wma', 'aiff'] }],
+      },
+    });
+    paths = normalizeDialogPaths(picked);
+  } catch (_) {
+    const manual = window.prompt('无法打开文件选择器，请填写音频文件绝对路径（多个用换行分隔）：');
+    paths = manual ? manual.split(/\r?\n/).map((p) => p.trim()).filter(Boolean) : [];
+  }
+  if (!paths.length) return;
+  await addLocalServerMusicFiles(paths);
+}
+
+async function addLocalServerMusicFiles(paths) {
+  const serverId = state.serverSelected;
+  if (!serverId || state.serverMusicBusy) return;
+  state.serverMusicBusy = true;
+  state.serverMusicBusyKind = 'add-local';
+  state.serverMusicBusyLabel = '正在转换音频…';
+  if (state.view === 'server' && state.serverTab === 'music') renderServerTab();
+  try {
+    const res = await call('server_music_add_local', { id: serverId, paths });
+    if (state.serverSelected === serverId) {
+      if (res && res.state) setServerMusicState(serverId, res.state);
+      const added = Number(res && res.added) || 0;
+      const failed = Array.isArray(res && res.failed) ? res.failed : [];
+      if (added > 0) {
+        let msg = `已添加 ${added} 首到全服歌单`;
+        if (failed.length) msg += `，${failed.length} 首失败`;
+        if (state.serverMusic && state.serverMusic.restartRequired) msg += '；重启服务器后生效';
+        toast(msg, 5200);
+        if (failed.length) {
+          toast(`未添加：${failed.slice(0, 3).join('；')}${failed.length > 3 ? ' 等' : ''}`, 9000);
+        }
+      } else if (failed.length) {
+        toast(`添加失败：${failed.slice(0, 3).join('；')}${failed.length > 3 ? ' 等' : ''}`, 9000);
+      }
+    }
+  } catch (_) { /* call 已提示 */ }
+  finally {
+    if (state.serverSelected === serverId) {
+      state.serverMusicBusy = false;
+      state.serverMusicBusyKind = '';
+      state.serverMusicBusyLabel = '';
+      if (state.view === 'server' && state.serverTab === 'music') renderServerTab();
+    }
+  }
+}
+
+async function addOnlineSongToServerMusic(song) {
+  const serverId = state.serverSelected;
+  const sm = state.serverMusicSearch;
+  if (!serverId || !song || !song.id) return;
+  const key = `${song.platform}:${song.id}`;
+  if (sm.adding[key]) return;
+  sm.adding[key] = true;
+  paintServerMusicResults();
+  try {
+    const next = await call('server_music_add_online', {
+      id: serverId,
+      platform: song.platform,
+      songId: String(song.id),
+      title: String(song.title || ''),
+      artist: String(song.artist || ''),
+      durationMs: Number(song.durationMs) || 0,
+    });
+    if (state.serverSelected === serverId && state.serverMusicSearch === sm) {
+      setServerMusicState(serverId, next);
+      toast(`已加入全服歌单：${song.title || '歌曲'}${next && next.restartRequired ? '（重启服务器后生效）' : ''}`, 4200);
+    }
+  } catch (_) { /* call 已提示 */ }
+  finally {
+    delete sm.adding[key];
+    if (state.serverSelected === serverId && state.view === 'server' && state.serverTab === 'music'
+      && state.serverMusicSearch === sm && !state.serverMusicBusy) {
+      renderServerTab();
+    } else if (state.serverMusicSearch === sm) {
+      paintServerMusicResults();
+    }
+  }
+}
+
+async function runServerMusicAction(cmd, args, okMsg, busyLabel) {
+  const serverId = state.serverSelected;
+  if (!serverId || state.serverMusicBusy) return;
+  state.serverMusicBusy = true;
+  state.serverMusicBusyKind = 'action';
+  state.serverMusicBusyLabel = busyLabel || '处理中…';
+  if (state.view === 'server' && state.serverTab === 'music') renderServerTab();
+  try {
+    const st = await call(cmd, args);
+    if (state.serverSelected === serverId && st) setServerMusicState(serverId, st);
+    if (okMsg) toast(okMsg, 2600);
+  } catch (_) { /* call 已提示 */ }
+  finally {
+    if (state.serverSelected === serverId) {
+      state.serverMusicBusy = false;
+      state.serverMusicBusyKind = '';
+      state.serverMusicBusyLabel = '';
+      if (state.view === 'server' && state.serverTab === 'music') renderServerTab();
+    }
+  }
+}
+
+async function playServerMusicTrack(trackId) {
+  const serverId = state.serverSelected;
+  if (!serverId || state.serverMusicBusy) return;
+  state.serverMusicBusy = true;
+  state.serverMusicBusyKind = 'action';
+  state.serverMusicBusyLabel = '正在播放…';
+  if (state.view === 'server' && state.serverTab === 'music') renderServerTab();
+  try {
+    const st = await call('server_music_play', { id: serverId, trackId: trackId || null });
+    if (state.serverSelected === serverId && st) setServerMusicState(serverId, st);
+  } catch (_) { /* call 已提示 */ }
+  finally {
+    if (state.serverSelected === serverId) {
+      state.serverMusicBusy = false;
+      state.serverMusicBusyKind = '';
+      state.serverMusicBusyLabel = '';
+      if (state.view === 'server' && state.serverTab === 'music') renderServerTab();
+    }
+  }
+}
+
+async function removeServerMusicTrack(trackId) {
+  const serverId = state.serverSelected;
+  const sm = state.serverMusic;
+  const track = sm && (sm.tracks || []).find((t) => t.id === trackId);
+  if (!serverId || !track || state.serverMusicBusy) return;
+  const ok = await askConfirm(
+    '从全服歌单移除？',
+    `将从全服歌单移除「${track.title || '这首歌'}」，正在播放时会立刻停止，所有玩家都听不到这首歌了。`,
+    '移除',
+  );
+  if (!ok || state.serverSelected !== serverId) return;
+  await runServerMusicAction('server_music_remove', { id: serverId, trackId }, `已移除：${track.title || '歌曲'}`, '正在移除…');
+}
+
+async function patchServerMusicConfig(patch, okMsg) {
+  const serverId = state.serverSelected;
+  if (!serverId || state.serverMusicBusy) return;
+  state.serverMusicBusy = true;
+  state.serverMusicBusyKind = 'config';
+  state.serverMusicBusyLabel = '保存中…';
+  if (state.view === 'server' && state.serverTab === 'music') renderServerTab();
+  try {
+    const st = await call('server_music_update_config', { id: serverId, ...patch });
+    if (state.serverSelected === serverId && st) setServerMusicState(serverId, st);
+    if (okMsg) toast(okMsg, 2800);
+  } catch (_) { /* call 已提示 */ }
+  finally {
+    if (state.serverSelected === serverId) {
+      state.serverMusicBusy = false;
+      state.serverMusicBusyKind = '';
+      state.serverMusicBusyLabel = '';
+      if (state.view === 'server' && state.serverTab === 'music') renderServerTab();
+    }
+  }
+}
+
+async function restartServerForMusic(s) {
+  const serverId = s.id;
+  if (state.serverMusicBusy) return;
+  const ok = await askConfirm(
+    '立即重启服务器？',
+    '正在运行的服务器只在启动时读取全服音乐资源包，需要重启一次才能让新歌单生效。服务器里的玩家会被短暂断开。',
+    '立即重启',
+  );
+  if (!ok || state.serverSelected !== serverId) return;
+  state.serverMusicBusy = true;
+  state.serverMusicBusyKind = 'restart';
+  state.serverMusicBusyLabel = '正在重启…';
+  if (state.view === 'server' && state.serverTab === 'music') renderServerTab();
+  try {
+    await call('stop_server', { id: serverId });
+    const status = await call('start_server', { id: serverId });
+    if (state.serverSelected === serverId) {
+      state.serverStatus = status;
+      const item = serverById(serverId);
+      if (item) item.status = status;
+      state.serverWasReady = !!(status && status.ready);
+      updateServerStatusUi();
+      loadServerConsole(serverId).catch(() => {});
+      startServerPolling();
+    }
+    toast('服务器正在重启，等待就绪后即可播放全服音乐…', 4200);
+    try {
+      const st = await call('server_music_state', { id: serverId });
+      if (state.serverSelected === serverId) setServerMusicState(serverId, st);
+    } catch (_) { /* 稍后刷新状态 */ }
+  } catch (_) { /* call 已提示 */ }
+  finally {
+    if (state.serverSelected === serverId) {
+      state.serverMusicBusy = false;
+      state.serverMusicBusyKind = '';
+      state.serverMusicBusyLabel = '';
+      if (state.view === 'server' && state.serverTab === 'music') renderServerTab();
+    }
+  }
 }
 
 /* ---------------- 服务器 AI 修复 ---------------- */
@@ -9961,7 +10700,7 @@ function setAppMode(mode) {
 }
 
 function updateModeVersion() {
-  const v = String(state.launcherVersion || '0.15.4').replace(/^v/i, '');
+  const v = String(state.launcherVersion || '0.15.5').replace(/^v/i, '');
   const title = document.querySelector('.status-bar .app-title');
   if (title) title.textContent = `MC Weather Launcher v${v}`;
   const el = document.getElementById('mode-version');
@@ -11661,6 +12400,13 @@ async function init() {
       } else if (!status.running && p.exitCode != null && p.exitCode !== 0) {
         toast(`服务器进程已退出（退出码 ${p.exitCode}），请查看控制台日志`, 6000);
       }
+      if (state.view === 'server' && state.serverTab === 'music') refreshServerMusicState(p.id);
+    }).catch(() => {});
+    tauriEvent.listen('server-music-state', (e) => {
+      const p = (e && e.payload) || {};
+      if (!p.id || p.id !== state.serverSelected) return;
+      setServerMusicState(p.id, p.state);
+      if (state.view === 'server' && state.serverTab === 'music' && !state.serverMusicBusy) renderServerTab();
     }).catch(() => {});
     tauriEvent.listen('server-progress', (e) => {
       const p = (e && e.payload) || {};

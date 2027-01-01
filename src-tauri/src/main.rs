@@ -46,6 +46,7 @@ mod diag_log;
 mod instances;
 mod secret;
 mod server;
+mod server_music;
 mod system;
 mod update;
 mod verify_cache;
@@ -238,6 +239,15 @@ pub fn run() {
             server::delete_server_file,
             server::import_server_files,
             server::open_server_folder,
+            server_music::server_music_state,
+            server_music::server_music_add_local,
+            server_music::server_music_add_online,
+            server_music::server_music_remove,
+            server_music::server_music_update_config,
+            server_music::server_music_play,
+            server_music::server_music_stop,
+            server_music::server_music_next,
+            server_music::server_music_prev,
             server_ai::server_ai_context,
             server_ai::server_ai_chat,
             // 录屏

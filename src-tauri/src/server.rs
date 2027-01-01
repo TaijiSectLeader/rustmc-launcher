@@ -1561,6 +1561,7 @@ fn spawn_monitor(
             let intentional = proc.stopping.load(Ordering::SeqCst);
             let was_ready = proc.ready.load(Ordering::SeqCst);
             proc.alive.store(false, Ordering::SeqCst);
+            crate::server_music::on_server_stopped(&id);
             if let Ok(mut stdin) = proc.stdin.lock() {
                 stdin.take();
             }
@@ -1659,6 +1660,8 @@ async fn start_server_inner(
     if managed_map(&manager, &id)?.is_some_and(|p| p.alive.load(Ordering::SeqCst)) {
         return Ok(status_for(managed_map(&manager, &id)?.as_ref()));
     }
+    // 全服音乐：在服务端进程读取 server.properties 之前，准备好资源包并写入资源包地址。
+    crate::server_music::prepare_for_start(&id, &dir)?;
     if !server.eula || !eula_accepted(&dir) {
         return Err("请先在服务器设置里同意 Minecraft EULA".into());
     }
@@ -1798,6 +1801,7 @@ pub async fn stop_server(id: String, manager: State<'_, ServerManager>) -> Resul
     if !proc.alive.load(Ordering::SeqCst) {
         return Ok(());
     }
+    crate::server_music::on_server_stopped(&id);
     proc.stopping.store(true, Ordering::SeqCst);
     if let Ok(mut stdin) = proc.stdin.lock()
         && let Some(stdin) = stdin.as_mut()
@@ -1827,6 +1831,7 @@ pub async fn kill_server(id: String, manager: State<'_, ServerManager>) -> Resul
     let Some(proc) = managed(&manager, &id)? else {
         return Ok(());
     };
+    crate::server_music::on_server_stopped(&id);
     proc.stopping.store(true, Ordering::SeqCst);
     if let Ok(mut child) = proc.child.lock() {
         let _ = child.kill();
@@ -1851,6 +1856,21 @@ pub fn send_server_command(
     let command = command.trim();
     if command.is_empty() {
         return Ok(());
+    }
+    write_server_command(&proc, command)
+}
+
+/// 供其他模块（服务器全服音乐）向运行中的服务器发送控制台命令。
+pub(crate) fn send_command_for(
+    manager: &ServerManager,
+    id: &str,
+    command: &str,
+) -> Result<(), String> {
+    let Some(proc) = managed(manager, id)? else {
+        return Err("服务器没有在运行".into());
+    };
+    if !proc.alive.load(Ordering::SeqCst) {
+        return Err("服务器没有在运行".into());
     }
     write_server_command(&proc, command)
 }
@@ -2454,7 +2474,12 @@ pub fn get_server_properties(id: String) -> Result<Vec<ServerProperty>, String> 
         .collect())
 }
 
-fn merge_properties(dir: &Path, values: &BTreeMap<String, String>) -> Result<(), String> {
+/// 更新 server.properties：保留注释和原有顺序，替换传入键，删除 remove_keys 中的键。
+pub(crate) fn patch_properties(
+    dir: &Path,
+    values: &BTreeMap<String, String>,
+    remove_keys: &[String],
+) -> Result<(), String> {
     let path = dir.join("server.properties");
     let text = fs::read_to_string(&path).unwrap_or_default();
     let mut remaining = values.clone();
@@ -2465,11 +2490,15 @@ fn merge_properties(dir: &Path, values: &BTreeMap<String, String>) -> Result<(),
             lines.push(line.to_string());
             continue;
         }
-        if let Some((key, _)) = trimmed.split_once('=')
-            && let Some(value) = remaining.remove(key.trim())
-        {
-            lines.push(format!("{}={}", key.trim(), value));
-            continue;
+        if let Some((key, _)) = trimmed.split_once('=') {
+            let key = key.trim();
+            if remove_keys.iter().any(|k| k == key) {
+                continue;
+            }
+            if let Some(value) = remaining.remove(key) {
+                lines.push(format!("{key}={value}"));
+                continue;
+            }
         }
         lines.push(line.to_string());
     }
@@ -2478,6 +2507,10 @@ fn merge_properties(dir: &Path, values: &BTreeMap<String, String>) -> Result<(),
     }
     fs::write(&path, lines.join("\n") + "\n")
         .map_err(|e| format!("保存 server.properties 失败：{e}"))
+}
+
+fn merge_properties(dir: &Path, values: &BTreeMap<String, String>) -> Result<(), String> {
+    patch_properties(dir, values, &[])
 }
 
 /// 保存 server.properties：保留注释和原有顺序，只替换传入的键，缺失的追加到末尾。
