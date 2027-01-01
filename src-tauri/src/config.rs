@@ -85,7 +85,7 @@ fn default_optimize_gc() -> String {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            download_threads: 4,
+            download_threads: 8,
             // 0 表示旧配置没有这两个字段，读取时回落到 download_threads。
             download_file_threads: 0,
             download_task_threads: 0,
@@ -120,11 +120,10 @@ impl AppConfig {
     /// 旧版只有一个下载线程数；升级时把它作为两个新设置的初始值，
     /// 但最多取 8。否则旧配置里的 256 会变成 256×256 个并发连接。
     fn legacy_threads(&self) -> u32 {
-        if self.download_threads == 0 {
-            4
-        } else {
-            self.download_threads.min(8)
-        }
+        // 旧版默认 4 路在资源多时明显偏慢；升级到新设置体系时统一提升到 8。
+        // 新配置里显式保存的 `download_file_threads` / `download_task_threads`
+        // 仍然按用户选择生效。
+        8
     }
 
     /// 单个文件内部的分片线程数（1–256）。
@@ -333,6 +332,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(cfg.file_threads(), crate::download::MAX_THREADS);
-        assert_eq!(cfg.task_threads(), 4);
+        // 旧版回落到 download_threads 的默认值已从 4 提升到 8。
+        assert_eq!(cfg.task_threads(), 8);
     }
 }

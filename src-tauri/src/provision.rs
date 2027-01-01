@@ -273,28 +273,38 @@ struct Job {
 /// 校验不一致时回退官方源，用户不需要手动切源。
 async fn run_job(client: &reqwest::Client, job: Job, file_threads: usize) -> Result<(), String> {
     let mut last_err = String::new();
+    let mut candidates: Vec<String> = Vec::new();
     for raw in &job.urls {
         for url in crate::mirror::resource_urls(raw) {
-            let from_mirror = url.starts_with(crate::mirror::BMCLAPI);
-            match crate::download::fetch_to_file(
-                client,
-                &url,
-                &job.dest,
-                &job.sha1,
-                job.size,
-                file_threads,
-            )
-            .await
-            {
-                Ok(()) => return Ok(()),
-                Err(e) => {
-                    if from_mirror {
-                        // 镜像 429 / 连接被重置 / 超时后不要每个文件都再等三次；
-                        // 接下来两分钟优先官方源，避免整个安装被镜像拖死。
-                        crate::mirror::mark_mirror_failure();
-                    }
-                    last_err = e;
+            if !candidates.contains(&url) {
+                candidates.push(url);
+            }
+        }
+    }
+    let candidate_count = candidates.len();
+    for (idx, url) in candidates.iter().enumerate() {
+        let from_mirror = url.starts_with(crate::mirror::BMCLAPI);
+        // 镜像等非最后候选只快速尝试 1 次，失败立刻换官方源；最后一个候选重试 3 次。
+        let attempts = if idx + 1 < candidate_count { 1 } else { 3 };
+        match crate::download::fetch_to_file_tries(
+            client,
+            url,
+            &job.dest,
+            &job.sha1,
+            job.size,
+            file_threads,
+            attempts,
+        )
+        .await
+        {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                if from_mirror {
+                    // 镜像 429 / 连接被重置 / 超时后不要每个文件都再等三次；
+                    // 短暂优先官方源，避免整个安装被镜像拖死。
+                    crate::mirror::mark_mirror_failure();
                 }
+                last_err = e;
             }
         }
     }
@@ -337,9 +347,19 @@ async fn run_jobs(
     } else {
         0
     };
-    let task_threads = if average_size <= 2 * 1024 * 1024 && total >= 200 {
-        configured_threads.max(32)
-    } else if average_size <= 2 * 1024 * 1024 && total >= 50 {
+    // 大文件数量不多时也适当提高文件并发；大量小资源（几百到几千个）直接
+    // 拉满到 64 路，像 HMCL 一样把 HTTP 往返延迟藏起来。
+    let task_threads = if average_size <= 2 * 1024 * 1024 {
+        if total >= 120 {
+            configured_threads.max(64)
+        } else if total >= 40 {
+            configured_threads.max(32)
+        } else if total >= 12 {
+            configured_threads.max(16)
+        } else {
+            configured_threads
+        }
+    } else if total >= 12 {
         configured_threads.max(16)
     } else {
         configured_threads
@@ -863,6 +883,8 @@ pub async fn provision_with_session(
     detail = resolve_inheritance_at(detail, &meta.base_root())?;
 
     let client = crate::download::http_client()?;
+    // 安装/补全依赖前先自动测速选源（缓存 180 秒，不会重复探测）。
+    crate::mirror::auto_select_source(&client).await;
 
     let lib_root = meta.libraries_root();
     let assets_root = meta.assets_root();

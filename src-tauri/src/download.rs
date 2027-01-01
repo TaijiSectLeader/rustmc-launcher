@@ -40,6 +40,12 @@ pub fn http_client() -> Result<reqwest::Client, String> {
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(20))
         .pool_idle_timeout(Duration::from_secs(90))
+        // 支持 HTTP/2 多路复用：几十个小资源可以共用一条 TLS 连接，
+        // 避免每个文件都重新握手，镜像线路波动时也更快回退。
+        .http2_adaptive_window(true)
+        .gzip(true)
+        .tcp_keepalive(Duration::from_secs(60))
+        .pool_max_idle_per_host(64)
         .build()
         .map_err(|e| format!("创建下载客户端失败：{e}"))
 }
@@ -174,9 +180,14 @@ async fn download_stream_once(
 
 /// 单连接流式下载。CDN / 代理偶尔会在传输中途断开，这里整体重试 3 次，
 /// 每次重新创建 `.part`，避免把半截文件当成完整文件。
-async fn download_stream(client: &reqwest::Client, url: &str, part: &Path) -> Result<(), String> {
+async fn download_stream(
+    client: &reqwest::Client,
+    url: &str,
+    part: &Path,
+    attempts: u32,
+) -> Result<(), String> {
     let mut last_err = String::new();
-    for attempt in 0..3 {
+    for attempt in 0..attempts {
         if crate::cancel::cancelled() {
             let _ = fs::remove_file(part);
             return Err(crate::cancel::CANCELED.to_string());
@@ -189,13 +200,13 @@ async fn download_stream(client: &reqwest::Client, url: &str, part: &Path) -> Re
                 if crate::cancel::is_cancel_error(&last_err) {
                     return Err(last_err);
                 }
-                if attempt < 2 {
-                    tokio::time::sleep(std::time::Duration::from_millis(500 * (attempt + 1))).await;
+                if attempt + 1 < attempts {
+                    tokio::time::sleep(std::time::Duration::from_millis(300 * (attempt as u64 + 1))).await;
                 }
             }
         }
     }
-    Err(format!("下载失败（已重试 3 次）：{last_err}"))
+    Err(format!("下载失败（已重试 {attempts} 次）：{last_err}"))
 }
 
 /// 下载一个字节区间到指定分片文件，失败重试若干次。
@@ -205,10 +216,11 @@ async fn download_segment(
     start: u64,
     end: u64,
     part: PathBuf,
+    attempts: u32,
 ) -> Result<(), String> {
     let want = end - start + 1;
     let mut last_err = String::new();
-    for attempt in 0..3 {
+    for attempt in 0..attempts {
         if crate::cancel::cancelled() {
             let _ = fs::remove_file(&part);
             return Err(crate::cancel::CANCELED.to_string());
@@ -251,11 +263,13 @@ async fn download_segment(
                     return Err(last_err);
                 }
                 // 简单退避，避免瞬时故障直接失败。
-                tokio::time::sleep(std::time::Duration::from_millis(300 * (attempt + 1))).await;
+                if attempt + 1 < attempts {
+                    tokio::time::sleep(std::time::Duration::from_millis(200 * (attempt as u64 + 1))).await;
+                }
             }
         }
     }
-    Err(format!("分片下载失败（已重试 3 次）：{last_err}"))
+    Err(format!("分片下载失败（已重试 {attempts} 次）：{last_err}"))
 }
 
 /// 按顺序把分片合并为完整文件。
@@ -348,6 +362,22 @@ pub async fn fetch_to_file(
     expected_size: u64,
     threads: usize,
 ) -> Result<(), String> {
+    fetch_to_file_tries(client, url, dest, expected_sha1, expected_size, threads, 3).await
+}
+
+/// 与 `fetch_to_file` 相同，但允许指定单次尝试次数。
+///
+/// `fetch_to_file_any` / `run_job` 用它让“备用源”只快速试一次就切换，
+/// 避免镜像线路挂起时每个文件都在坏线路上等待三次重试。
+pub(crate) async fn fetch_to_file_tries(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    expected_sha1: &str,
+    expected_size: u64,
+    threads: usize,
+    attempts: u32,
+) -> Result<(), String> {
     crate::cancel::check()?;
     if file_ok(dest, expected_sha1, expected_size) {
         return Ok(());
@@ -385,7 +415,7 @@ pub async fn fetch_to_file(
 
     let tmp = dest.with_extension("part");
     if segs <= 1 {
-        download_stream(client, url, &tmp).await?;
+        download_stream(client, url, &tmp, attempts).await?;
         return finalize(&tmp, dest, expected_sha1, size);
     }
 
@@ -407,7 +437,7 @@ pub async fn fetch_to_file(
     let mut stream = futures::stream::iter(tasks.into_iter().map(|(start, end, part)| {
         let client = client.clone();
         let url = url.to_string();
-        async move { download_segment(&client, &url, start, end, part).await }
+        async move { download_segment(&client, &url, start, end, part, attempts).await }
     }))
     .buffer_unordered(clamp_threads(threads));
 
@@ -475,7 +505,8 @@ pub async fn fetch_to_file_any(
     let temp_dest = temp_dir.join(file_name);
 
     let mut last_err = String::new();
-    for url in urls {
+    let candidate_count = urls.len();
+    for (idx, url) in urls.iter().enumerate() {
         if crate::cancel::cancelled() {
             let _ = fs::remove_dir_all(&temp_dir);
             return Err(crate::cancel::CANCELED.to_string());
@@ -486,13 +517,17 @@ pub async fn fetch_to_file_any(
                 let _ = fs::remove_file(entry.path());
             }
         }
-        match fetch_to_file(
+        // 非最后一个候选（通常是镜像）只快速尝试 1 次；失败立刻换下一个源。
+        // 最后一个候选保留 3 次重试，保证偶发断流仍能下载成功。
+        let attempts = if idx + 1 < candidate_count { 1 } else { 3 };
+        match fetch_to_file_tries(
             client,
             url,
             &temp_dest,
             expected_sha1,
             expected_size,
             threads,
+            attempts,
         )
         .await
         {

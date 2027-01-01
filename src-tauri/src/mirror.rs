@@ -4,10 +4,18 @@
 //! Fabric / Quilt 等加载器 Maven 不强行套镜像，避免镜像没有同步时反而更慢。
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// BMCLAPI 主站。
 pub const BMCLAPI: &str = "https://bmclapi2.bangbang93.com";
+
+/// 自动测速用的小资源（`minecraft/sounds/mob/chicken/step1.ogg`，3702 字节）。
+/// 资源对象按哈希永久保存在官方 CDN 和 BMCLAPI 上，适合用来实测两条线路。
+const PROBE_ASSET_HASH: &str = "e0f0ba416a5744036e11bb6a5fc5ac4b8c461873";
+const PROBE_ASSET_SIZE: usize = 3702;
+const OFFICIAL_ASSETS: &str = "https://resources.download.minecraft.net";
+/// 自动测速结果保持多久（秒）。期间新开的安装直接复用结果，不再重复探测。
+const AUTO_PROBE_TTL: u64 = 180;
 
 /// 缓存镜像开关，避免每下载一个资源文件都读一次 launcher.json。
 /// 保存设置时由 `config::save` 主动刷新。
@@ -19,6 +27,12 @@ fn prefer_cell() -> &'static std::sync::atomic::AtomicBool {
 /// 镜像临时不可用时，接下来这段时间直接走官方源。
 /// 只影响下载顺序，不改变用户的 `prefer_bmclapi` 设置。
 static MIRROR_BAD_UNTIL: AtomicU64 = AtomicU64::new(0);
+/// 自动测速判定官方源更快时，到该时间戳之前优先官方源。
+static AUTO_OFFICIAL_UNTIL: AtomicU64 = AtomicU64::new(0);
+/// 上次自动测速完成的时间。
+static AUTO_PROBED_AT: AtomicU64 = AtomicU64::new(0);
+/// 串行化并发触发的测速，避免一次安装里同时发出多轮探测请求。
+static PROBE_GATE: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
 
 fn now_secs() -> u64 {
     SystemTime::now()
@@ -33,12 +47,79 @@ pub fn prefer_mirror() -> bool {
 }
 
 /// 镜像最近一次下载失败：短暂跳过镜像，避免几千个文件逐个重试镜像。
+/// 只跳过 45 秒，镜像恢复后能较快重新用回国内线路。
 pub fn mark_mirror_failure() {
-    MIRROR_BAD_UNTIL.store(now_secs().saturating_add(120), Ordering::Relaxed);
+    MIRROR_BAD_UNTIL.store(now_secs().saturating_add(45), Ordering::Relaxed);
 }
 
 fn mirror_available() -> bool {
     MIRROR_BAD_UNTIL.load(Ordering::Relaxed) <= now_secs()
+}
+
+fn auto_official() -> bool {
+    AUTO_OFFICIAL_UNTIL.load(Ordering::Relaxed) > now_secs()
+}
+
+async fn probe_asset(client: &reqwest::Client, url: &str) -> Result<(), String> {
+    let resp = client
+        .get(url)
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    if bytes.len() != PROBE_ASSET_SIZE {
+        return Err(format!("探测资源长度异常：{}", bytes.len()));
+    }
+    Ok(())
+}
+
+/// 像 HMCL 的“自动选择下载源”一样，在安装前同时测 BMCLAPI 与官方资源 CDN
+/// 的实际下载速度，谁先成功取回探测资源就优先用谁。
+///
+/// 结果缓存 180 秒；用户关闭了 `prefer_bmclapi` 时直接使用官方源，不探测。
+pub async fn auto_select_source(client: &reqwest::Client) {
+    if !prefer_mirror() {
+        return;
+    }
+    let now = now_secs();
+    let probed = AUTO_PROBED_AT.load(Ordering::Relaxed);
+    if probed > 0 && now.saturating_sub(probed) < AUTO_PROBE_TTL {
+        return;
+    }
+    let gate = PROBE_GATE.get_or_init(|| tokio::sync::Mutex::new(()));
+    let _guard = gate.lock().await;
+    let now = now_secs();
+    let probed = AUTO_PROBED_AT.load(Ordering::Relaxed);
+    if probed > 0 && now.saturating_sub(probed) < AUTO_PROBE_TTL {
+        return;
+    }
+    let rel = format!("{}/{}/{}", &PROBE_ASSET_HASH[..2], PROBE_ASSET_HASH, PROBE_ASSET_HASH);
+    let mirror_url = format!("{BMCLAPI}/assets/{rel}");
+    let official_url = format!("{OFFICIAL_ASSETS}/{rel}");
+    let mirror_f = probe_asset(client, &mirror_url);
+    let official_f = probe_asset(client, &official_url);
+    tokio::pin!(mirror_f);
+    tokio::pin!(official_f);
+    let winner: Option<bool> = tokio::select! {
+        r = &mut mirror_f => match r {
+            Ok(()) => Some(false),
+            Err(_) => official_f.await.ok().map(|_| true),
+        },
+        r = &mut official_f => match r {
+            Ok(()) => Some(true),
+            Err(_) => mirror_f.await.ok().map(|_| false),
+        },
+    };
+    match winner {
+        Some(true) => AUTO_OFFICIAL_UNTIL.store(now.saturating_add(AUTO_PROBE_TTL), Ordering::Relaxed),
+        Some(false) => AUTO_OFFICIAL_UNTIL.store(0, Ordering::Relaxed),
+        None => {}
+    }
+    AUTO_PROBED_AT.store(now, Ordering::Relaxed);
 }
 
 /// 设置页保存后刷新镜像开关缓存。
@@ -49,7 +130,7 @@ pub fn set_prefer_mirror(value: bool) {
 /// 按“优先源 → 备用源”的顺序返回候选 URL，并去重。
 fn order(primary: String, fallback: Option<String>) -> Vec<String> {
     let mut out = Vec::new();
-    if prefer_mirror() && mirror_available() {
+    if prefer_mirror() && mirror_available() && !auto_official() {
         out.push(primary);
         if let Some(f) = fallback {
             out.push(f);

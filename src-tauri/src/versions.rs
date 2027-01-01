@@ -269,48 +269,102 @@ struct DownloadArtifact {
     sha1: String,
 }
 
-/// 拉版本清单：优先 BMCLAPI，失败或内容不完整时回退官方。
-async fn fetch_manifest_with_mirror(client: &reqwest::Client) -> Result<ManifestResponse, String> {
-    let mut last_err = String::new();
-    for url in crate::mirror::manifest_urls() {
-        match client.get(&url).send().await {
-            Ok(resp) => match resp.json::<ManifestResponse>().await {
-                Ok(manifest) if !manifest.versions.is_empty() => return Ok(manifest),
-                Ok(_) => last_err = format!("清单为空：{url}"),
-                Err(e) => last_err = format!("清单解析失败 {url}：{e}"),
-            },
-            Err(e) => last_err = format!("清单请求失败 {url}：{e}"),
-        }
+async fn fetch_manifest_url(client: &reqwest::Client, url: &str) -> Result<ManifestResponse, String> {
+    let resp = client
+        .get(url)
+        .timeout(std::time::Duration::from_secs(8))
+        .send()
+        .await
+        .map_err(|e| format!("清单请求失败 {url}：{e}"))?;
+    let manifest = resp
+        .json::<ManifestResponse>()
+        .await
+        .map_err(|e| format!("清单解析失败 {url}：{e}"))?;
+    if manifest.versions.is_empty() {
+        return Err(format!("清单为空：{url}"));
     }
-    Err(last_err)
+    Ok(manifest)
 }
 
-/// 拉某个版本的 JSON：优先 BMCLAPI，失败或缺少 client 下载项时回退官方。
+/// 拉版本清单：镜像与官方同时请求，谁先返回完整清单就用谁，避免镜像挂起时
+/// 干等数秒甚至几十秒。
+async fn fetch_manifest_with_mirror(client: &reqwest::Client) -> Result<ManifestResponse, String> {
+    let urls = crate::mirror::manifest_urls();
+    if urls.len() <= 1 {
+        return fetch_manifest_url(client, &urls[0]).await;
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::channel(urls.len());
+    for url in urls {
+        let tx = tx.clone();
+        let client = client.clone();
+        tokio::spawn(async move {
+            let result = fetch_manifest_url(&client, &url).await;
+            let _ = tx.send(result).await;
+        });
+    }
+    drop(tx);
+    let mut errors = Vec::new();
+    while let Some(result) = rx.recv().await {
+        match result {
+            Ok(manifest) => return Ok(manifest),
+            Err(e) => errors.push(e),
+        }
+    }
+    Err(errors.join("；"))
+}
+
+async fn fetch_version_json_url(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<(String, VersionJson), String> {
+    let resp = client
+        .get(url)
+        .timeout(std::time::Duration::from_secs(8))
+        .send()
+        .await
+        .map_err(|e| format!("版本 JSON 请求失败 {url}：{e}"))?
+        .error_for_status()
+        .map_err(|e| format!("版本 JSON 请求失败 {url}：{e}"))?;
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("版本 JSON 读取失败 {url}：{e}"))?;
+    let vjson = serde_json::from_str::<VersionJson>(&text)
+        .map_err(|e| format!("版本 JSON 解析失败 {url}：{e}"))?;
+    if !vjson.downloads.contains_key("client") {
+        return Err(format!("版本 JSON 缺少 client：{url}"));
+    }
+    Ok((text, vjson))
+}
+
+/// 拉某个版本的 JSON：镜像与官方同时请求，谁先返回可用的版本 JSON 就用谁。
 async fn fetch_version_json_with_mirror(
     client: &reqwest::Client,
     version_id: &str,
     official_url: &str,
 ) -> Result<(String, VersionJson), String> {
-    let mut last_err = String::new();
-    for url in crate::mirror::version_json_urls(version_id, official_url) {
-        match client.get(&url).send().await {
-            Ok(resp) => match resp.error_for_status() {
-                Ok(resp) => match resp.text().await {
-                    Ok(text) => match serde_json::from_str::<VersionJson>(&text) {
-                        Ok(vjson) if vjson.downloads.contains_key("client") => {
-                            return Ok((text, vjson));
-                        }
-                        Ok(_) => last_err = format!("版本 JSON 缺少 client：{url}"),
-                        Err(e) => last_err = format!("版本 JSON 解析失败 {url}：{e}"),
-                    },
-                    Err(e) => last_err = format!("版本 JSON 读取失败 {url}：{e}"),
-                },
-                Err(e) => last_err = format!("版本 JSON 请求失败 {url}：{e}"),
-            },
-            Err(e) => last_err = format!("版本 JSON 请求失败 {url}：{e}"),
+    let urls = crate::mirror::version_json_urls(version_id, official_url);
+    if urls.len() <= 1 {
+        return fetch_version_json_url(client, &urls[0]).await;
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::channel(urls.len());
+    for url in urls {
+        let tx = tx.clone();
+        let client = client.clone();
+        tokio::spawn(async move {
+            let result = fetch_version_json_url(&client, &url).await;
+            let _ = tx.send(result).await;
+        });
+    }
+    drop(tx);
+    let mut errors = Vec::new();
+    while let Some(result) = rx.recv().await {
+        match result {
+            Ok(data) => return Ok(data),
+            Err(e) => errors.push(e),
         }
     }
-    Err(last_err)
+    Err(errors.join("；"))
 }
 
 /// Windows 下不能用作文件夹名的保留设备名。
@@ -444,7 +498,11 @@ pub async fn ensure_vanilla_base(
         &format!("Minecraft {mc_version}"),
     );
     let client = crate::download::http_client()?;
-    let manifest = fetch_manifest_with_mirror(&client).await?;
+    let (_, manifest) = tokio::join!(
+        crate::mirror::auto_select_source(&client),
+        fetch_manifest_with_mirror(&client)
+    );
+    let manifest = manifest?;
     let item = manifest
         .versions
         .into_iter()
@@ -472,7 +530,7 @@ pub async fn ensure_vanilla_base(
             &jar_path,
             &client_jar.sha1,
             client_jar.size,
-            crate::config::load().file_threads(),
+            crate::config::load().file_threads().max(16),
         )
         .await
         .map_err(|e| format!("下载原版客户端失败：{e}"))?;
@@ -546,8 +604,12 @@ pub async fn download_version_named(
         return Ok(meta.local);
     }
 
-    // 1. 从清单找到该版本的 JSON 地址。
-    let manifest = fetch_manifest_with_mirror(&client).await?;
+    // 1. 同时做下载源测速和清单拉取，找到该版本的 JSON 地址。
+    let (_, manifest) = tokio::join!(
+        crate::mirror::auto_select_source(&client),
+        fetch_manifest_with_mirror(&client)
+    );
+    let manifest = manifest?;
     let item = manifest
         .versions
         .into_iter()
@@ -580,7 +642,7 @@ pub async fn download_version_named(
         );
     }
     // 客户端 jar 体积较大，走多线程分片下载（线程数取自设置）。
-    let threads = crate::config::load().file_threads();
+    let threads = crate::config::load().file_threads().max(16);
     crate::download::fetch_to_file_any(
         &client,
         &crate::mirror::client_jar_urls(&mc_version, &client_jar.url),
@@ -817,4 +879,5 @@ mod tests {
             assert!(validate_instance_name(bad).is_err(), "应拒绝：{bad:?}");
         }
     }
+
 }
