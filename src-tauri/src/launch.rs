@@ -1,6 +1,8 @@
 //! 游戏启动：选取 Java、供给依赖、组装参数并拉起进程。
 
 use std::collections::HashSet;
+use std::fs;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
@@ -36,6 +38,68 @@ fn unmark_instance_running(version_id: &str) {
     if let Ok(mut set) = running_set().lock() {
         set.remove(version_id);
     }
+}
+
+/// 轻量监控程序重新拉起启动器时传入的退出报告路径。
+static PENDING_EXIT_REPORT: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+fn pending_report_cell() -> &'static Mutex<Option<PathBuf>> {
+    PENDING_EXIT_REPORT.get_or_init(|| Mutex::new(None))
+}
+
+/// 启动器启动时记下 `--game-exit-report` 指定的异常退出报告。
+pub fn set_pending_game_exit_report(path: PathBuf) {
+    if let Ok(mut cell) = pending_report_cell().lock() {
+        *cell = Some(path);
+    }
+}
+
+/// 前端初始化完成后拉取一次：如果本次启动是监控程序因游戏异常退出而重新拉起的，
+/// 读取日志做可读化诊断并返回给前端弹窗；正常打开启动器时返回 None。
+#[tauri::command]
+pub fn take_pending_game_exit() -> Result<Option<serde_json::Value>, String> {
+    let path = pending_report_cell()
+        .lock()
+        .ok()
+        .and_then(|mut cell| cell.take());
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(_) => {
+            let _ = fs::remove_file(&path);
+            return Ok(None);
+        }
+    };
+    let _ = fs::remove_file(&path);
+    let report: crate::game_monitor::PendingExitReport =
+        serde_json::from_str(&text).map_err(|e| format!("退出报告解析失败：{e}"))?;
+    let log = crate::diagnose::read_log_tail(std::path::Path::new(&report.run_dir));
+    let code = report.code.unwrap_or(-1);
+    let diagnosis = crate::diagnose::diagnose_with_context(
+        &log,
+        Some(code),
+        &crate::diagnose::DiagnoseContext {
+            required_java: report.required_java,
+            current_java: report.java_major,
+        },
+    );
+    Ok(Some(serde_json::json!({
+        "versionId": report.version_id,
+        "code": code,
+        "diagnosis": diagnosis,
+        "fromMonitor": true,
+    })))
+}
+
+/// 启动结果：没有服务器运行时前端据此关闭启动器。
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchResult {
+    pub close_launcher: bool,
+    pub monitor_started: bool,
+    pub monitor_pid: Option<u32>,
 }
 
 /// HMCL 风格「快速进入」：把 `--quickPlaySingleplayer` 等参数追加到游戏参数末尾。
@@ -150,10 +214,11 @@ fn emit_launch_stage(app: &tauri::AppHandle, stage: &str, detail: &str) {
 #[tauri::command]
 pub async fn launch_version(
     app: tauri::AppHandle,
+    manager: tauri::State<'_, crate::server::ServerManager>,
     version_id: String,
     account_id: String,
     options: LaunchOptions,
-) -> Result<(), String> {
+) -> Result<LaunchResult, String> {
     crate::diag_log::write(&format!(
         "[launch] 收到启动请求 version={version_id} account={account_id}"
     ));
@@ -316,6 +381,110 @@ pub async fn launch_version(
         cmd.get_args().count(),
         meta.run_dir().display()
     ));
+    let server_running = manager.any_running();
+    if !server_running {
+        // 没有托管服务器在运行：交给独立的轻量监控程序拉起并看护游戏进程，
+        // 确认游戏已经被拉起后关闭启动器；游戏正常退出监控程序自行退出，
+        // 异常退出时由它重新拉起启动器并传入日志退出报告。
+        let monitor_dir = crate::paths::root_dir().join("monitor");
+        let _ = fs::create_dir_all(&monitor_dir);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let prefix = format!("game-{}-{stamp}", std::process::id());
+        let spec_path = monitor_dir.join(format!("{prefix}.spec.json"));
+        let ready_path = monitor_dir.join(format!("{prefix}.ready.json"));
+        let report_path = monitor_dir.join(format!("{prefix}.report.json"));
+        let spec = crate::game_monitor::MonitorSpec {
+            version_id: version_id.clone(),
+            program: cmd.get_program().to_string_lossy().into_owned(),
+            args: cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect(),
+            cwd: meta.run_dir().to_string_lossy().into_owned(),
+            run_dir: meta.run_dir().to_string_lossy().into_owned(),
+            ready_path: ready_path.to_string_lossy().into_owned(),
+            report_path: report_path.to_string_lossy().into_owned(),
+            required_java: required,
+            java_major: Some(java.major),
+        };
+        crate::game_monitor::write_json_atomic(&spec_path, &spec)?;
+        let exe = std::env::current_exe().map_err(|e| format!("获取启动器路径失败：{e}"))?;
+        let mut mon = Command::new(&exe);
+        mon.arg("--game-monitor")
+            .arg(&spec_path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            mon.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut mon_child = match mon.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                let _ = fs::remove_file(&spec_path);
+                return Err(format!("启动后台监控程序失败：{err}"));
+            }
+        };
+        let monitor_pid = mon_child.id();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut ready: Option<crate::game_monitor::MonitorReady> = None;
+        while std::time::Instant::now() < deadline {
+            if let Ok(text) = fs::read_to_string(&ready_path)
+                && let Ok(info) = serde_json::from_str::<crate::game_monitor::MonitorReady>(&text)
+            {
+                ready = Some(info);
+                break;
+            }
+            match mon_child.try_wait() {
+                Ok(Some(status)) => {
+                    if let Ok(text) = fs::read_to_string(&ready_path)
+                        && let Ok(info) =
+                            serde_json::from_str::<crate::game_monitor::MonitorReady>(&text)
+                    {
+                        ready = Some(info);
+                        break;
+                    }
+                    let _ = fs::remove_file(&spec_path);
+                    let _ = fs::remove_file(&ready_path);
+                    return Err(format!("后台监控程序提前退出（{status}），游戏没有启动"));
+                }
+                Ok(None) => {}
+                Err(_) => {}
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let Some(info) = ready else {
+            let _ = mon_child.kill();
+            let _ = fs::remove_file(&spec_path);
+            let _ = fs::remove_file(&ready_path);
+            return Err("等待后台监控程序确认游戏启动超时".into());
+        };
+        let _ = fs::remove_file(&ready_path);
+        let _ = fs::remove_file(&spec_path);
+        if !info.ok {
+            let _ = fs::remove_file(&report_path);
+            return Err(info
+                .error
+                .unwrap_or_else(|| "后台监控程序启动游戏失败".into()));
+        }
+        crate::diag_log::write(&format!(
+            "[launch] 游戏进程已由监控程序拉起 pid={} monitor_pid={monitor_pid}，启动器即将关闭",
+            info.pid.unwrap_or(0)
+        ));
+        mark_instance_running(&version_id);
+        return Ok(LaunchResult {
+            close_launcher: true,
+            monitor_started: true,
+            monitor_pid: Some(monitor_pid),
+        });
+    }
+
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => {
@@ -370,7 +539,11 @@ pub async fn launch_version(
             }),
         );
     });
-    Ok(())
+    Ok(LaunchResult {
+        close_launcher: false,
+        monitor_started: false,
+        monitor_pid: None,
+    })
 }
 
 /// 组装完整的启动命令（JVM 参数 + 主类 + 游戏参数）。

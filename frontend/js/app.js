@@ -4215,18 +4215,27 @@ async function launchSelected() {
   state.launchExited = false;
   try {
     // 启动失败要用简明诊断弹窗展示，直接 invoke 避免 call() 先 toast 一大段原始错误。
-    await invoke('launch_version', {
+    const launchRes = await invoke('launch_version', {
       versionId,
       accountId: acc ? acc.id : '',
       options: {},
     });
-    uiDiag('[ui] launch_version 成功返回');
+    uiDiag(`[ui] launch_version 成功返回：${JSON.stringify(launchRes || {})}`);
     state.lastLaunchId = versionId;
     state.lastLaunchAt = Date.now();
     markInstancePlayed(versionId);
     updateTask(taskId, 100, '游戏进程已拉起', 'done');
     delete state.taskChannels.launch;
     state.provisionChannel = '';
+    if (launchRes && launchRes.closeLauncher) {
+      // 没有服务器在运行：启动器确认游戏已经拉起后自动关闭，由轻量监控程序看护；
+      // 游戏异常退出时监控程序会重新打开启动器并送来退出报告，自动弹诊断。
+      setLaunchProgress(100, '游戏已拉起，启动器即将关闭并由后台监控', true);
+      toast('游戏已启动，启动器将自动关闭；异常退出会自动重新打开并分析日志', 3000);
+      setTimeout(() => { invoke('exit_launcher').catch(() => {}); }, 900);
+      return;
+    }
+    // 有服务器在运行：启动器保持打开并由自身继续监控游戏退出。
     // 进程已经拉起，但游戏窗口还要几秒才出现；进度条先停在 100%，
     // 让用户确认“确实启动成功了”，稍后再收起。
     setLaunchProgress(100, '游戏进程已拉起，正在等待游戏窗口…', true);
@@ -10734,7 +10743,7 @@ function setAppMode(mode) {
 }
 
 function updateModeVersion() {
-  const v = String(state.launcherVersion || '0.15.7').replace(/^v/i, '');
+  const v = String(state.launcherVersion || '0.15.8').replace(/^v/i, '');
   const title = document.querySelector('.status-bar .app-title');
   if (title) title.textContent = `MC Weather Launcher v${v}`;
   const el = document.getElementById('mode-version');
@@ -12308,6 +12317,21 @@ window.addEventListener('unhandledrejection', (event) => {
   if (msg) toast(`界面错误：${msg}`, 9000);
 });
 
+async function checkPendingGameExit() {
+  try {
+    const pending = await invoke('take_pending_game_exit');
+    if (!pending) return;
+    uiDiag(`[ui] 监控程序送回异常退出报告 version=${pending.versionId || ''} code=${pending.code}`);
+    if (pending.versionId && Array.isArray(state.localVersions)
+        && state.localVersions.some((v) => v.id === pending.versionId)) {
+      state.selectedInstance = pending.versionId;
+    }
+    showLaunchDiagnosis(pending);
+  } catch (err) {
+    uiDiag(`[ui] 读取异常退出报告失败：${(err && (err.message || err)) || 'unknown'}`);
+  }
+}
+
 async function init() {
   // 界面语言：默认跟随电脑系统语言（由后端读取系统 Locale），也可在设置里手动指定。
   if (window.LauncherI18n) {
@@ -12475,6 +12499,8 @@ async function init() {
   restoreDownloadQueue();
   // 启动后延迟检查，先让主界面渲染出来；无新版时完全静默。
   setTimeout(() => checkLauncherUpdate(false), 1200);
+  // 如果本次是由轻量监控程序因游戏异常退出而重新拉起的，弹出日志诊断。
+  setTimeout(checkPendingGameExit, 300);
 }
 
 init();

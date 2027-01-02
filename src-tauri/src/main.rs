@@ -43,6 +43,7 @@ mod profile;
 mod recording;
 mod provision;
 mod diag_log;
+mod game_monitor;
 mod instances;
 mod secret;
 mod server;
@@ -52,6 +53,12 @@ mod update;
 mod verify_cache;
 mod versions;
 mod weather;
+
+#[tauri::command]
+fn exit_launcher(app: tauri::AppHandle) {
+    // 游戏已确认拉起且没有服务器在运行：关闭启动器，由轻量监控程序继续看护。
+    app.exit(0);
+}
 
 #[tauri::command]
 fn system_locale() -> String {
@@ -123,6 +130,8 @@ pub fn run() {
             import::import_external_game,
             // 启动
             launch::launch_version,
+            launch::take_pending_game_exit,
+            exit_launcher,
             diag_log::ui_diag,
             diag_log::read_ui_log,
             // 实例选项（语言 / 跳过开场提示）
@@ -325,6 +334,23 @@ fn open_external_url(url: String) -> Result<(), String> {
 }
 
 fn main() {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    // 轻量监控模式：不初始化 Tauri / WebView，只等待游戏进程退出。
+    if let Some(pos) = args.iter().position(|a| a.to_string_lossy() == "--game-monitor") {
+        if let Some(path) = args.get(pos + 1) {
+            let code = game_monitor::run_monitor(std::path::Path::new(path));
+            std::process::exit(code);
+        }
+        std::process::exit(2);
+    }
+    // 监控程序因游戏异常退出重新拉起启动器时，记录退出报告路径。
+    if let Some(pos) = args
+        .iter()
+        .position(|a| a.to_string_lossy() == "--game-exit-report")
+        && let Some(path) = args.get(pos + 1)
+    {
+        launch::set_pending_game_exit_report(std::path::PathBuf::from(path));
+    }
     run()
 }
 

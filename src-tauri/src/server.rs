@@ -186,6 +186,22 @@ pub struct ServerManager {
     inner: Arc<Mutex<HashMap<String, Arc<ServerProcess>>>>,
 }
 
+impl ServerManager {
+    /// 是否至少有一个托管服务器正在运行。
+    ///
+    /// 启动游戏前用它决定启动器是否自动退出：没有服务器运行时交给轻量监控程序看护，
+    /// 有服务器运行则保持启动器打开并继续由启动器内部监控。
+    pub fn any_running(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|map| {
+                map.values()
+                    .any(|proc| proc.alive.load(Ordering::SeqCst))
+            })
+            .unwrap_or(false)
+    }
+}
+
 fn now_secs() -> String {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
