@@ -231,6 +231,8 @@ pub fn run() {
             server::get_server,
             server::get_server_status,
             server::create_server,
+            server::inspect_external_server,
+            server::import_external_server,
             server::start_server,
             server::stop_server,
             server::kill_server,

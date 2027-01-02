@@ -57,6 +57,9 @@ pub struct ServerInstance {
     /// 进程异常退出后自动重启（最多连续 3 次）。
     #[serde(default = "default_auto_restart")]
     pub auto_restart: bool,
+    /// 外部已有服务器目录（空表示由启动器在 servers/<id>/ 下创建和管理）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub external_dir: String,
 }
 
 fn default_auto_restart() -> bool {
@@ -73,6 +76,56 @@ pub struct ServerStatus {
     pub players: Vec<String>,
     pub player_count: usize,
     pub log_path: String,
+}
+
+/// 外部服务器目录扫描结果（导入前预览）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalServerPreview {
+    pub dir: String,
+    pub name: String,
+    pub mc_version: String,
+    pub loader: String,
+    pub loader_version: String,
+    pub jar: String,
+    pub port: u16,
+    pub max_players: u32,
+    pub online_mode: bool,
+    pub eula: bool,
+    /// 目录根部的候选服务端 jar（供导入时选择）。
+    pub jars: Vec<String>,
+    /// Forge / NeoForge 是否已经存在 libraries 参数文件（此时 jar 可为空）。
+    pub uses_args: bool,
+    pub warnings: Vec<String>,
+}
+
+/// 导入外部服务器的可编辑选项；未提供的字段沿用自动识别结果。
+#[derive(Debug, Deserialize, Default)]
+pub struct ImportExternalServerOptions {
+    pub dir: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub mc_version: Option<String>,
+    #[serde(default)]
+    pub loader: Option<String>,
+    #[serde(default)]
+    pub loader_version: Option<String>,
+    #[serde(default)]
+    pub jar: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub max_players: Option<u32>,
+    #[serde(default)]
+    pub online_mode: Option<bool>,
+    #[serde(default)]
+    pub min_memory_mb: Option<u32>,
+    #[serde(default)]
+    pub max_memory_mb: Option<u32>,
+    #[serde(default)]
+    pub jvm_args: Option<String>,
+    #[serde(default)]
+    pub eula: Option<bool>,
 }
 
 /// 列表 / 详情统一返回：实例 + 目录 + 实时状态。
@@ -245,13 +298,28 @@ pub(crate) fn validate_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn server_dir(id: &str) -> Result<PathBuf, String> {
+/// 启动器里保存服务器元数据（server.json / 外部实例备份）的目录。
+pub(crate) fn server_meta_dir(id: &str) -> Result<PathBuf, String> {
     validate_id(id)?;
     Ok(paths::servers_dir().join(id))
 }
 
+/// 服务器实际数据目录：外部登记的服务器指向原目录，其余指向 servers/<id>/。
+pub(crate) fn server_dir(id: &str) -> Result<PathBuf, String> {
+    let meta = server_meta_dir(id)?;
+    if let Ok(text) = fs::read_to_string(meta.join("server.json"))
+        && let Ok(server) = serde_json::from_str::<ServerInstance>(&text)
+    {
+        let external = server.external_dir.trim();
+        if !external.is_empty() {
+            return Ok(PathBuf::from(external));
+        }
+    }
+    Ok(meta)
+}
+
 pub(crate) fn load_server(id: &str) -> Result<ServerInstance, String> {
-    let path = server_dir(id)?.join("server.json");
+    let path = server_meta_dir(id)?.join("server.json");
     let text = fs::read_to_string(&path).map_err(|_| "服务器实例不存在".to_string())?;
     serde_json::from_str(&text).map_err(|e| format!("服务器配置损坏：{e}"))
 }
@@ -282,7 +350,8 @@ pub(crate) fn content_target(id: &str) -> Result<(PathBuf, String, String, Strin
 }
 
 fn save_server(server: &ServerInstance) -> Result<(), String> {
-    let dir = server_dir(&server.id)?;
+    // 元数据始终写在启动器自己的 servers/<id>/ 下；外部服务器不往原目录写 server.json。
+    let dir = server_meta_dir(&server.id)?;
     fs::create_dir_all(&dir).map_err(|e| format!("创建服务器目录失败：{e}"))?;
     let text = serde_json::to_string_pretty(server).map_err(|e| e.to_string())?;
     fs::write(dir.join("server.json"), text).map_err(|e| format!("保存服务器配置失败：{e}"))
@@ -425,6 +494,770 @@ pub(crate) fn runtime_for_lan(
     Ok((server, status_for(proc.as_ref())))
 }
 
+
+fn normalize_server_loader(raw: &str) -> Result<String, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "vanilla" => Ok("vanilla".to_string()),
+        "paper" => Ok("paper".to_string()),
+        "fabric" => Ok("fabric".to_string()),
+        "forge" => Ok("forge".to_string()),
+        "neoforge" | "neo-forge" => Ok("neoforge".to_string()),
+        "quilt" => Ok("quilt".to_string()),
+        "custom" => Ok("custom".to_string()),
+        other => Err(format!("不支持的服务端类型：{other}")),
+    }
+}
+
+fn read_property_map(dir: &Path) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Ok(text) = fs::read_to_string(dir.join("server.properties")) else {
+        return out;
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            out.insert(key.trim().to_string(), value.trim().to_string());
+        }
+    }
+    out
+}
+
+/// 从任意字符串里提取形如 1.20.1 / 1.21 / 1.7.10 的 Minecraft 版本号。
+fn extract_mc_versions(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'1'
+            && bytes[i + 1] == b'.'
+            && bytes[i + 2].is_ascii_digit()
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            let mut j = i;
+            while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'.') {
+                j += 1;
+            }
+            let mut token = &text[i..j];
+            while token.ends_with('.') {
+                token = &token[..token.len() - 1];
+            }
+            let parts = token.split('.').collect::<Vec<_>>();
+            if (2..=3).contains(&parts.len())
+                && parts
+                    .iter()
+                    .all(|part| !part.is_empty() && part.len() <= 3 && part.chars().all(|c| c.is_ascii_digit()))
+            {
+                out.push(token.to_string());
+            }
+            i = j.max(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn neoforge_mc_from_version(version: &str) -> String {
+    let mut parts = version.split('.');
+    let major = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+    match (major, minor) {
+        (20, 2) => "1.20.2".to_string(),
+        (20, 3) => "1.20.3".to_string(),
+        (20, 4) => "1.20.4".to_string(),
+        (20, 5) => "1.20.5".to_string(),
+        (20, 6) => "1.20.6".to_string(),
+        (21, 0) => "1.21".to_string(),
+        (21, m) => format!("1.21.{m}"),
+        _ => String::new(),
+    }
+}
+
+fn detect_mc_version_from_log(dir: &Path) -> Option<String> {
+    let path = dir.join("logs").join("latest.log");
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(256 * 1024);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start)).ok()?;
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    for marker in [
+        "Starting minecraft server version ",
+        "Minecraft Version: ",
+        "minecraft_version\":\"",
+        "minecraft_version\": \"",
+    ] {
+        if let Some(pos) = text.rfind(marker) {
+            let rest = &text[pos + marker.len()..];
+            let head = rest.chars().take(120).collect::<String>();
+            if let Some(v) = extract_mc_versions(&head).into_iter().next() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn collect_args_files_any(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 8 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_args_files_any(&path, depth + 1, out);
+        } else if path.file_name().and_then(|n| n.to_str()) == Some("unix_args.txt")
+            || path.file_name().and_then(|n| n.to_str()) == Some("win_args.txt")
+        {
+            out.push(path);
+        }
+    }
+}
+
+struct LoaderArgsDetection {
+    loader: String,
+    mc_version: String,
+    loader_version: String,
+}
+
+fn detect_loader_args(dir: &Path) -> Option<LoaderArgsDetection> {
+    let mut found = Vec::new();
+    collect_args_files_any(&dir.join("libraries"), 0, &mut found);
+    // 当前系统对应的参数文件优先。
+    let preferred = if cfg!(windows) { "win_args.txt" } else { "unix_args.txt" };
+    found.sort_by_key(|p| {
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name == preferred { 0 } else { 1 }
+    });
+    for path in found {
+        let full = path.to_string_lossy().to_ascii_lowercase();
+        let loader = if full.contains("neoforge") || full.contains("neoforged") {
+            "neoforge"
+        } else if full.contains("minecraftforge") {
+            "forge"
+        } else {
+            continue;
+        };
+        let rel = path.strip_prefix(dir.join("libraries")).unwrap_or(&path);
+        let comps = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        let mut version_seg = String::new();
+        for i in 0..comps.len() {
+            let c = comps[i].to_ascii_lowercase();
+            if (c == "forge" || c == "neoforge" || c == "neoforged")
+                && let Some(next) = comps.get(i + 1)
+            {
+                if next.ends_with(".txt") {
+                    continue;
+                }
+                version_seg = next.clone();
+            }
+        }
+        let mut mc_version = String::new();
+        let mut loader_version = String::new();
+        if let Some((left, right)) = version_seg.split_once('-')
+            && !left.is_empty()
+            && left.starts_with("1.")
+        {
+            mc_version = left.to_string();
+            loader_version = right.to_string();
+        }
+        if loader_version.is_empty() && !version_seg.is_empty() {
+            loader_version = version_seg.clone();
+            if loader == "neoforge" {
+                mc_version = neoforge_mc_from_version(&version_seg);
+            }
+        }
+        if mc_version.is_empty() {
+            mc_version = extract_mc_versions(&full).into_iter().next().unwrap_or_default();
+        }
+        return Some(LoaderArgsDetection {
+            loader: loader.to_string(),
+            mc_version,
+            loader_version,
+        });
+    }
+    None
+}
+
+fn first_subdir_name(path: &Path) -> Option<String> {
+    let mut names = fs::read_dir(path)
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .collect::<Vec<_>>();
+    names.sort();
+    names.pop()
+}
+
+fn detect_lib_loader_version(dir: &Path, loader: &str, mc_version: &str) -> Option<String> {
+    let libs = dir.join("libraries");
+    match loader {
+        "fabric" => first_subdir_name(&libs.join("net/fabricmc/fabric-loader")),
+        "quilt" => first_subdir_name(&libs.join("org/quiltmc/quilt-loader")),
+        "forge" => {
+            let base = libs.join("net/minecraftforge/forge");
+            let entries = fs::read_dir(base).ok()?;
+            let mut found = entries
+                .flatten()
+                .filter(|e| e.path().is_dir())
+                .filter_map(|e| e.file_name().to_str().map(str::to_string))
+                .collect::<Vec<_>>();
+            found.sort();
+            if !mc_version.is_empty()
+                && let Some(hit) = found.iter().rev().find(|n| n.starts_with(&format!("{mc_version}-")))
+            {
+                return Some(hit.trim_start_matches(&format!("{mc_version}-")).to_string());
+            }
+            found.pop().map(|v| v.split_once('-').map(|(_, r)| r.to_string()).unwrap_or(v))
+        }
+        "neoforge" => first_subdir_name(&libs.join("net/neoforged/neoforge"))
+            .or_else(|| {
+                let base = libs.join("net/neoforged/forge");
+                let entries = fs::read_dir(base).ok()?;
+                let found = entries
+                    .flatten()
+                    .filter_map(|e| e.file_name().to_str().map(str::to_string))
+                    .collect::<Vec<_>>();
+                let hit = if !mc_version.is_empty() {
+                    found.iter().find(|n| n.starts_with(&format!("{mc_version}-"))).cloned()
+                } else {
+                    found.first().cloned()
+                }?;
+                Some(hit.split_once('-').map(|(_, r)| r.to_string()).unwrap_or(hit))
+            }),
+        _ => None,
+    }
+}
+
+fn detect_jar_from_scripts(dir: &Path) -> Option<String> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return None;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "sh" | "bat" | "cmd") {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let lower = text.to_ascii_lowercase();
+        let mut search_from = 0usize;
+        while let Some(pos) = lower[search_from..].find("-jar") {
+            let abs = search_from + pos + 4;
+            let rest = text[abs..].trim_start();
+            let token = rest
+                .split(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ';' || c == '&')
+                .next()
+                .unwrap_or("")
+                .trim_matches(|c| c == '"' || c == '\'');
+            if token.ends_with(".jar")
+                && let Some(name) = Path::new(token).file_name().and_then(|n| n.to_str())
+                && dir.join(name).is_file()
+            {
+                return Some(name.to_string());
+            }
+            search_from = abs;
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+struct DetectedJar {
+    name: String,
+    loader: String,
+    mc_version: String,
+    loader_version: String,
+    score: i32,
+}
+
+fn classify_external_jar(dir: &Path, name: &str) -> DetectedJar {
+    let lower = name.to_ascii_lowercase();
+    let path = dir.join(name);
+    let name_versions = extract_mc_versions(&lower);
+    let mut mc_version = name_versions.first().cloned().unwrap_or_default();
+    let mut loader = String::new();
+    let mut loader_version = String::new();
+
+    if lower.contains("neoforge") {
+        loader = "neoforge".to_string();
+        if let Some(rest) = lower.split("neoforge-").nth(1) {
+            loader_version = rest.trim_end_matches(".jar").to_string();
+            if mc_version.is_empty() {
+                mc_version = neoforge_mc_from_version(&loader_version);
+            }
+        }
+    } else if lower.contains("forge") {
+        loader = "forge".to_string();
+        if let Some(first) = name_versions.first()
+            && let Some(pos) = lower.find(first)
+        {
+            let rest = &lower[pos + first.len()..];
+            if let Some(v) = rest.strip_prefix('-') {
+                loader_version = v.trim_end_matches(".jar").to_string();
+            }
+        }
+    } else if lower.contains("fabric") {
+        loader = "fabric".to_string();
+        if let Some(pos) = lower.find("-loader.") {
+            let rest = &lower[pos + 8..];
+            loader_version = rest
+                .split("-launcher")
+                .next()
+                .unwrap_or(rest)
+                .trim_end_matches(".jar")
+                .to_string();
+        }
+    } else if lower.contains("quilt") {
+        loader = "quilt".to_string();
+    } else if lower.contains("paper")
+        || lower.contains("purpur")
+        || lower.contains("spigot")
+        || lower.contains("folia")
+        || lower.contains("pufferfish")
+        || lower.contains("craftbukkit")
+    {
+        loader = "paper".to_string();
+        if let Some(first) = name_versions.first()
+            && let Some(pos) = lower.find(first)
+        {
+            let rest = &lower[pos + first.len()..];
+            if let Some(v) = rest.strip_prefix('-') {
+                loader_version = v.trim_end_matches(".jar").to_string();
+            }
+        }
+    }
+
+    if let Ok(file) = fs::File::open(&path)
+        && let Ok(mut zip) = zip::ZipArchive::new(file)
+    {
+        let mut manifest = String::new();
+        if let Ok(mut entry) = zip.by_name("META-INF/MANIFEST.MF") {
+            let _ = entry.read_to_string(&mut manifest);
+        }
+        let manifest_lower = manifest.to_ascii_lowercase();
+        if loader.is_empty() {
+            if manifest_lower.contains("paperclip")
+                || manifest_lower.contains("io.papermc")
+                || manifest_lower.contains("org.bukkit")
+            {
+                loader = "paper".to_string();
+            } else if manifest_lower.contains("fabric") {
+                loader = "fabric".to_string();
+            } else if manifest_lower.contains("quilt") {
+                loader = "quilt".to_string();
+            } else if manifest_lower.contains("neoforged") {
+                loader = "neoforge".to_string();
+            } else if manifest_lower.contains("minecraftforge") {
+                loader = "forge".to_string();
+            } else if manifest_lower.contains("net.minecraft.server.main") {
+                loader = "vanilla".to_string();
+            }
+        }
+        let mut patch_text = String::new();
+        if let Ok(mut entry) = zip.by_name("patch.properties") {
+            let _ = entry.read_to_string(&mut patch_text);
+            if loader.is_empty() {
+                loader = "paper".to_string();
+            }
+        }
+        if mc_version.is_empty() {
+            let mut extra = patch_text.clone();
+            if let Ok(mut entry) = zip.by_name("version.json") {
+                let mut text = String::new();
+                let _ = entry.read_to_string(&mut text);
+                extra.push('\n');
+                extra.push_str(&text);
+            }
+            if let Some(v) = extract_mc_versions(&extra).into_iter().next() {
+                mc_version = v;
+            }
+        }
+        if loader.is_empty() && zip.by_name("fabric.mod.json").is_ok() {
+            loader = "fabric".to_string();
+        }
+        if loader.is_empty() && zip.by_name("quilt.mod.json").is_ok() {
+            loader = "quilt".to_string();
+        }
+    }
+    if loader.is_empty() {
+        loader = if lower.contains("minecraft_server") {
+            "vanilla"
+        } else {
+            "custom"
+        }
+        .to_string();
+    }
+    if mc_version.is_empty()
+        && loader_version.is_empty()
+        && let Some(v) = detect_lib_loader_version(dir, &loader, "")
+    {
+        loader_version = v;
+    }
+    let mut score = 0;
+    if loader != "custom" {
+        score += 50;
+    }
+    if !mc_version.is_empty() {
+        score += 10;
+    }
+    if name == "server.jar" {
+        score += 25;
+    }
+    if !loader_version.is_empty() {
+        score += 5;
+    }
+    if lower.starts_with("server") || lower.starts_with("paper") || lower.starts_with("fabric-server") {
+        score += 8;
+    }
+    DetectedJar {
+        name: name.to_string(),
+        loader,
+        mc_version,
+        loader_version,
+        score,
+    }
+}
+
+fn inspect_external_server_dir(dir_raw: &str) -> Result<(PathBuf, ExternalServerPreview), String> {
+    let raw = dir_raw.trim();
+    if raw.is_empty() {
+        return Err("请选择服务器目录".into());
+    }
+    let dir = fs::canonicalize(raw).map_err(|e| format!("无法读取服务器目录：{e}"))?;
+    if !dir.is_dir() {
+        return Err("选择的路径不是文件夹".into());
+    }
+    let folder_name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("server")
+        .to_string();
+    let props = read_property_map(&dir);
+    let port = props
+        .get("server-port")
+        .and_then(|v| v.parse::<u16>().ok())
+        .filter(|p| *p > 0)
+        .unwrap_or(DEFAULT_PORT);
+    let max_players = props
+        .get("max-players")
+        .and_then(|v| v.parse::<u32>().ok())
+        .map(|v| v.clamp(1, 1000))
+        .unwrap_or(DEFAULT_MAX_PLAYERS);
+    let online_mode = props
+        .get("online-mode")
+        .map(|v| v.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let eula = eula_accepted(&dir);
+
+    let mut jar_names = Vec::new();
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with(".jar")
+                && !lower.contains("installer")
+                && !lower.contains("sources")
+                && !lower.contains("javadoc")
+            {
+                jar_names.push(name.to_string());
+            }
+        }
+    }
+    jar_names.sort();
+
+    let script_jar = detect_jar_from_scripts(&dir);
+    let mut detected = jar_names
+        .iter()
+        .map(|name| classify_external_jar(&dir, name))
+        .collect::<Vec<_>>();
+    for item in &mut detected {
+        if script_jar.as_deref() == Some(item.name.as_str()) {
+            item.score += 200;
+        }
+    }
+    detected.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.name.cmp(&b.name)));
+
+    let args_info = detect_loader_args(&dir);
+    let mut warnings = Vec::new();
+    let (loader, mut mc_version, mut loader_version, jar, uses_args) = if let Some(info) = args_info {
+        (
+            info.loader,
+            info.mc_version,
+            info.loader_version,
+            String::new(),
+            true,
+        )
+    } else if let Some(best) = detected.first() {
+        (
+            best.loader.clone(),
+            best.mc_version.clone(),
+            best.loader_version.clone(),
+            best.name.clone(),
+            false,
+        )
+    } else {
+        ("custom".to_string(), String::new(), String::new(), String::new(), false)
+    };
+
+    if mc_version.is_empty()
+        && let Some(v) = detect_mc_version_from_log(&dir)
+    {
+        mc_version = v;
+    }
+    if mc_version.is_empty()
+        && let Some(v) = extract_mc_versions(&folder_name).into_iter().next()
+    {
+        mc_version = v;
+    }
+    if mc_version.is_empty() {
+        warnings.push("没有自动识别到 Minecraft 版本，请手动填写".to_string());
+    }
+    if loader_version.is_empty()
+        && let Some(v) = detect_lib_loader_version(&dir, &loader, &mc_version)
+    {
+        loader_version = v;
+    }
+    if !uses_args && jar.is_empty() {
+        warnings.push("目录根部没有找到可用的服务端 jar，请确认目录是否正确或换一个服务端核心".to_string());
+    }
+    if !dir.join("server.properties").is_file() {
+        warnings.push("目录里没有 server.properties，首次启动后服务端会自动生成".to_string());
+    }
+    if !eula {
+        warnings.push("检测到该目录尚未同意 Minecraft EULA，启动前需要勾选同意或到服务器设置里同意".to_string());
+    }
+
+    let preview = ExternalServerPreview {
+        dir: dir.to_string_lossy().into_owned(),
+        name: folder_name,
+        mc_version,
+        loader,
+        loader_version,
+        jar,
+        port,
+        max_players,
+        online_mode,
+        eula,
+        jars: jar_names,
+        uses_args,
+        warnings,
+    };
+    Ok((dir, preview))
+}
+
+/// 扫描一个已有的外部服务器目录，返回自动识别结果（不修改目录）。
+#[tauri::command]
+pub fn inspect_external_server(dir: String) -> Result<ExternalServerPreview, String> {
+    inspect_external_server_dir(&dir).map(|(_, preview)| preview)
+}
+
+fn validate_external_jar_name(dir: &Path, jar: &str) -> Result<String, String> {
+    let jar = jar.trim();
+    if jar.is_empty()
+        || jar.contains('/')
+        || jar.contains('\\')
+        || jar.contains("..")
+        || !jar.to_ascii_lowercase().ends_with(".jar")
+    {
+        return Err("请选择目录根部有效的服务端 jar".into());
+    }
+    let path = dir.join(jar);
+    if !path.is_file() {
+        return Err(format!("目录里找不到服务端 jar：{jar}"));
+    }
+    validate_jar(&path).map_err(|e| format!("服务端 jar 不可用（{jar}）：{e}"))?;
+    Ok(jar.to_string())
+}
+
+/// 把一个外部已经构建好的服务器目录登记进启动器，原地管理其启停、控制台、配置、模组、备份等。
+#[tauri::command]
+pub fn import_external_server(
+    options: ImportExternalServerOptions,
+    manager: State<'_, ServerManager>,
+) -> Result<ServerView, String> {
+    let (dir, preview) = inspect_external_server_dir(&options.dir)?;
+    let name = options
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .unwrap_or(&preview.name)
+        .to_string();
+    if name.is_empty() {
+        return Err("服务器名称不能为空".into());
+    }
+    if name.chars().count() > 48 {
+        return Err("服务器名称不能超过 48 个字符".into());
+    }
+    let mc_version = options
+        .mc_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(&preview.mc_version)
+        .to_string();
+    if mc_version.is_empty() {
+        return Err("请填写 Minecraft 版本".into());
+    }
+    let loader = normalize_server_loader(options.loader.as_deref().unwrap_or(&preview.loader))?;
+    let loader_version = options
+        .loader_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(&preview.loader_version)
+        .to_string();
+    let jar = if matches!(loader.as_str(), "forge" | "neoforge") {
+        if find_loader_args(&dir, &loader).is_ok() {
+            String::new()
+        } else {
+            let candidate = options
+                .jar
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .unwrap_or(&preview.jar);
+            if candidate.is_empty() {
+                return Err(format!(
+                    "没有找到 {} 的 libraries 参数文件，也没有可用的服务端 jar，请先确认目录完整",
+                    if loader == "forge" { "Forge" } else { "NeoForge" }
+                ));
+            }
+            validate_external_jar_name(&dir, candidate)?
+        }
+    } else {
+        let candidate = options
+            .jar
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or(&preview.jar);
+        if candidate.is_empty() {
+            return Err("目录根部没有可用的服务端 jar，请在导入时选择一个 jar".into());
+        }
+        validate_external_jar_name(&dir, candidate)?
+    };
+
+    // 同一个外部目录避免重复登记。
+    if let Ok(entries) = fs::read_dir(paths::servers_dir()) {
+        for entry in entries.flatten() {
+            let meta = entry.path().join("server.json");
+            let Ok(text) = fs::read_to_string(meta) else {
+                continue;
+            };
+            let Ok(existing) = serde_json::from_str::<ServerInstance>(&text) else {
+                continue;
+            };
+            let ext = existing.external_dir.trim();
+            if ext.is_empty() {
+                continue;
+            }
+            let same = fs::canonicalize(ext)
+                .map(|p| p == dir)
+                .unwrap_or_else(|_| Path::new(ext) == dir.as_path());
+            if same {
+                return Err(format!("这个服务器目录已经在管理列表中：{}", existing.name));
+            }
+        }
+    }
+
+    let port = options.port.unwrap_or(preview.port);
+    if port == 0 {
+        return Err("端口必须在 1–65535 之间".into());
+    }
+    let max_players = options.max_players.unwrap_or(preview.max_players).clamp(1, 1000);
+    let online_mode = options.online_mode.unwrap_or(preview.online_mode);
+    let cfg = config::load();
+    let min_memory = options
+        .min_memory_mb
+        .unwrap_or_else(|| cfg.min_memory_mb.max(1024));
+    let max_memory = options
+        .max_memory_mb
+        .unwrap_or_else(|| cfg.max_memory_mb.clamp(2048, 16384));
+    if min_memory == 0 || max_memory == 0 {
+        return Err("内存设置必须大于 0 MB".into());
+    }
+    if min_memory > max_memory {
+        return Err("最小内存不能大于最大内存".into());
+    }
+    let eula = options.eula.unwrap_or(preview.eula);
+    if eula && !eula_accepted(&dir) {
+        write_eula(&dir, true)?;
+    }
+    // 导入弹窗里改过的端口 / 最大玩家数 / 正版验证同步写回原目录的 server.properties。
+    if dir.join("server.properties").is_file() {
+        let mut updates = BTreeMap::new();
+        if port != preview.port {
+            updates.insert("server-port".to_string(), port.to_string());
+        }
+        if max_players != preview.max_players {
+            updates.insert("max-players".to_string(), max_players.to_string());
+        }
+        if online_mode != preview.online_mode {
+            updates.insert("online-mode".to_string(), online_mode.to_string());
+        }
+        if !updates.is_empty() {
+            merge_properties(&dir, &updates)?;
+        }
+    }
+
+    let mut id = format!("ext-{}-{}", slug(&name), now_millis());
+    while paths::servers_dir().join(&id).exists() {
+        id.push('_');
+    }
+    let server = ServerInstance {
+        id: id.clone(),
+        name,
+        mc_version,
+        loader,
+        loader_version,
+        jar,
+        port,
+        max_players,
+        online_mode,
+        java: String::new(),
+        min_memory_mb: Some(min_memory),
+        max_memory_mb: Some(max_memory),
+        jvm_args: options.jvm_args.unwrap_or_default().trim().to_string(),
+        created_at: now_secs(),
+        eula,
+        auto_restart: true,
+        external_dir: dir.to_string_lossy().into_owned(),
+    };
+    save_server(&server)?;
+    view_for(&manager, server)
+}
+
 /// 创建服务器并下载对应服务端。
 #[tauri::command]
 pub async fn create_server(
@@ -565,6 +1398,7 @@ pub async fn create_server(
         created_at: now_secs(),
         eula: options.eula,
         auto_restart: true,
+        external_dir: String::new(),
     };
     write_eula(&dir, server.eula)?;
     write_properties(&dir, &default_properties(&server))?;
@@ -1673,6 +2507,9 @@ async fn start_server_inner(
 ) -> Result<ServerStatus, String> {
     let server = load_server(&id)?;
     let dir = server_dir(&id)?;
+    if !dir.is_dir() {
+        return Err(format!("服务器目录不存在：{}", dir.display()));
+    }
     if managed_map(&manager, &id)?.is_some_and(|p| p.alive.load(Ordering::SeqCst)) {
         return Ok(status_for(managed_map(&manager, &id)?.as_ref()));
     }
@@ -1687,8 +2524,13 @@ async fn start_server_inner(
             "端口 {port} 已被占用，请先在“服务器设置”里换一个端口，或关掉占用它的程序"
         ));
     }
-    let uses_args_file = matches!(server.loader.as_str(), "forge" | "neoforge");
-    let jar = if uses_args_file {
+    let args_file = if matches!(server.loader.as_str(), "forge" | "neoforge") {
+        find_loader_args(&dir, &server.loader).ok()
+    } else {
+        None
+    };
+    // Forge / NeoForge 优先使用 libraries 参数文件；老版本或外部整合目录没有参数文件时退回直接启动 jar。
+    let jar = if args_file.is_some() {
         None
     } else {
         let jar = dir.join(if server.jar.is_empty() {
@@ -1698,11 +2540,6 @@ async fn start_server_inner(
         });
         validate_jar(&jar)?;
         Some(jar)
-    };
-    let args_file = if uses_args_file {
-        Some(find_loader_args(&dir, &server.loader)?)
-    } else {
-        None
     };
 
     let cfg = config::load();
@@ -1939,7 +2776,8 @@ pub fn clear_server_log(id: String) -> Result<(), String> {
 }
 
 fn backup_dir(id: &str) -> Result<PathBuf, String> {
-    let dir = server_dir(id)?.join("backups");
+    // 备份保存在启动器数据目录，外部服务器被导入后不会在原目录里多出 backups/。
+    let dir = server_meta_dir(id)?.join("backups");
     fs::create_dir_all(&dir).map_err(|e| format!("创建备份目录失败：{e}"))?;
     Ok(dir)
 }
@@ -1979,7 +2817,9 @@ fn zip_server_dir(
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        if dir == root && backup_excluded(&name) {
+        if dir == root
+            && (backup_excluded(&name) || name.to_ascii_lowercase().ends_with(".jar"))
+        {
             continue;
         }
         let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -2665,9 +3505,24 @@ pub async fn delete_server(id: String, manager: State<'_, ServerManager>) -> Res
         }
         proc.alive.store(false, Ordering::SeqCst);
     }
-    let dir = server_dir(&id)?;
-    if dir.exists() {
-        fs::remove_dir_all(&dir).map_err(|e| format!("删除服务器目录失败：{e}"))?;
+    let meta_dir = server_meta_dir(&id)?;
+    let server = load_server(&id).ok();
+    let is_external = server
+        .as_ref()
+        .is_some_and(|s| !s.external_dir.trim().is_empty());
+    if is_external {
+        // 外部登记目录：只移除启动器里的登记与备份元数据，绝不删除用户原服务器目录。
+        if meta_dir.exists() {
+            fs::remove_dir_all(&meta_dir).map_err(|e| format!("移除外部服务器登记失败：{e}"))?;
+        }
+    } else {
+        let dir = server_dir(&id)?;
+        if dir.exists() {
+            fs::remove_dir_all(&dir).map_err(|e| format!("删除服务器目录失败：{e}"))?;
+        }
+        if meta_dir != dir && meta_dir.exists() {
+            let _ = fs::remove_dir_all(&meta_dir);
+        }
     }
     if let Ok(mut map) = manager.inner.lock() {
         map.remove(&id);
@@ -2973,6 +3828,87 @@ mod tests {
         let found = find_loader_args(&dir, "neoforge").unwrap();
         assert_eq!(found.file_name().and_then(|n| n.to_str()), Some(name));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn write_minimal_jar(path: &Path) {
+        let file = fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file("META-INF/MANIFEST.MF", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        // 写入足够的 padding 确保文件大小超过 256 字节的 jar 校验阈值。
+        let mut manifest = String::from("Manifest-Version: 1.0\r\nMain-Class: io.papermc.paperclip.Main\r\n");
+        while manifest.len() < 512 {
+            manifest.push_str("X-Pad: mcweather\r\n");
+        }
+        zip.write_all(manifest.as_bytes()).unwrap();
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn extract_mc_versions_from_names() {
+        assert_eq!(extract_mc_versions("paper-1.20.1-196.jar").first().map(String::as_str), Some("1.20.1"));
+        assert_eq!(extract_mc_versions("fabric-server-mc.1.21.4-loader.0.16.9.jar").first().map(String::as_str), Some("1.21.4"));
+        assert_eq!(extract_mc_versions("forge-1.12.2-14.23.5.2860.jar").first().map(String::as_str), Some("1.12.2"));
+        assert!(extract_mc_versions("server.jar").is_empty());
+    }
+
+    #[test]
+    fn inspect_external_paper_folder() {
+        let root = std::env::temp_dir().join(format!("mcw-ext-paper-{}", now_millis()));
+        fs::create_dir_all(root.join("logs")).unwrap();
+        write_minimal_jar(&root.join("paper-1.20.1-196.jar"));
+        fs::write(
+            root.join("server.properties"),
+            "server-port=25570\nmax-players=30\nonline-mode=true\n",
+        )
+        .unwrap();
+        fs::write(root.join("eula.txt"), "eula=true\n").unwrap();
+        let (_, preview) = inspect_external_server_dir(root.to_str().unwrap()).unwrap();
+        assert_eq!(preview.loader, "paper");
+        assert_eq!(preview.jar, "paper-1.20.1-196.jar");
+        assert_eq!(preview.mc_version, "1.20.1");
+        assert_eq!(preview.port, 25570);
+        assert_eq!(preview.max_players, 30);
+        assert!(preview.online_mode);
+        assert!(preview.eula);
+        assert!(!preview.uses_args);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inspect_external_forge_args_folder() {
+        let root = std::env::temp_dir().join(format!("mcw-ext-forge-{}", now_millis()));
+        let args_dir = root.join("libraries/net/minecraftforge/forge/1.20.1-47.4.0");
+        fs::create_dir_all(&args_dir).unwrap();
+        let name = if cfg!(windows) { "win_args.txt" } else { "unix_args.txt" };
+        fs::write(args_dir.join(name), "-cp a.jar").unwrap();
+        fs::write(root.join("server.properties"), "server-port=25577\n").unwrap();
+        let (_, preview) = inspect_external_server_dir(root.to_str().unwrap()).unwrap();
+        assert_eq!(preview.loader, "forge");
+        assert_eq!(preview.mc_version, "1.20.1");
+        assert_eq!(preview.loader_version, "47.4.0");
+        assert!(preview.uses_args);
+        assert!(preview.jar.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inspect_external_prefers_script_jar() {
+        let root = std::env::temp_dir().join(format!("mcw-ext-script-{}", now_millis()));
+        fs::create_dir_all(&root).unwrap();
+        write_minimal_jar(&root.join("old-server-1.19.4-100.jar"));
+        fs::write(root.join("paper-1.20.1-196.jar"), {
+            let path = root.join("tmp-paper.jar");
+            write_minimal_jar(&path);
+            fs::read(&path).unwrap()
+        })
+        .unwrap();
+        let _ = fs::remove_file(root.join("tmp-paper.jar"));
+        fs::write(root.join("start.sh"), "java -Xmx4G -jar paper-1.20.1-196.jar nogui\n").unwrap();
+        let (_, preview) = inspect_external_server_dir(root.to_str().unwrap()).unwrap();
+        assert_eq!(preview.jar, "paper-1.20.1-196.jar");
+        assert_eq!(preview.mc_version, "1.20.1");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

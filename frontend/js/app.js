@@ -8350,7 +8350,7 @@ function renderServer(view) {
       <div class="server-item ${s.id === state.serverSelected ? 'selected' : ''}" data-srv-id="${esc(s.id)}">
         <div class="server-item-top">
           <span class="server-dot ${dot}" data-srv-item-dot="${esc(s.id)}"></span>
-          <span class="server-item-name">${esc(s.name)}</span>
+          <span class="server-item-name">${esc(s.name)}${s.external_dir ? ' <span class="badge-ext">外部</span>' : ''}</span>
         </div>
         <div class="server-item-sub">${esc(s.mc_version)} · ${esc(serverLoaderLabel(s.loader))}${s.loader_version ? ' ' + esc(s.loader_version) : ''}</div>
         <div class="server-item-sub">端口 ${esc(s.port)} · <span data-srv-item-status="${esc(s.id)}">${esc(serverStatusText(status))}</span></div>
@@ -8365,10 +8365,13 @@ function renderServer(view) {
             <div class="panel-title">服务器</div>
             <div class="muted">独立开服，与游戏实例互不影响</div>
           </div>
-          <button class="btn secondary server-new-btn" id="srv-new">新建</button>
+          <div style="display:flex;gap:6px;align-items:center;">
+            <button class="btn secondary server-new-btn" id="srv-import">导入</button>
+            <button class="btn secondary server-new-btn" id="srv-new">新建</button>
+          </div>
         </div>
         <div class="server-list">
-          ${rows || `<div class="server-empty-small">还没有服务器。<br>点“新建”创建一个原版、Paper 或 Fabric 服务端。</div>`}
+          ${rows || `<div class="server-empty-small">还没有服务器。<br>点“新建”创建服务端，或点“导入”管理外部已有服务器目录。</div>`}
         </div>
         <div class="server-side-foot">
           <button class="btn secondary" id="srv-refresh">刷新列表</button>
@@ -8378,8 +8381,11 @@ function renderServer(view) {
         ${current ? serverDetailHtml(current) : `<div class="server-empty">
           <div class="server-empty-icon">▣</div>
           <div class="server-empty-title">创建你的第一个服务器</div>
-          <div class="muted">支持原版 / Paper / Fabric / Forge / NeoForge / Quilt，也可以导入任意本地 server.jar。<br>创建后可可视化编辑 server.properties、管理模组与插件、直接在启动器里开服。</div>
-          <button class="btn" id="srv-empty-new">新建服务器</button>
+          <div class="muted">支持原版 / Paper / Fabric / Forge / NeoForge / Quilt，也可以导入任意本地 server.jar。<br>已有外部服务器目录（HMCL、手动搭建等）可以直接导入管理，不复制文件、不改动原有世界。</div>
+          <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;">
+            <button class="btn" id="srv-empty-new">新建服务器</button>
+            <button class="btn secondary" id="srv-empty-import">导入已有服务器目录</button>
+          </div>
         </div>`}
       </section>
     </div>`;
@@ -8389,6 +8395,10 @@ function renderServer(view) {
   if (newBtn) newBtn.onclick = openCreate;
   const emptyNew = document.getElementById('srv-empty-new');
   if (emptyNew) emptyNew.onclick = openCreate;
+  const importBtn = document.getElementById('srv-import');
+  if (importBtn) importBtn.onclick = () => openServerImport();
+  const emptyImport = document.getElementById('srv-empty-import');
+  if (emptyImport) emptyImport.onclick = () => openServerImport();
   const refreshBtn = document.getElementById('srv-refresh');
   if (refreshBtn) refreshBtn.onclick = () => loadServers(state.serverSelected);
   view.querySelectorAll('[data-srv-id]').forEach((el) => {
@@ -8421,8 +8431,8 @@ function serverDetailHtml(s) {
     <div class="server-detail">
       <div class="server-detail-head">
         <div>
-          <div class="server-title">${esc(s.name)}</div>
-          <div class="muted server-subtitle">Minecraft ${esc(s.mc_version)} · ${esc(serverLoaderLabel(s.loader))}${s.loader_version ? ' ' + esc(s.loader_version) : ''} · 端口 ${esc(s.port)}</div>
+          <div class="server-title">${esc(s.name)}${s.external_dir ? ' <span class="badge-ext">外部目录</span>' : ''}</div>
+          <div class="muted server-subtitle">Minecraft ${esc(s.mc_version)} · ${esc(serverLoaderLabel(s.loader))}${s.loader_version ? ' ' + esc(s.loader_version) : ''} · 端口 ${esc(s.port)}${s.external_dir ? ' · 原地管理' : ''}</div>
           <div class="server-status-line"><span id="srv-status-dot" class="server-dot ${status.running ? (status.ready ? 'online' : 'starting') : 'stopped'}"></span><span id="srv-status-text">${serverStatusText(status)}</span><span class="muted" id="srv-players">${(status.players || []).length ? `在线玩家 ${status.players.length}：${esc(status.players.join('、'))}` : '在线玩家 0'}</span></div>
         </div>
         <div class="server-actions">
@@ -8431,7 +8441,7 @@ function serverDetailHtml(s) {
           <button class="btn secondary" id="srv-kill" ${status.running ? '' : 'disabled'}>强制结束</button>
           <button class="btn secondary" id="srv-settings">运行设置</button>
           <button class="btn secondary" id="srv-open">打开目录</button>
-          <button class="btn danger" id="srv-delete">删除</button>
+          <button class="btn danger" id="srv-delete">${s.external_dir ? '移出' : '删除'}</button>
         </div>
       </div>
       <div class="server-tabs" id="server-tabs">
@@ -8518,11 +8528,14 @@ async function stopServer(s, force) {
 }
 
 async function deleteServer(s) {
-  const ok = await askConfirm('删除服务器？', `将删除「${s.name}」的整个服务器目录，包括世界、模组和配置，无法恢复。`, '删除');
+  const external = !!s.external_dir;
+  const ok = external
+    ? await askConfirm('移出外部服务器？', `将只从启动器列表移除「${s.name}」的管理记录，不会修改或删除外部目录 ${s.external_dir} 里的任何文件，之后可以随时重新导入。`, '移出')
+    : await askConfirm('删除服务器？', `将删除「${s.name}」的整个服务器目录，包括世界、模组和配置，无法恢复。`, '删除');
   if (!ok) return;
   try {
     await call('delete_server', { id: s.id });
-    toast('服务器已删除', 3000);
+    toast(external ? '已移出列表，外部目录未删除' : '服务器已删除', 3000);
     state.serverSelected = '';
     await loadServers();
   } catch (_) { /* call 已提示 */ }
@@ -10411,6 +10424,145 @@ async function openServerCreate() {
   };
 }
 
+
+async function openServerImport(presetDir = '') {
+  if (document.getElementById('server-modal-mask')) return;
+  let dir = String(presetDir || '').trim();
+  if (!dir) {
+    try {
+      const picked = await invoke('plugin:dialog|open', {
+        options: { multiple: false, directory: true, title: '选择已有的 Minecraft 服务器目录' },
+      });
+      dir = normalizeDialogPaths(picked)[0] || '';
+    } catch (_) {
+      const manual = window.prompt('无法打开文件夹选择器，请填写已有 Minecraft 服务器目录的完整路径：');
+      dir = manual ? manual.trim() : '';
+    }
+  }
+  if (!dir) return;
+  let preview;
+  try {
+    preview = await call('inspect_external_server', { dir });
+  } catch (_) { return; }
+
+  const loaderOptions = [
+    ['vanilla', '原版 Vanilla（官方服务端）'],
+    ['paper', 'Paper / Spigot / Purpur（插件服）'],
+    ['fabric', 'Fabric（模组服）'],
+    ['forge', 'Forge（模组服）'],
+    ['neoforge', 'NeoForge（模组服）'],
+    ['quilt', 'Quilt（模组服）'],
+    ['custom', '自定义 server.jar'],
+  ].map(([v, label]) => `<option value="${v}" ${v === preview.loader ? 'selected' : ''}>${label}</option>`).join('');
+
+  const jarOptions = [];
+  if (preview.uses_args) {
+    jarOptions.push(`<option value="" ${preview.jar ? '' : 'selected'}>使用 libraries 参数文件启动（已检测到）</option>`);
+  } else if (!preview.jar) {
+    jarOptions.push('<option value="" selected>请选择服务端 jar…</option>');
+  }
+  (preview.jars || []).forEach((j) => {
+    jarOptions.push(`<option value="${esc(j)}" ${j === preview.jar ? 'selected' : ''}>${esc(j)}</option>`);
+  });
+  if (!preview.jars || !preview.jars.length) {
+    if (!preview.uses_args) jarOptions.push('<option value="" selected>目录根部没有 jar</option>');
+  }
+  const warningsHtml = (preview.warnings || []).length
+    ? `<div class="muted" style="margin-bottom:10px;line-height:1.7;color:#e0a84a;">${preview.warnings.map((w) => `• ${esc(w)}`).join('<br>')}</div>`
+    : '';
+  const eulaLine = preview.eula
+    ? `<label class="server-eula-line"><input type="checkbox" id="srv-import-eula" checked disabled> 目录里的 eula.txt 已同意 Minecraft EULA</label>`
+    : `<label class="server-eula-line"><input type="checkbox" id="srv-import-eula"> 我已阅读并同意 Minecraft EULA（导入时写入该目录的 eula.txt，也可以稍后在“服务器设置”里同意）</label>`;
+
+  const mask = document.createElement('div');
+  mask.id = 'server-modal-mask';
+  mask.className = 'modal-mask';
+  mask.innerHTML = `
+    <div class="modal-card server-create-card">
+      <div class="modal-title">导入已有服务器目录</div>
+      <div class="modal-body server-create-body">
+        <div class="muted" style="margin-bottom:10px;line-height:1.6;word-break:break-all;">目录：${esc(preview.dir)}<br>不会复制文件、不会覆盖世界与配置；启动、控制台、服务器设置、模组/插件、玩家、备份和全服音乐都会直接作用在这个原目录上。</div>
+        ${warningsHtml}
+        <div class="server-form-grid">
+          <div class="field"><label>服务器名称</label><input id="srv-import-name" maxlength="48" value="${esc(preview.name)}"></div>
+          <div class="field"><label>Minecraft 版本</label><input id="srv-import-version" value="${esc(preview.mc_version)}" placeholder="例如 1.20.1"></div>
+          <div class="field"><label>服务端类型</label><select id="srv-import-loader">${loaderOptions}</select></div>
+          <div class="field"><label>加载器版本（可选）</label><input id="srv-import-loader-version" value="${esc(preview.loader_version)}" placeholder="自动识别"></div>
+          <div class="field server-span-2"><label>启动方式 / 服务端 jar</label><select id="srv-import-jar">${jarOptions.join('')}</select></div>
+          <div class="field"><label>端口</label><input id="srv-import-port" type="number" min="1" max="65535" value="${esc(preview.port)}"></div>
+          <div class="field"><label>正版验证</label><select id="srv-import-online">
+            <option value="false" ${preview.online_mode ? '' : 'selected'}>关闭（离线账号也能进）</option>
+            <option value="true" ${preview.online_mode ? 'selected' : ''}>开启（仅正版）</option>
+          </select></div>
+          <div class="field"><label>最大玩家数</label><input id="srv-import-max" type="number" min="1" max="1000" value="${esc(preview.max_players)}"></div>
+          <div class="field"><label>最小内存 MB</label><input id="srv-import-min" type="number" min="512" max="65536" value="1024"></div>
+          <div class="field"><label>最大内存 MB</label><input id="srv-import-maxmem" type="number" min="512" max="65536" value="4096"></div>
+          <div class="field server-span-2"><label>JVM 参数（可选，空格分隔）</label><input id="srv-import-jvm" placeholder="例如 -XX:+UseG1GC"></div>
+        </div>
+        ${eulaLine}
+        <div class="server-create-note muted">${preview.uses_args ? '检测到 Forge / NeoForge 的 libraries 参数文件，启动时会按参数文件拉起服务端；修改内存会自动写入该目录的 user_jvm_args.txt。' : '启动时会使用这里选择的服务端 jar；端口、正版验证等修改会同步到原目录的 server.properties。'}</div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn secondary" id="srv-import-cancel">取消</button>
+        <button class="btn" id="srv-import-submit">导入并管理</button>
+      </div>
+    </div>`;
+  document.body.appendChild(mask);
+  const onKey = (e) => { if (e.key === 'Escape') close(); };
+  const close = () => {
+    document.removeEventListener('keydown', onKey);
+    mask.remove();
+  };
+  document.addEventListener('keydown', onKey);
+  mask.addEventListener('click', (e) => { if (e.target === mask) close(); });
+  document.getElementById('srv-import-cancel').onclick = close;
+  document.getElementById('srv-import-submit').onclick = async () => {
+    const name = document.getElementById('srv-import-name').value.trim();
+    const mcVersion = document.getElementById('srv-import-version').value.trim();
+    const loaderValue = document.getElementById('srv-import-loader').value;
+    const jarValue = document.getElementById('srv-import-jar').value.trim();
+    if (!name) { toast('请填写服务器名称'); return; }
+    if (!mcVersion) { toast('请填写 Minecraft 版本'); return; }
+    if (!preview.uses_args && !jarValue) { toast('请选择该目录里的服务端 jar'); return; }
+    const eulaBox = document.getElementById('srv-import-eula');
+    const eula = !!(eulaBox && (eulaBox.checked || preview.eula));
+    const submit = document.getElementById('srv-import-submit');
+    submit.disabled = true;
+    submit.textContent = '导入中…';
+    try {
+      const view = await call('import_external_server', {
+        options: {
+          dir: preview.dir,
+          name,
+          mc_version: mcVersion,
+          loader: loaderValue,
+          loader_version: document.getElementById('srv-import-loader-version').value.trim(),
+          jar: jarValue,
+          port: Number(document.getElementById('srv-import-port').value) || 25565,
+          max_players: Number(document.getElementById('srv-import-max').value) || 20,
+          online_mode: document.getElementById('srv-import-online').value === 'true',
+          min_memory_mb: Number(document.getElementById('srv-import-min').value) || 1024,
+          max_memory_mb: Number(document.getElementById('srv-import-maxmem').value) || 4096,
+          jvm_args: document.getElementById('srv-import-jvm').value.trim(),
+          eula,
+        },
+      });
+      close();
+      toast('外部服务器已加入管理列表', 3500);
+      state.serverSelected = view.id;
+      state.serverTab = 'console';
+      state.serverPropsLoaded = false;
+      state.serverFilesLoaded = { mods: false, plugins: false };
+      state.serverBackupsLoaded = false;
+      state.serverPlayersLoaded = false;
+      await loadServers(view.id);
+    } catch (_) {
+      submit.disabled = false;
+      submit.textContent = '导入并管理';
+    }
+  };
+}
+
 async function openServerSettings(s) {
   if (document.getElementById('server-modal-mask')) return;
   const mask = document.createElement('div');
@@ -10743,7 +10895,7 @@ function setAppMode(mode) {
 }
 
 function updateModeVersion() {
-  const v = String(state.launcherVersion || '0.15.8').replace(/^v/i, '');
+  const v = String(state.launcherVersion || '0.15.9').replace(/^v/i, '');
   const title = document.querySelector('.status-bar .app-title');
   if (title) title.textContent = `MC Weather Launcher v${v}`;
   const el = document.getElementById('mode-version');
